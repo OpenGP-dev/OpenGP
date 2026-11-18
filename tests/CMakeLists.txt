@@ -6,6 +6,10 @@ add_executable(test_semantics test_semantics.cpp)
 target_link_libraries(test_semantics PRIVATE ppc_runtime doctest opengp_warnings)
 add_test(NAME semantics COMMAND test_semantics)
 
+add_executable(test_fma test_fma.cpp)
+target_link_libraries(test_fma PRIVATE ppc_runtime doctest opengp_warnings)
+add_test(NAME fma COMMAND test_fma)
+
 # Differential test: fixturegen writes a DOL of test functions, gekkorecomp
 # recompiles it, and test_diff compares the recompiled code with the interpreter.
 add_executable(fixturegen fixturegen.cpp)
