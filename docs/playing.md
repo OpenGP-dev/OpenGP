@@ -271,6 +271,11 @@ the pedal or the wheel) to add it; Esc cancels. Choose an input (its cross) to r
 input is awaited, a gamepad's buttons go to the control, not to the menu. Changes apply at once and
 are saved when the menu closes.
 
+Wheels, pedals and other controllers share their bindings, so an input added there works only on
+the controller it came from, and shows its name: **-axis2 (FANATEC Wheel)**. Without that, a
+second controller (a button box, a joystick, a shifter) could press the pedals with its own axis
+of the same number.
+
 They are kept in `user/controls.toml`, which is written with the defaults the first time the game
 runs (with a window). It can also be edited by hand (then restart); delete it to get the defaults
 back. An input name OpenGP does not know is left out (the game says which); a file it cannot read
@@ -284,9 +289,9 @@ gas = ["Up", "W", "Left Shift"]   # SDL key names, by their place on a US keyboa
 item = ["a", "x"]                 # SDL gamepad button names
 
 [joystick]                        # wheels and pedals SDL does not know as a gamepad
-steer = ["axis0"]
-gas = ["-axis2"]                  # a pedal that reads highest when released
-brake = ["-axis3"]
+steer = ["axis0"]                 # on every controller
+gas = ["-axis2 @ FANATEC Wheel"]  # a pedal that reads highest when released, on that controller only
+brake = ["-axis3 @ FANATEC Wheel"]
 ```
 
 The file names keys by where they are on a US keyboard, so it works with any layout; the menu
@@ -294,6 +299,11 @@ shows them as your keyboard's layout prints them (`W` on an AZERTY keyboard show
 
 Axes: `axis2` is the whole axis, `axis2+` and `axis2-` are one half of it, and a leading `-`
 turns it around. The file itself lists every name.
+
+After `@` comes the controller, named as in OpenGP's log (`[input] joystick connected: ...`). An
+input without one works on every controller, except that a whole axis used as a pedal or a button
+leaves out a controller whose axis rests in the middle (a stick's or a wheel's), which would hold
+it half pressed; the log says when it does.
 
 Normally only the active window reads the controls. **Use the controls in the background too**
 (Controls tab; `[background] input` in the file) makes every OpenGP window read them, active or
@@ -351,8 +361,8 @@ Holding **F1** and pressing **F2** during the game opens the I/O test instead (w
 calibration and a switch test); hold F1 and press F2 again to leave it. The calibration there and
 in the test menu's handle set-up changes nothing: OpenGP already sends the game the full range of
 your wheel and pedals, so it keeps the game's calibration as it is on a new cabinet. If a pedal
-doesn't reach the full range in the I/O test, look in OpenGP's Controls for another controller
-whose input is also bound to it.
+reads pressed when released, or doesn't reach the full range, in the I/O test, remove it in
+OpenGP's Controls and add it again: it then works only on the controller you press it on.
 
 ## If the game freezes or crashes
 
