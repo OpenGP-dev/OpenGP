@@ -701,17 +701,10 @@ void Renderer::begin_efb(SDL_GPUCommandBuffer* cmd) {
   pass_ = SDL_BeginGPURenderPass(cmd, &color, 1, &depth);
   pass_is_efb_ = true;
   bound_pipeline_ = nullptr;
+  vertices_bound_ = false;
   pushed_uniforms_ = ~0u;
   SDL_GPUViewport vp{0, 0, static_cast<float>(efb_width_), static_cast<float>(efb_height_), 0.0f, 1.0f};
   SDL_SetGPUViewport(pass_, &vp);
-  if (vertex_buffer_) {
-    SDL_GPUBufferBinding vb{vertex_buffer_, 0};
-    SDL_BindGPUVertexBuffers(pass_, 0, &vb, 1);
-  }
-  if (index_buffer_) {
-    SDL_GPUBufferBinding ib{index_buffer_, 0};
-    SDL_BindGPUIndexBuffer(pass_, &ib, SDL_GPU_INDEXELEMENTSIZE_32BIT);
-  }
   const float host[4] = {static_cast<float>(scale_), static_cast<float>((efb_logical_width_ - gx::kEfbWidth) / 2), 0, 0};
   SDL_PushGPUFragmentUniformData(cmd, 1, host, sizeof(host));
 }
@@ -729,6 +722,22 @@ void Renderer::draw(const gx::Frame& f, const gx::DrawCmd& d) {
   if (pipeline != bound_pipeline_) {
     SDL_BindGPUGraphicsPipeline(pass_, pipeline);
     bound_pipeline_ = pipeline;
+  }
+  // SDL's Direct3D 12 backend (3.4) takes the vertex stride from the pipeline
+  // of the first draw after the vertex buffer is bound, and keeps it for the
+  // rest of the pass. A clear (no vertex input, stride 0) drawing first would
+  // collapse every later draw to one vertex, so the buffers are bound here,
+  // after a TEV pipeline, rather than when the pass begins.
+  if (!vertices_bound_) {
+    if (vertex_buffer_) {
+      SDL_GPUBufferBinding vb{vertex_buffer_, 0};
+      SDL_BindGPUVertexBuffers(pass_, 0, &vb, 1);
+    }
+    if (index_buffer_) {
+      SDL_GPUBufferBinding ib{index_buffer_, 0};
+      SDL_BindGPUIndexBuffer(pass_, &ib, SDL_GPU_INDEXELEMENTSIZE_32BIT);
+    }
+    vertices_bound_ = true;
   }
   SDL_Rect scissor{s.scissor[0] * static_cast<int>(scale_), s.scissor[1] * static_cast<int>(scale_),
                    s.scissor[2] * static_cast<int>(scale_), s.scissor[3] * static_cast<int>(scale_)};

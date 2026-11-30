@@ -247,6 +247,7 @@ class Renderer {
   SDL_GPURenderPass* pass_ = nullptr;
   bool pass_is_efb_ = false;
   SDL_GPUGraphicsPipeline* bound_pipeline_ = nullptr;
+  bool vertices_bound_ = false;  // in this EFB pass
   u32 pushed_uniforms_ = ~0u;
 };
 
