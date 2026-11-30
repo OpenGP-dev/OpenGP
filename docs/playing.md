@@ -348,9 +348,11 @@ into it (the window closes and opens again, as the cabinet reboots). In the test
 service button) moves to the next item and **F2** chooses it; **EXIT** restarts the game.
 
 Holding **F1** and pressing **F2** during the game opens the I/O test instead (wheel and pedal
-calibration and a switch test); hold F1 and press F2 again to leave it. Leave the calibration page
-with the wheel or stick centred and the pedals released: the game takes the centre from there. If
-the steering pulls to one side afterwards, open the page again and leave it centred.
+calibration and a switch test); hold F1 and press F2 again to leave it. The calibration there and
+in the test menu's handle set-up changes nothing: OpenGP already sends the game the full range of
+your wheel and pedals, so it keeps the game's calibration as it is on a new cabinet. If a pedal
+doesn't reach the full range in the I/O test, look in OpenGP's Controls for another controller
+whose input is also bound to it.
 
 ## If the game freezes or crashes
 

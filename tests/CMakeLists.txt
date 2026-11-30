@@ -80,6 +80,11 @@ target_include_directories(test_menu_back PRIVATE ../games/common)
 target_link_libraries(test_menu_back PRIVATE ppc_runtime doctest opengp_warnings)
 add_test(NAME menu_back COMMAND test_menu_back)
 
+add_executable(test_calibration test_calibration.cpp ../games/common/calibration.cpp)
+target_include_directories(test_calibration PRIVATE ../games/common)
+target_link_libraries(test_calibration PRIVATE ppc_runtime doctest opengp_warnings)
+add_test(NAME calibration COMMAND test_calibration)
+
 if(TARGET opengp_input)
   add_executable(test_controls test_controls.cpp)
   target_link_libraries(test_controls PRIVATE opengp_input doctest opengp_warnings)

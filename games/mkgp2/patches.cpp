@@ -6,6 +6,7 @@
 
 #include "arcade.h"
 #include "cabinet.h"
+#include "calibration.h"
 #include "camera_use.h"
 #include "link_pace.h"
 #include "menu_back.h"
@@ -42,6 +43,22 @@ PPC_FUNC(GameBoot_Init) {
   __imp__GameBoot_Init(ctx, base);
   camera_use::on_settings_loaded(base, 0x805986C0u);
   cabinet::on_settings_loaded(base, 0x805986C0u);
+}
+
+// The wheel and pedal calibration: always a new backup's (calibration.h).
+PPC_FUNC(JvsInput_SetSteeringCalibration) {
+  ctx.gpr[3] = calibration::steering(ctx.gpr[3]);
+  __imp__JvsInput_SetSteeringCalibration(ctx, base);
+}
+
+PPC_FUNC(JvsInput_SetAccelCalibration) {
+  ctx.gpr[3] = calibration::gas(ctx.gpr[3]);
+  __imp__JvsInput_SetAccelCalibration(ctx, base);
+}
+
+PPC_FUNC(JvsInput_SetBrakeCalibration) {
+  ctx.gpr[3] = calibration::brake(ctx.gpr[3]);
+  __imp__JvsInput_SetBrakeCalibration(ctx, base);
 }
 
 // The media board's "this cabinet's address" (acModifyMyIPaddr), which
