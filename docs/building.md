@@ -35,7 +35,10 @@ ctest --preset clang-cl
 `tools/devshell.ps1` looks for LLVM in `$env:OPENGP_LLVM`, then `%LOCALAPPDATA%\Programs\LLVM`,
 then `C:\Program Files\LLVM`, then the Clang of a Visual Studio installation that has the Clang
 component. Without a standalone LLVM it uses that installation's environment, even when a newer
-Visual Studio without Clang is installed too. It stops if clang-cl is older than 16.
+Visual Studio without Clang is installed too. When Visual Studio's own Clang is newer than a
+standalone LLVM found in those folders, it uses Visual Studio's: MSVC's headers refuse a Clang older
+than the one they ship with (`error STL1000`). `OPENGP_LLVM` is always used as given. It stops if
+clang-cl is older than 16.
 
 MinGW-w64 GCC may work (`$env:CC='gcc'; $env:CXX='g++'; cmake --preset default`), but it is not
 tested: clang-cl is the supported configuration and what CI uses.
