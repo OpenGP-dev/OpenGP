@@ -40,8 +40,10 @@ Visual Studio without Clang is installed too. It stops if clang-cl is older than
 MinGW-w64 GCC may work (`$env:CC='gcc'; $env:CXX='g++'; cmake --preset default`), but it is not
 tested: clang-cl is the supported configuration and what CI uses.
 
-The first configure downloads SDL3, glslang and Dear ImGui at pinned versions, and on macOS
-SPIRV-Cross too (see `OPENGP_BUILD_VIDEO` below). CMake builds
+The first configure downloads SDL3, glslang, Dear ImGui and SPIRV-Cross at pinned versions (see
+`OPENGP_BUILD_VIDEO` below). The shaders are also built for Direct3D 12, for PCs without a Vulkan
+driver: SPIRV-Cross converts them to HLSL and Windows' own shader compiler (`d3dcompiler_47.dll`)
+compiles that, so nothing else needs installing (`OPENGP_D3D12_SHADERS`). CMake builds
 that use GnuTLS without a certificate store (the WinLibs/MinGW CMake, for one) fail those
 downloads with "certificate signer not trusted": use Kitware's CMake
 (`winget install Kitware.CMake`), or point CMake at a CA bundle, e.g.
@@ -85,7 +87,8 @@ version and the game.
 Controls and playing are covered in [playing.md](playing.md).
 
 `opengp-mkgp2` finds the image in `ISO/` or `private/` (or takes `--iso`), boots it and runs the
-game in a window (Vulkan, or Metal on macOS, through SDL3's GPU API). It prints a short summary at
+game in a window (Vulkan, or Metal on macOS, through SDL3's GPU API; on Windows, Direct3D 12 if
+Vulkan can't be used). It prints a short summary at
 start-up, what happens (a card, a gamepad, a restart) and problems. With `--verbose` it also prints:
 - the game's `OSReport` output, the hardware's unhandled accesses and first register accesses, and
   the DSP's microcode;
@@ -135,7 +138,8 @@ Environment variables for debugging:
 | `OPENGP_LINK_PACE=0` | (not a log) turns off keeping linked cabinets in step: the clients' phase lock and the host's slack (see `games/common/link_pace.h`) |
 | `OPENGP_LOG_FFB=1` | the forces the game sends to the steering wheel |
 | `OPENGP_LOG_DISCORD=1` | what Discord Rich Presence shows, each time it changes; headless runs show it too (on Discord as well, if it runs) |
-| `OPENGP_GPU_DEBUG=1` | enables the GPU API's validation (needs the Vulkan SDK's validation layers) |
+| `OPENGP_GPU_DEBUG=1` | enables the GPU API's validation (needs the Vulkan SDK's validation layers; for Direct3D 12, Windows' optional "Graphics Tools" feature) |
+| `OPENGP_GPU_DRIVER=<api>` | (not a log) uses that GPU API only: `vulkan`, `direct3d12` (Windows) or `metal` (macOS), instead of the first that works (Metal, then Vulkan, then Direct3D 12). For testing the Direct3D 12 renderer on a PC that has Vulkan |
 | `OPENGP_GX_DUMP=<n>` | every draw (with its pipeline state), texture, EFB copy and clear of frame *n* |
 | `OPENGP_EFB_SYNC=1` | (not a log) CPU reads of the EFB wait for the GPU instead of returning the previous frame's contents |
 | `OPENGP_FRAME_LOG=1` | each frame's duration, time in draws and vertex count |
@@ -162,5 +166,6 @@ was into guest memory) and a backtrace of `module+offset` entries. Resolve them 
 | `OPENGP_BUILD_VIDEO` | `ON` | Build the renderer. Needs SDL3 and glslang: installed copies are used if CMake finds them (`SDL3` package, `glslangValidator`), otherwise the pinned releases are downloaded and built |
 | `OPENGP_TRACE_CALLS` | `OFF` | Track each guest thread's call stack in recompiled code, for the game's status output (slower) |
 | `OPENGP_METAL_SHADERS` | `ON` on macOS | Also convert the shaders to the Metal Shading Language, with SPIRV-Cross (for SDL's Metal backend) |
+| `OPENGP_D3D12_SHADERS` | `ON` on Windows | Also convert the shaders to HLSL with SPIRV-Cross and compile them to DXBC with Windows' `d3dcompiler_47.dll` (for SDL's Direct3D 12 backend, used where Vulkan can't be). Needs a Windows build machine (or a cross-compiling emulator) |
 | `OPENGP_BUILD_INPUT` | `OFF` | Build the controller and webcam libraries without the renderer (for the launcher project, which builds OpenGP's libraries as part of itself) |
 | `OPENGP_PACKAGE` | `OFF` | Build the installer package instead of the games (see [packaging.md](packaging.md)) |

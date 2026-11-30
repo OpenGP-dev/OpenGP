@@ -27,11 +27,27 @@ else()
   set(glslang_depends glslang-standalone)
 endif()
 
-# Metal (macOS): the shaders are also converted to the Metal Shading Language
-# with SPIRV-Cross, using the resource bindings SDL's Metal backend expects
-# (textures, samplers and buffers numbered by their binding).
+# The shaders are also converted from SPIR-V with SPIRV-Cross, for SDL's other
+# backends, using the resource bindings each one expects:
+#  - Metal (macOS): the Metal Shading Language, with textures, samplers and
+#    buffers numbered by their binding.
+#  - Direct3D 12 (Windows, for PCs without a Vulkan driver): HLSL, compiled to
+#    DXBC (shader model 5.1) by compile_dxbc.cpp with the shader compiler that
+#    comes with Windows (d3dcompiler_47.dll), so this needs a Windows build
+#    machine. SDL's register spaces are the GLSL descriptor sets (textures and
+#    samplers t/s in space 0 for vertex shaders and 2 for pixel shaders,
+#    uniform buffers b in spaces 1 and 3) and registers are the bindings,
+#    which is how SPIRV-Cross numbers them.
 option(OPENGP_METAL_SHADERS "Also build the shaders as Metal Shading Language (SDL's Metal backend)" ${APPLE})
-if(OPENGP_METAL_SHADERS)
+set(d3d12_shaders_default OFF)
+if(WIN32 AND (NOT CMAKE_CROSSCOMPILING OR CMAKE_CROSSCOMPILING_EMULATOR))
+  set(d3d12_shaders_default ON)
+endif()
+option(OPENGP_D3D12_SHADERS "Also build the shaders as DXBC (SDL's Direct3D 12 backend; Windows)" ${d3d12_shaders_default})
+if(OPENGP_D3D12_SHADERS AND NOT WIN32)
+  message(FATAL_ERROR "OPENGP_D3D12_SHADERS needs a Windows build: the shaders are compiled with d3dcompiler_47.dll")
+endif()
+if(OPENGP_METAL_SHADERS OR OPENGP_D3D12_SHADERS)
   set(SPIRV_CROSS_CLI ON CACHE BOOL "" FORCE)
   set(SPIRV_CROSS_ENABLE_TESTS OFF CACHE BOOL "" FORCE)
   set(SPIRV_CROSS_SKIP_INSTALL ON CACHE BOOL "" FORCE)
@@ -42,44 +58,78 @@ if(OPENGP_METAL_SHADERS)
     DOWNLOAD_EXTRACT_TIMESTAMP TRUE)
   FetchContent_MakeAvailable(spirv_cross)
 endif()
+if(OPENGP_D3D12_SHADERS)
+  add_executable(opengp_compile_dxbc compile_dxbc.cpp)
+  target_link_libraries(opengp_compile_dxbc PRIVATE opengp_warnings)
+endif()
 
 # opengp_shader(<source> <header name> <array name> [glslang args...])
 #
 # SPIR-V in <header name>.h as `<array name>`; with OPENGP_METAL_SHADERS also
-# MSL in <header name>_msl.cpp as `<array name>Msl` (and `<array name>Msl_size`).
+# MSL in <header name>_msl.cpp as `<array name>Msl` (and `<array name>Msl_size`),
+# and with OPENGP_D3D12_SHADERS DXBC in <header name>_dxbc.cpp as
+# `<array name>Dxbc` (and `<array name>Dxbc_size`).
 set(shader_out ${CMAKE_CURRENT_BINARY_DIR}/shaders)
 set(shader_headers)
 set(shader_sources)
 function(opengp_shader source name array)
+  set(src ${CMAKE_CURRENT_SOURCE_DIR}/shaders/${source})
   set(out ${shader_out}/${name}.h)
   add_custom_command(
     OUTPUT ${out}
     COMMAND ${CMAKE_COMMAND} -E make_directory ${shader_out}
-    COMMAND ${glslang_command} -V --target-env vulkan1.0 ${ARGN} --vn ${array} -o ${out}
-            ${CMAKE_CURRENT_SOURCE_DIR}/shaders/${source}
-    DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/shaders/${source} ${glslang_depends}
+    COMMAND ${glslang_command} -V --target-env vulkan1.0 ${ARGN} --vn ${array} -o ${out} ${src}
+    DEPENDS ${src} ${glslang_depends}
     COMMENT "Compiling shader ${name}"
     VERBATIM)
   set(shader_headers ${shader_headers} ${out} PARENT_SCOPE)
-  if(OPENGP_METAL_SHADERS)
+  set(sources ${shader_sources})
+  if(OPENGP_METAL_SHADERS OR OPENGP_D3D12_SHADERS)
+    # The SPIR-V as a file too, for SPIRV-Cross.
     set(spv ${shader_out}/${name}.spv)
+    add_custom_command(
+      OUTPUT ${spv}
+      COMMAND ${CMAKE_COMMAND} -E make_directory ${shader_out}
+      COMMAND ${glslang_command} -V --target-env vulkan1.0 ${ARGN} -o ${spv} ${src}
+      DEPENDS ${src} ${glslang_depends}
+      COMMENT "Compiling shader ${name} for SPIRV-Cross"
+      VERBATIM)
+  endif()
+  if(OPENGP_METAL_SHADERS)
     set(msl ${shader_out}/${name}.metal)
     set(cpp ${shader_out}/${name}_msl.cpp)
     add_custom_command(
       OUTPUT ${cpp}
-      COMMAND ${CMAKE_COMMAND} -E make_directory ${shader_out}
-      COMMAND ${glslang_command} -V --target-env vulkan1.0 ${ARGN} -o ${spv}
-              ${CMAKE_CURRENT_SOURCE_DIR}/shaders/${source}
       COMMAND $<TARGET_FILE:spirv-cross> ${spv} --msl --msl-version 20100 --msl-decoration-binding
               --output ${msl}
       COMMAND ${CMAKE_COMMAND} -DINPUT=${msl} -DOUTPUT=${cpp} -DNAME=${array}Msl
               -P ${PROJECT_SOURCE_DIR}/cmake/embed.cmake
-      DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/shaders/${source} ${glslang_depends} spirv-cross
-              ${PROJECT_SOURCE_DIR}/cmake/embed.cmake
+      DEPENDS ${spv} spirv-cross ${PROJECT_SOURCE_DIR}/cmake/embed.cmake
       COMMENT "Converting shader ${name} to Metal"
       VERBATIM)
-    set(shader_sources ${shader_sources} ${cpp} PARENT_SCOPE)
+    list(APPEND sources ${cpp})
   endif()
+  if(OPENGP_D3D12_SHADERS)
+    if(source MATCHES "\\.vert$")
+      set(stage vs)
+    else()
+      set(stage ps)
+    endif()
+    set(hlsl ${shader_out}/${name}.hlsl)
+    set(dxbc ${shader_out}/${name}.dxbc)
+    set(cpp ${shader_out}/${name}_dxbc.cpp)
+    add_custom_command(
+      OUTPUT ${cpp}
+      COMMAND $<TARGET_FILE:spirv-cross> ${spv} --hlsl --shader-model 51 --output ${hlsl}
+      COMMAND opengp_compile_dxbc ${stage} ${hlsl} ${dxbc}
+      COMMAND ${CMAKE_COMMAND} -DINPUT=${dxbc} -DOUTPUT=${cpp} -DNAME=${array}Dxbc
+              -P ${PROJECT_SOURCE_DIR}/cmake/embed.cmake
+      DEPENDS ${spv} spirv-cross opengp_compile_dxbc ${PROJECT_SOURCE_DIR}/cmake/embed.cmake
+      COMMENT "Converting shader ${name} to Direct3D 12 (DXBC)"
+      VERBATIM)
+    list(APPEND sources ${cpp})
+  endif()
+  set(shader_sources ${sources} PARENT_SCOPE)
 endfunction()
 
 opengp_shader(tev.vert tev_vert kTevVert)
@@ -95,6 +145,9 @@ add_library(opengp_video STATIC renderer.cpp png.cpp ${shader_headers} ${shader_
 target_include_directories(opengp_video PRIVATE ${shader_out})
 if(OPENGP_METAL_SHADERS)
   target_compile_definitions(opengp_video PRIVATE OPENGP_METAL_SHADERS)
+endif()
+if(OPENGP_D3D12_SHADERS)
+  target_compile_definitions(opengp_video PRIVATE OPENGP_D3D12_SHADERS)
 endif()
 target_link_libraries(opengp_video
   PUBLIC opengp_machine SDL3::SDL3

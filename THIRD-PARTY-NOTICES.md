@@ -30,9 +30,10 @@ package.
 | [xcb-util](https://xcb.freedesktop.org/) and [ICU](https://icu.unicode.org/), which Qt needs | MIT/X11 and HPND; Unicode licence | Linux packages only: `qt/lib/` |
 | Microsoft's Visual C++ runtime and Direct3D shader compilers | Microsoft's terms for redistributable files | Windows packages only: next to `OpenGP.exe` |
 
-The build also uses [glslang](https://github.com/KhronosGroup/glslang) and, on macOS,
-[SPIRV-Cross](https://github.com/KhronosGroup/SPIRV-Cross) to compile OpenGP's own shaders. Neither is
-part of OpenGP or its packages. On Windows, the installer downloads
+The build also uses [glslang](https://github.com/KhronosGroup/glslang) and, on macOS and Windows,
+[SPIRV-Cross](https://github.com/KhronosGroup/SPIRV-Cross) (and on Windows, the Direct3D shader
+compiler that comes with Windows) to compile OpenGP's own shaders. None of them is part of OpenGP or
+its packages. On Windows, the installer downloads
 [llvm-mingw](https://github.com/mstorsjo/llvm-mingw) from its own releases to compile the games.
 
 ## Dolphin

@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //
-// The renderer: draws gx::Frames with SDL3's GPU API (Vulkan, or Metal on
-// macOS) and shows their external framebuffer in a window.
+// The renderer: draws gx::Frames with SDL3's GPU API (Vulkan; Direct3D 12 on
+// Windows PCs without Vulkan; Metal on macOS) and shows their external
+// framebuffer in a window.
 //
 //   * The EFB is a colour + depth render target (640x528, times the
 //     internal resolution scale; wider for widescreen, see gx/frame.h).
@@ -82,12 +83,15 @@ class Overlay {
   virtual void draw(SDL_GPUCommandBuffer* cmd, SDL_GPURenderPass* pass) = 0;
 };
 
-// A shader as SPIR-V (Vulkan) and, if built with it, the Metal Shading Language.
+// A shader as SPIR-V (Vulkan) and, if built with them, the Metal Shading
+// Language and DXBC (Direct3D 12).
 struct ShaderCode {
   const u32* spirv;
   std::size_t spirv_size;
   const unsigned char* msl;
   std::size_t msl_size;
+  const unsigned char* dxbc;
+  std::size_t dxbc_size;
 };
 
 class Renderer {
@@ -100,7 +104,10 @@ class Renderer {
   static constexpr u32 kMaxScale = 8;
 
   // `window` may be null: frames are then rendered off screen (for
-  // screenshots). `scale` is the internal resolution (1 = native).
+  // screenshots). `scale` is the internal resolution (1 = native). Uses the
+  // first GPU API that works (Metal on macOS, then Vulkan, then Direct3D 12 on
+  // Windows), or the one the OPENGP_GPU_DRIVER environment variable names
+  // (metal, vulkan or direct3d12).
   bool init(SDL_Window* window, u32 scale, std::string* error);
 
   // Changes the internal resolution from the next frame on.
@@ -139,6 +146,7 @@ class Renderer {
     bool uploaded = false;  // a decoded texture (not an EFB copy target)
   };
 
+  bool create_device(SDL_Window* window, bool debug, std::string* error);
   SDL_GPUGraphicsPipeline* tev_pipeline(gx::PipelineKey key);
   SDL_GPUGraphicsPipeline* clear_pipeline(bool color, bool alpha, bool depth);
   SDL_GPUSampler* sampler(u32 mode0, u32 mode1, bool native_lod);
@@ -167,7 +175,7 @@ class Renderer {
 
   SDL_Window* window_ = nullptr;
   SDL_GPUDevice* device_ = nullptr;
-  bool msl_ = false;  // the device takes MSL, not SPIR-V (Metal)
+  u32 shader_format_ = 0;  // the SDL_GPUShaderFormat the shaders are given in (SPIR-V, MSL or DXBC)
   Overlay* overlay_ = nullptr;
   u32 last_xfb_ = 0;  // texture handle of the last frame presented
   float last_aspect_ = 4.0f / 3.0f;

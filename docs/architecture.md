@@ -314,10 +314,14 @@ Rendering is split in two, with plain data (`gx::Frame`, `runtime/gx/frame.h`) i
     a later texture read there uses it for as long as the memory there is unchanged (copies never
     write guest memory). A copy to the XFB ends the frame.
 - **Renderer** (`video::Renderer`, on the main thread, which owns the window). It runs the
-  frames through SDL3's GPU API: Vulkan, or Metal on macOS. The EFB is a colour and depth render
-  target (640x528 times the internal resolution scale). `shaders/tev.frag` is the TEV ubershader,
-  ported from Dolphin's, with its integer arithmetic. The shaders are GLSL, compiled to SPIR-V at
-  build time and, for Metal, converted to the Metal Shading Language with SPIRV-Cross.
+  frames through SDL3's GPU API: Vulkan, or Metal on macOS, or Direct3D 12 on Windows PCs where
+  Vulkan can't be used (the renderer tries them in that order; `OPENGP_GPU_DRIVER` picks one). The
+  EFB is a colour and depth render target (640x528 times the internal resolution scale).
+  `shaders/tev.frag` is the TEV ubershader, ported from Dolphin's, with its integer arithmetic.
+  The shaders are GLSL, compiled to SPIR-V at build time and converted with SPIRV-Cross: for
+  Metal, to the Metal Shading Language; for Direct3D 12, to HLSL, which Windows' own shader
+  compiler (`d3dcompiler_47.dll`) compiles to DXBC. SDL's Direct3D 12 register spaces are the
+  GLSL descriptor sets, so the same GLSL serves all three.
 
 A queue of at most two frames between the two paces the game if rendering falls behind.
 
