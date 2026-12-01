@@ -75,7 +75,7 @@ jobs:
       # One cache per job. No key may start with another, as the cache is
       # restored from the newest key that starts with this one.
       - id: ccache
-        uses: hendrikmuhs/ccache-action@f09c25b45002a07be2955cbe52e8cee55643f89d  # v1.2.24
+        uses: hendrikmuhs/ccache-action@e91f31892a1d1b8c44424b1a94c0b7f52d337168  # v1.2.26
         continue-on-error: true
         with: &ccache-linux
           key: ${{ matrix.os }}-${{ matrix.compiler }}
@@ -84,7 +84,7 @@ jobs:
       - if: steps.ccache.outcome == 'failure'
         run: sleep 15
       - if: steps.ccache.outcome == 'failure'
-        uses: hendrikmuhs/ccache-action@f09c25b45002a07be2955cbe52e8cee55643f89d  # v1.2.24
+        uses: hendrikmuhs/ccache-action@e91f31892a1d1b8c44424b1a94c0b7f52d337168  # v1.2.26
         with: *ccache-linux
       - name: Configure
         run: cmake --preset default -DCMAKE_DISABLE_PRECOMPILE_HEADERS=ON
@@ -102,7 +102,7 @@ jobs:
       - name: Install Ninja
         run: brew install ninja
       - id: ccache
-        uses: hendrikmuhs/ccache-action@f09c25b45002a07be2955cbe52e8cee55643f89d  # v1.2.24
+        uses: hendrikmuhs/ccache-action@e91f31892a1d1b8c44424b1a94c0b7f52d337168  # v1.2.26
         continue-on-error: true
         with: &ccache-macos
           key: macos-15
@@ -111,7 +111,7 @@ jobs:
       - if: steps.ccache.outcome == 'failure'
         run: sleep 15
       - if: steps.ccache.outcome == 'failure'
-        uses: hendrikmuhs/ccache-action@f09c25b45002a07be2955cbe52e8cee55643f89d  # v1.2.24
+        uses: hendrikmuhs/ccache-action@e91f31892a1d1b8c44424b1a94c0b7f52d337168  # v1.2.26
         with: *ccache-macos
       - name: Configure
         run: cmake --preset default -DCMAKE_DISABLE_PRECOMPILE_HEADERS=ON
@@ -127,7 +127,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
       - id: ccache
-        uses: hendrikmuhs/ccache-action@f09c25b45002a07be2955cbe52e8cee55643f89d  # v1.2.24
+        uses: hendrikmuhs/ccache-action@e91f31892a1d1b8c44424b1a94c0b7f52d337168  # v1.2.26
         continue-on-error: true
         with: &ccache-windows
           key: windows-clang-cl
@@ -136,7 +136,7 @@ jobs:
       - if: steps.ccache.outcome == 'failure'
         run: sleep 15  # PowerShell's alias for Start-Sleep
       - if: steps.ccache.outcome == 'failure'
-        uses: hendrikmuhs/ccache-action@f09c25b45002a07be2955cbe52e8cee55643f89d  # v1.2.24
+        uses: hendrikmuhs/ccache-action@e91f31892a1d1b8c44424b1a94c0b7f52d337168  # v1.2.26
         with: *ccache-windows
       # tools/devshell.ps1 is the same environment setup used for local builds:
       # the Visual Studio x64 environment plus LLVM's clang-cl (preinstalled on
