@@ -727,7 +727,9 @@ void Renderer::draw(const gx::Frame& f, const gx::DrawCmd& d) {
   // of the first draw after the vertex buffer is bound, and keeps it for the
   // rest of the pass. A clear (no vertex input, stride 0) drawing first would
   // collapse every later draw to one vertex, so the buffers are bound here,
-  // after a TEV pipeline, rather than when the pass begins.
+  // after a TEV pipeline, rather than when the pass begins. Reported as
+  // https://github.com/libsdl-org/SDL/issues/16873; once SDL is updated to a
+  // release with the fix, they can be bound in begin_efb again.
   if (!vertices_bound_) {
     if (vertex_buffer_) {
       SDL_GPUBufferBinding vb{vertex_buffer_, 0};
