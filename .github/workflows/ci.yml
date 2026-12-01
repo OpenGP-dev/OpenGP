@@ -20,6 +20,11 @@ concurrency:
 # run of each job, so a push recompiles only what it changed. CMake takes the
 # launcher from these variables. Precompiled headers (SDL3's and glslang's) are
 # turned off because ccache can't cache what uses them.
+#
+# ccache-action downloads ccache from its GitHub release without retrying, and
+# that download sometimes gets an error page instead of the archive. So each job
+# runs the action a second time, 15 seconds later, if the first try fails. The
+# YAML anchor gives both tries the same inputs. A second failure fails the job.
 env:
   CMAKE_C_COMPILER_LAUNCHER: ccache
   CMAKE_CXX_COMPILER_LAUNCHER: ccache
@@ -69,11 +74,18 @@ jobs:
           libxkbcommon-dev libasound2-dev libpulse-dev
       # One cache per job. No key may start with another, as the cache is
       # restored from the newest key that starts with this one.
-      - uses: hendrikmuhs/ccache-action@f09c25b45002a07be2955cbe52e8cee55643f89d  # v1.2.24
-        with:
+      - id: ccache
+        uses: hendrikmuhs/ccache-action@f09c25b45002a07be2955cbe52e8cee55643f89d  # v1.2.24
+        continue-on-error: true
+        with: &ccache-linux
           key: ${{ matrix.os }}-${{ matrix.compiler }}
           install: binary
           evict-old-files: job
+      - if: steps.ccache.outcome == 'failure'
+        run: sleep 15
+      - if: steps.ccache.outcome == 'failure'
+        uses: hendrikmuhs/ccache-action@f09c25b45002a07be2955cbe52e8cee55643f89d  # v1.2.24
+        with: *ccache-linux
       - name: Configure
         run: cmake --preset default -DCMAKE_DISABLE_PRECOMPILE_HEADERS=ON
       - name: Build
@@ -89,11 +101,18 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
       - name: Install Ninja
         run: brew install ninja
-      - uses: hendrikmuhs/ccache-action@f09c25b45002a07be2955cbe52e8cee55643f89d  # v1.2.24
-        with:
+      - id: ccache
+        uses: hendrikmuhs/ccache-action@f09c25b45002a07be2955cbe52e8cee55643f89d  # v1.2.24
+        continue-on-error: true
+        with: &ccache-macos
           key: macos-15
           install: binary
           evict-old-files: job
+      - if: steps.ccache.outcome == 'failure'
+        run: sleep 15
+      - if: steps.ccache.outcome == 'failure'
+        uses: hendrikmuhs/ccache-action@f09c25b45002a07be2955cbe52e8cee55643f89d  # v1.2.24
+        with: *ccache-macos
       - name: Configure
         run: cmake --preset default -DCMAKE_DISABLE_PRECOMPILE_HEADERS=ON
       - name: Build
@@ -107,11 +126,18 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
-      - uses: hendrikmuhs/ccache-action@f09c25b45002a07be2955cbe52e8cee55643f89d  # v1.2.24
-        with:
+      - id: ccache
+        uses: hendrikmuhs/ccache-action@f09c25b45002a07be2955cbe52e8cee55643f89d  # v1.2.24
+        continue-on-error: true
+        with: &ccache-windows
           key: windows-clang-cl
           install: binary
           evict-old-files: job
+      - if: steps.ccache.outcome == 'failure'
+        run: sleep 15  # PowerShell's alias for Start-Sleep
+      - if: steps.ccache.outcome == 'failure'
+        uses: hendrikmuhs/ccache-action@f09c25b45002a07be2955cbe52e8cee55643f89d  # v1.2.24
+        with: *ccache-windows
       # tools/devshell.ps1 is the same environment setup used for local builds:
       # the Visual Studio x64 environment plus LLVM's clang-cl (preinstalled on
       # the runner). Each step is a new shell, so everything runs in one step.
