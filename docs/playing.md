@@ -1,8 +1,8 @@
 # Playing
 
 OpenGP needs Windows 10 (version 1809 or later, 64-bit), Linux or macOS 13 on Apple Silicon, and a
-graphics driver with Vulkan (on macOS, Metal). [packaging.md](packaging.md#requirements) has the
-details.
+graphics driver with Vulkan or Direct3D 12 (Windows), Vulkan (Linux) or Metal (macOS).
+[packaging.md](packaging.md#requirements) has the details.
 
 ## Installing
 
@@ -361,6 +361,6 @@ message names the file. Please attach that file to a
 [bug report](https://github.com/OpenGP-dev/OpenGP/issues/new/choose): it shows what the game was
 doing. Never attach files from the games.
 
-If the game cannot start (no disc image, no graphics driver with Vulkan or Metal), it says why on
-the console and, when started for a window, in a message.
+If the game cannot start (no disc image, no graphics driver with Vulkan, Direct3D 12 or Metal), it
+says why on the console and, when started for a window, in a message.
 

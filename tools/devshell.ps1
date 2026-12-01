@@ -14,7 +14,9 @@
 # then C:\Program Files\LLVM, then the Clang of a Visual Studio installation
 # that has the "C++ Clang tools for Windows" component. Without a standalone
 # LLVM, that installation is the one whose environment is used, even when a
-# newer Visual Studio without Clang is installed too. Clang 16 or later is
+# newer Visual Studio without Clang is installed too. A standalone LLVM other
+# than OPENGP_LLVM is passed over for Visual Studio's own Clang when that one
+# is newer (MSVC's headers refuse a Clang older than it). Clang 16 or later is
 # required.
 
 # The script is dot-sourced, so it runs in the caller's scope: keep the
@@ -34,6 +36,19 @@ try {
     $vs = & $vswhere -latest -products * -requires $msvc -property installationPath
     if (-not $vs) { throw 'No Visual Studio installation with the MSVC x64 tools was found.' }
     $llvm = $standalone
+    # MSVC's standard library stops with error STL1000 on a Clang older than the
+    # one its Visual Studio ships, so a standalone LLVM found on its own gives way
+    # to that Visual Studio's Clang when the latter is newer. OPENGP_LLVM is
+    # always used as given.
+    $vsLlvm = Join-Path $vs 'VC\Tools\Llvm\x64'
+    if ($standalone -ne $env:OPENGP_LLVM -and (Test-Path (Join-Path $vsLlvm 'bin\clang-cl.exe'))) {
+      $clangMajor = {
+        param($dir)
+        $line = & (Join-Path $dir 'bin\clang-cl.exe') --version | Select-Object -First 1
+        if ($line -match 'version (\d+)\.') { [int]$Matches[1] } else { 0 }
+      }
+      if ((& $clangMajor $vsLlvm) -gt (& $clangMajor $standalone)) { $llvm = $vsLlvm }
+    }
   } else {
     $vs = & $vswhere -latest -products * -requires $msvc $clang -property installationPath
     if (-not $vs) {

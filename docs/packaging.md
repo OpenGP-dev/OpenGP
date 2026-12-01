@@ -8,8 +8,12 @@ matters.
 ## Requirements
 
 - **Windows**: Windows 10 version 1809 or later, 64-bit, with a graphics driver that supports
-  Vulkan. Most GPUs have one; install your GPU maker's current driver if the game says it found
-  none.
+  Vulkan or Direct3D 12 (feature level 11_0). OpenGP uses Vulkan when it can and Direct3D 12
+  otherwise, which lets it run on GPUs that have no Vulkan driver for Windows, such as Intel's
+  Haswell and Broadwell graphics (HD 4400, HD 4600, HD 5500 and the like). Most GPUs have one or
+  both; install your GPU maker's current driver if the game says it found neither. GPUs with
+  neither, such as NVIDIA's GeForce 200 and 300 series and Intel's HD 2500 and HD 4000, are not
+  supported.
 - **Linux**: x86-64, a Vulkan driver (Mesa's, or the GPU maker's), and GCC 12 or later or Clang 16
   or later to build the games. OpenGP runs on Ubuntu 22.04, Debian 12 or newer, with an X11
   desktop, or XWayland on a Wayland one.

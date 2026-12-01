@@ -784,9 +784,15 @@ int run(const Game& game, int argc, char** argv) {
     }
     static video::Renderer renderer;
     if (!renderer.init(window, internal_scale(settings.internal_resolution, 0), &error)) {
-      return start_failed("The game cannot draw: " + error +
-                          "\n\nOpenGP needs a graphics card and driver with Vulkan (Windows and Linux) or Metal "
-                          "(macOS). Updating the graphics driver often helps.");
+#if defined(_WIN32)
+      const char* needed = "Vulkan or Direct3D 12 (feature level 11_0)";
+#elif defined(__APPLE__)
+      const char* needed = "Metal";
+#else
+      const char* needed = "Vulkan";
+#endif
+      return start_failed("The game cannot draw: " + error + "\n\nOpenGP needs a graphics card and driver with " +
+                          needed + ". Updating the graphics driver often helps.");
     }
     std::printf("  video:  %s%s\n", renderer.driver(), o.headless ? ", headless" : "");
     std::fflush(stdout);

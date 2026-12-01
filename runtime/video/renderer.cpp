@@ -11,6 +11,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <string_view>
+#include <utility>
 
 #include "os/activity.h"
 #include "os/notice.h"
@@ -25,27 +27,44 @@
 #include "tev_frag_early.h"
 #include "tev_vert.h"
 
-// The same shaders in the Metal Shading Language (see OPENGP_METAL_SHADERS).
+// The same shaders in the Metal Shading Language and as DXBC (see
+// OPENGP_METAL_SHADERS and OPENGP_D3D12_SHADERS), embedded by cmake/embed.cmake.
+#define OPENGP_EMBEDDED_SHADERS(format)                      \
+  extern const unsigned char kTevVert##format[];             \
+  extern const std::size_t kTevVert##format##_size;          \
+  extern const unsigned char kTevFrag##format[];             \
+  extern const std::size_t kTevFrag##format##_size;          \
+  extern const unsigned char kTevFragEarly##format[];        \
+  extern const std::size_t kTevFragEarly##format##_size;     \
+  extern const unsigned char kFullscreenVert##format[];      \
+  extern const std::size_t kFullscreenVert##format##_size;   \
+  extern const unsigned char kCopyFrag##format[];            \
+  extern const std::size_t kCopyFrag##format##_size;         \
+  extern const unsigned char kColorFrag##format[];           \
+  extern const std::size_t kColorFrag##format##_size;        \
+  extern const unsigned char kBlitFrag##format[];            \
+  extern const std::size_t kBlitFrag##format##_size;         \
+  extern const unsigned char kSampleFrag##format[];          \
+  extern const std::size_t kSampleFrag##format##_size;
 #ifdef OPENGP_METAL_SHADERS
-extern const unsigned char kTevVertMsl[];
-extern const std::size_t kTevVertMsl_size;
-extern const unsigned char kTevFragMsl[];
-extern const std::size_t kTevFragMsl_size;
-extern const unsigned char kTevFragEarlyMsl[];
-extern const std::size_t kTevFragEarlyMsl_size;
-extern const unsigned char kFullscreenVertMsl[];
-extern const std::size_t kFullscreenVertMsl_size;
-extern const unsigned char kCopyFragMsl[];
-extern const std::size_t kCopyFragMsl_size;
-extern const unsigned char kColorFragMsl[];
-extern const std::size_t kColorFragMsl_size;
-extern const unsigned char kBlitFragMsl[];
-extern const std::size_t kBlitFragMsl_size;
-extern const unsigned char kSampleFragMsl[];
-extern const std::size_t kSampleFragMsl_size;
-#define OPENGP_SHADER(name) ShaderCode{name, sizeof(name), name##Msl, name##Msl_size}
+OPENGP_EMBEDDED_SHADERS(Msl)
+#define OPENGP_MSL(name) name##Msl, name##Msl_size
 #else
-#define OPENGP_SHADER(name) ShaderCode{name, sizeof(name), nullptr, 0}
+#define OPENGP_MSL(name) nullptr, 0
+#endif
+#ifdef OPENGP_D3D12_SHADERS
+OPENGP_EMBEDDED_SHADERS(Dxbc)
+#define OPENGP_DXBC(name) name##Dxbc, name##Dxbc_size
+#else
+#define OPENGP_DXBC(name) nullptr, 0
+#endif
+#define OPENGP_SHADER(name) ShaderCode{name, sizeof(name), OPENGP_MSL(name), OPENGP_DXBC(name)}
+
+// Before SDL 3.4 (an installed SDL3 may be older), D3D12 always needed
+// resource binding tier 2; the property is then ignored.
+#ifndef SDL_PROP_GPU_DEVICE_CREATE_D3D12_ALLOW_FEWER_RESOURCE_SLOTS_BOOLEAN
+#define SDL_PROP_GPU_DEVICE_CREATE_D3D12_ALLOW_FEWER_RESOURCE_SLOTS_BOOLEAN \
+  "SDL.gpu.device.create.d3d12.allowtier1resourcebinding"
 #endif
 
 namespace video {
@@ -81,6 +100,82 @@ struct CopyUniforms {
   float pixel[4];
   u32 params[4];
   u32 filter[4];
+};
+
+// The GPU APIs the renderer can use, in the order it tries them: SDL's name
+// for the backend and the name players know. Vulkan comes before Direct3D 12,
+// which is for Windows PCs without a Vulkan driver (Intel Haswell and
+// Broadwell graphics, for one); Metal, on macOS, comes first, as SDL would
+// pick it.
+struct Backend {
+  const char* name;
+  const char* title;
+};
+constexpr Backend kBackends[] = {
+#ifdef OPENGP_METAL_SHADERS
+    {"metal", "Metal"},
+#endif
+    {"vulkan", "Vulkan"},
+#ifdef OPENGP_D3D12_SHADERS
+    {"direct3d12", "Direct3D 12"},
+#endif
+};
+
+// The shader formats this build has.
+constexpr SDL_GPUShaderFormat kShaderFormats = SDL_GPU_SHADERFORMAT_SPIRV
+#ifdef OPENGP_METAL_SHADERS
+                                               | SDL_GPU_SHADERFORMAT_MSL
+#endif
+#ifdef OPENGP_D3D12_SHADERS
+                                               | SDL_GPU_SHADERFORMAT_DXBC
+#endif
+    ;
+
+// SDL says why a backend can't be used only in warnings (its error is just
+// "SDL_HINT_GPU_DRIVER vulkan unsupported!"), and GPU warnings aren't shown
+// by default: this collects them while it exists, for the error message.
+// Other messages go to the previous output as before.
+class GpuWarnings {
+ public:
+  GpuWarnings() : priority_(SDL_GetLogPriority(SDL_LOG_CATEGORY_GPU)) {
+    SDL_GetLogOutputFunction(&previous_, &previous_data_);
+    SDL_SetLogOutputFunction(&GpuWarnings::output, this);
+    SDL_SetLogPriority(SDL_LOG_CATEGORY_GPU, std::min(priority_, SDL_LOG_PRIORITY_WARN));
+  }
+  ~GpuWarnings() {
+    SDL_SetLogPriority(SDL_LOG_CATEGORY_GPU, priority_);
+    SDL_SetLogOutputFunction(previous_, previous_data_);
+  }
+  GpuWarnings(const GpuWarnings&) = delete;
+  GpuWarnings& operator=(const GpuWarnings&) = delete;
+
+  // The warnings since the last take(), without SDL's "Vulkan: " or "D3D12: "
+  // prefixes, separated by "; ".
+  std::string take() {
+    std::lock_guard lock(mutex_);
+    return std::exchange(text_, {});
+  }
+
+ private:
+  static void SDLCALL output(void* data, int category, SDL_LogPriority priority, const char* message) {
+    auto* self = static_cast<GpuWarnings*>(data);
+    if (category == SDL_LOG_CATEGORY_GPU && priority >= SDL_LOG_PRIORITY_WARN) {
+      std::string_view text = message;
+      for (std::string_view prefix : {"Vulkan: ", "D3D12: ", "Metal: "})
+        if (text.starts_with(prefix)) text.remove_prefix(prefix.size());
+      std::lock_guard lock(self->mutex_);
+      if (!self->text_.empty()) self->text_ += "; ";
+      self->text_ += text;
+    }
+    if (category != SDL_LOG_CATEGORY_GPU || priority >= self->priority_)
+      self->previous_(self->previous_data_, category, priority, message);
+  }
+
+  SDL_LogPriority priority_;
+  SDL_LogOutputFunction previous_ = nullptr;
+  void* previous_data_ = nullptr;
+  std::mutex mutex_;
+  std::string text_;
 };
 
 }  // namespace
@@ -171,16 +266,19 @@ u64 Renderer::live_texture_bytes() const {
 
 SDL_GPUShader* Renderer::shader(const ShaderCode& code, bool fragment, u32 samplers, u32 uniforms) {
   SDL_GPUShaderCreateInfo info{};
-  if (msl_) {
+  info.format = shader_format_;
+  if (shader_format_ == SDL_GPU_SHADERFORMAT_MSL) {
     info.code = code.msl;
     info.code_size = code.msl_size;
     info.entrypoint = "main0";  // SPIRV-Cross's name for main
-    info.format = SDL_GPU_SHADERFORMAT_MSL;
+  } else if (shader_format_ == SDL_GPU_SHADERFORMAT_DXBC) {
+    info.code = code.dxbc;
+    info.code_size = code.dxbc_size;
+    info.entrypoint = "main";
   } else {
     info.code = reinterpret_cast<const Uint8*>(code.spirv);
     info.code_size = code.spirv_size;
     info.entrypoint = "main";
-    info.format = SDL_GPU_SHADERFORMAT_SPIRV;
   }
   info.stage = fragment ? SDL_GPU_SHADERSTAGE_FRAGMENT : SDL_GPU_SHADERSTAGE_VERTEX;
   info.num_samplers = samplers;
@@ -188,26 +286,71 @@ SDL_GPUShader* Renderer::shader(const ShaderCode& code, bool fragment, u32 sampl
   return SDL_CreateGPUShader(device_, &info);
 }
 
+bool Renderer::create_device(SDL_Window* window, bool debug, std::string* error) {
+  // Each backend in turn, by name (unnamed, SDL would try Direct3D 12 before
+  // Vulkan), until one gives a device that can draw in the window. Every
+  // attempt offers all of this build's shader formats (SDL's own
+  // SDL_GPU_DRIVER hint overrides the name), and the device says which one it
+  // takes.
+  const char* forced = std::getenv("OPENGP_GPU_DRIVER");
+  if (forced && !*forced) forced = nullptr;
+  std::string tried, reasons;
+  GpuWarnings warnings;
+  for (const Backend& backend : kBackends) {
+    if (forced && SDL_strcasecmp(forced, backend.name) != 0) continue;
+    tried += tried.empty() ? "" : " or ";
+    tried += backend.title;
+    SDL_PropertiesID props = SDL_CreateProperties();
+    SDL_SetStringProperty(props, SDL_PROP_GPU_DEVICE_CREATE_NAME_STRING, backend.name);
+    SDL_SetBooleanProperty(props, SDL_PROP_GPU_DEVICE_CREATE_DEBUGMODE_BOOLEAN, debug);
+    SDL_SetBooleanProperty(props, SDL_PROP_GPU_DEVICE_CREATE_SHADERS_SPIRV_BOOLEAN,
+                           (kShaderFormats & SDL_GPU_SHADERFORMAT_SPIRV) != 0);
+    SDL_SetBooleanProperty(props, SDL_PROP_GPU_DEVICE_CREATE_SHADERS_MSL_BOOLEAN,
+                           (kShaderFormats & SDL_GPU_SHADERFORMAT_MSL) != 0);
+    SDL_SetBooleanProperty(props, SDL_PROP_GPU_DEVICE_CREATE_SHADERS_DXBC_BOOLEAN,
+                           (kShaderFormats & SDL_GPU_SHADERFORMAT_DXBC) != 0);
+    // The shaders use no storage buffers or textures, so Direct3D 12's
+    // resource binding tier 1 is enough: Intel Haswell and Broadwell have
+    // only that.
+    SDL_SetBooleanProperty(props, SDL_PROP_GPU_DEVICE_CREATE_D3D12_ALLOW_FEWER_RESOURCE_SLOTS_BOOLEAN, true);
+    device_ = SDL_CreateGPUDeviceWithProperties(props);
+    SDL_DestroyProperties(props);
+
+    std::string why = warnings.take();
+    if (device_) {
+      const SDL_GPUShaderFormat formats = SDL_GetGPUShaderFormats(device_) & kShaderFormats;
+      shader_format_ = formats & SDL_GPU_SHADERFORMAT_SPIRV  ? SDL_GPU_SHADERFORMAT_SPIRV
+                       : formats & SDL_GPU_SHADERFORMAT_DXBC ? SDL_GPU_SHADERFORMAT_DXBC
+                                                             : SDL_GPU_SHADERFORMAT_MSL;
+      if (!window || SDL_ClaimWindowForGPUDevice(device_, window)) return true;
+      why = std::string("could not use the window: ") + SDL_GetError();
+      SDL_DestroyGPUDevice(device_);
+      device_ = nullptr;
+    } else if (why.empty()) {
+      // Nothing logged and SDL's "unsupported" error: SDL found no driver.
+      why = std::strstr(SDL_GetError(), "unsupported") ? "no driver found" : SDL_GetError();
+    }
+    reasons += std::string(reasons.empty() ? "" : ". ") + backend.title + ": " + why;
+  }
+  if (forced) {
+    if (tried.empty()) {
+      *error = std::string("OPENGP_GPU_DRIVER is \"") + forced + "\"; this build has ";
+      for (const Backend& backend : kBackends)
+        *error += std::string(&backend == kBackends ? "" : ", ") + backend.name;
+    } else {
+      *error = std::string("could not create a GPU device with OPENGP_GPU_DRIVER=") + forced + ". " + reasons;
+    }
+    return false;
+  }
+  *error = "could not create a GPU device (" + tried + " is required). " + reasons;
+  return false;
+}
+
 bool Renderer::init(SDL_Window* window, u32 scale, std::string* error) {
   const char* debug_env = std::getenv("OPENGP_GPU_DEBUG");
   const bool debug = debug_env && *debug_env && *debug_env != '0';
-  // Vulkan (SPIR-V), or Metal (MSL) on macOS: SDL picks the first backend
-  // that takes one of the formats (Metal before Vulkan).
-  SDL_GPUShaderFormat formats = SDL_GPU_SHADERFORMAT_SPIRV;
-#ifdef OPENGP_METAL_SHADERS
-  formats |= SDL_GPU_SHADERFORMAT_MSL;
-#endif
-  device_ = SDL_CreateGPUDevice(formats, debug, nullptr);
-  if (!device_) {
-    *error = std::string("could not create a GPU device (Vulkan or Metal is required): ") + SDL_GetError();
-    return false;
-  }
-  msl_ = !(SDL_GetGPUShaderFormats(device_) & SDL_GPU_SHADERFORMAT_SPIRV);
+  if (!create_device(window, debug, error)) return false;
   if (window) {
-    if (!SDL_ClaimWindowForGPUDevice(device_, window)) {
-      *error = std::string("could not use the window for rendering: ") + SDL_GetError();
-      return false;
-    }
     window_ = window;
     SDL_SetGPUSwapchainParameters(device_, window_, SDL_GPU_SWAPCHAINCOMPOSITION_SDR, SDL_GPU_PRESENTMODE_VSYNC);
   }
@@ -558,17 +701,10 @@ void Renderer::begin_efb(SDL_GPUCommandBuffer* cmd) {
   pass_ = SDL_BeginGPURenderPass(cmd, &color, 1, &depth);
   pass_is_efb_ = true;
   bound_pipeline_ = nullptr;
+  vertices_bound_ = false;
   pushed_uniforms_ = ~0u;
   SDL_GPUViewport vp{0, 0, static_cast<float>(efb_width_), static_cast<float>(efb_height_), 0.0f, 1.0f};
   SDL_SetGPUViewport(pass_, &vp);
-  if (vertex_buffer_) {
-    SDL_GPUBufferBinding vb{vertex_buffer_, 0};
-    SDL_BindGPUVertexBuffers(pass_, 0, &vb, 1);
-  }
-  if (index_buffer_) {
-    SDL_GPUBufferBinding ib{index_buffer_, 0};
-    SDL_BindGPUIndexBuffer(pass_, &ib, SDL_GPU_INDEXELEMENTSIZE_32BIT);
-  }
   const float host[4] = {static_cast<float>(scale_), static_cast<float>((efb_logical_width_ - gx::kEfbWidth) / 2), 0, 0};
   SDL_PushGPUFragmentUniformData(cmd, 1, host, sizeof(host));
 }
@@ -586,6 +722,22 @@ void Renderer::draw(const gx::Frame& f, const gx::DrawCmd& d) {
   if (pipeline != bound_pipeline_) {
     SDL_BindGPUGraphicsPipeline(pass_, pipeline);
     bound_pipeline_ = pipeline;
+  }
+  // SDL's Direct3D 12 backend (3.4) takes the vertex stride from the pipeline
+  // of the first draw after the vertex buffer is bound, and keeps it for the
+  // rest of the pass. A clear (no vertex input, stride 0) drawing first would
+  // collapse every later draw to one vertex, so the buffers are bound here,
+  // after a TEV pipeline, rather than when the pass begins.
+  if (!vertices_bound_) {
+    if (vertex_buffer_) {
+      SDL_GPUBufferBinding vb{vertex_buffer_, 0};
+      SDL_BindGPUVertexBuffers(pass_, 0, &vb, 1);
+    }
+    if (index_buffer_) {
+      SDL_GPUBufferBinding ib{index_buffer_, 0};
+      SDL_BindGPUIndexBuffer(pass_, &ib, SDL_GPU_INDEXELEMENTSIZE_32BIT);
+    }
+    vertices_bound_ = true;
   }
   SDL_Rect scissor{s.scissor[0] * static_cast<int>(scale_), s.scissor[1] * static_cast<int>(scale_),
                    s.scissor[2] * static_cast<int>(scale_), s.scissor[3] * static_cast<int>(scale_)};

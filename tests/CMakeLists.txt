@@ -86,6 +86,19 @@ if(TARGET opengp_input)
   add_test(NAME controls COMMAND test_controls)
 endif()
 
+# The renderer on a GPU, off screen (skipped without one). On Windows, again
+# on Direct3D 12, which the renderer otherwise uses only without Vulkan.
+if(TARGET opengp_video)
+  add_executable(test_renderer test_renderer.cpp)
+  target_link_libraries(test_renderer PRIVATE opengp_video doctest opengp_warnings)
+  add_test(NAME renderer COMMAND test_renderer)
+  set_tests_properties(renderer PROPERTIES SKIP_RETURN_CODE 77)
+  if(OPENGP_D3D12_SHADERS)
+    add_test(NAME renderer_d3d12 COMMAND test_renderer)
+    set_tests_properties(renderer_d3d12 PROPERTIES SKIP_RETURN_CODE 77 ENVIRONMENT "OPENGP_GPU_DRIVER=direct3d12")
+  endif()
+endif()
+
 if(TARGET opengp_audio)
   add_executable(test_audio test_audio.cpp)
   target_link_libraries(test_audio PRIVATE opengp_audio doctest opengp_warnings)
