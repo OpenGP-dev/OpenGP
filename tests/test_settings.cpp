@@ -43,6 +43,7 @@ TEST_CASE("settings: save and load round trip") {
   s.internal_resolution = 3;
   s.vsync = false;
   s.even_pacing = true;
+  s.graphics_api = app::GraphicsApi::Direct3D12;
   s.volume = 42;
   s.free_play = true;
   s.card = "Mario's \"best\" card";
@@ -83,6 +84,14 @@ TEST_CASE("settings: partial files, clamping and errors") {
   CHECK(error.find("5:4") != std::string::npos);
   CHECK(s.aspect == app::AspectRatio::Wide16x9);
   CHECK_FALSE(s.vsync);
+  write(path, "[video]\ngraphics_api = \"vulkan\"\n");
+  REQUIRE_MESSAGE(app::load_settings(path.string(), &s, &error), error);
+  CHECK(error.empty());
+  CHECK(s.graphics_api == app::GraphicsApi::Vulkan);
+  write(path, "[video]\ngraphics_api = \"opengl\"\n");
+  REQUIRE(app::load_settings(path.string(), &s, &error));
+  CHECK(error.find("opengl") != std::string::npos);
+  CHECK(s.graphics_api == app::GraphicsApi::Vulkan);
   // A file that cannot be parsed at all.
   write(path, "[video\n");
   CHECK_FALSE(app::load_settings(path.string(), &s, &error));

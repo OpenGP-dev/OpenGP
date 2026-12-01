@@ -20,6 +20,7 @@
 #include <deque>
 #include <memory>
 #include <mutex>
+#include <span>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -103,12 +104,22 @@ class Renderer {
 
   static constexpr u32 kMaxScale = 8;
 
+  // A GPU API this build can draw with: SDL's name for it ("metal", "vulkan"
+  // or "direct3d12") and the name players see.
+  struct Backend {
+    const char* name;
+    const char* title;
+  };
+  // This build's GPU APIs, in the order they are tried: Metal on macOS, then
+  // Vulkan, then Direct3D 12 on Windows.
+  static std::span<const Backend> backends();
+
   // `window` may be null: frames are then rendered off screen (for
   // screenshots). `scale` is the internal resolution (1 = native). Uses the
-  // first GPU API that works (Metal on macOS, then Vulkan, then Direct3D 12 on
-  // Windows), or the one the OPENGP_GPU_DRIVER environment variable names
-  // (metal, vulkan or direct3d12).
-  bool init(SDL_Window* window, u32 scale, std::string* error);
+  // first GPU API that works, trying `preferred` (a Backend name; null or
+  // unknown for none) before the others. The OPENGP_GPU_DRIVER environment
+  // variable overrides both: it names the only API to try.
+  bool init(SDL_Window* window, u32 scale, std::string* error, const char* preferred = nullptr);
 
   // Changes the internal resolution from the next frame on.
   void set_scale(u32 scale);
@@ -146,7 +157,7 @@ class Renderer {
     bool uploaded = false;  // a decoded texture (not an EFB copy target)
   };
 
-  bool create_device(SDL_Window* window, bool debug, std::string* error);
+  bool create_device(SDL_Window* window, bool debug, const char* preferred, std::string* error);
   SDL_GPUGraphicsPipeline* tev_pipeline(gx::PipelineKey key);
   SDL_GPUGraphicsPipeline* clear_pipeline(bool color, bool alpha, bool depth);
   SDL_GPUSampler* sampler(u32 mode0, u32 mode1, bool native_lod);

@@ -102,6 +102,7 @@
       ],
       "defaults": { "video/even_pacing": "false" }
     },
+@OPENGP_RECOMPLAUNCHER_GRAPHICS_API@
     {
       "id": "volume", "label": "Volume", "group": "Sound",
       "help": "The game's volume, in percent.",

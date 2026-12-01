@@ -21,6 +21,15 @@ enum class AspectRatio : u8 {
   Wide21x9,
 };
 
+// The GPU API to try first (the others follow if it can't be used). Only
+// Windows builds have more than one: Vulkan and Direct3D 12.
+enum class GraphicsApi : u8 {
+  Auto,  // Metal on macOS, else Vulkan, then Direct3D 12 on Windows
+  Vulkan,
+  Direct3D12,
+  Metal,
+};
+
 // Where the cabinet's camera (the NamCam2) gets its pictures.
 enum class CameraSource : u8 {
   Off,          // no camera: the game takes no photos
@@ -36,6 +45,7 @@ struct Settings {
   u32 internal_resolution = 0;  // 0: from the window's size, else 1 to 8 times 640x528
   bool vsync = true;
   bool even_pacing = false;  // show each frame at the game's next retrace (even, for FreeSync/G-Sync)
+  GraphicsApi graphics_api = GraphicsApi::Auto;  // read at start-up: changes take effect when the game restarts
 
   // [audio]
   int volume = 100;  // percent
@@ -76,6 +86,11 @@ bool save_settings(const std::string& path, const Settings& settings, std::strin
 // "webcam", "test").
 const char* camera_name(CameraSource camera);
 bool parse_camera(const std::string& name, CameraSource* camera);
+
+// Graphics API names as used in the file ("auto", "vulkan", "direct3d12",
+// "metal"). Apart from "auto", they are video::Renderer::Backend names.
+const char* graphics_api_name(GraphicsApi api);
+bool parse_graphics_api(const std::string& name, GraphicsApi* api);
 
 // Aspect ratio names as used in the file and on the command line ("auto",
 // "4:3", "16:9", "16:10", "21:9").

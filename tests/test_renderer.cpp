@@ -199,6 +199,48 @@ TEST_CASE("a frame renders the same on every GPU API") {
   SDL_Quit();
 }
 
+TEST_CASE("the preferred GPU API is tried first, and the others after it") {
+  if (!SDL_Init(SDL_INIT_VIDEO)) {
+    MESSAGE("skipped: no video (" << SDL_GetError() << ")");
+    g_skipped = true;
+    return;
+  }
+  std::string default_driver;
+  {
+    video::Renderer renderer;
+    std::string error;
+    if (renderer.init(nullptr, 1, &error)) {
+      default_driver = renderer.driver();
+    } else if (error.starts_with("could not create a GPU device")) {
+      MESSAGE("skipped: " << error);
+      g_skipped = true;
+    } else {
+      FAIL(error);
+    }
+  }
+  if (!default_driver.empty()) {
+    // Whichever API is preferred, the game draws: one that can't be used here
+    // gives way to the others.
+    for (const video::Renderer::Backend& backend : video::Renderer::backends()) {
+      CAPTURE(backend.name);
+      video::Renderer renderer;
+      std::string error;
+      REQUIRE_MESSAGE(renderer.init(nullptr, 1, &error, backend.name), error);
+      MESSAGE("preferring " << std::string(backend.name) << ": " << std::string(renderer.driver()));
+      // The preferred API, or if it can't be used, the one used without a
+      // preference (the first that works).
+      const std::string driver = renderer.driver();
+      CHECK((driver == backend.name || driver == default_driver));
+    }
+    // A name this build doesn't have is no preference.
+    video::Renderer renderer;
+    std::string error;
+    REQUIRE_MESSAGE(renderer.init(nullptr, 1, &error, "opengl"), error);
+    CHECK(std::string(renderer.driver()) == default_driver);
+  }
+  SDL_Quit();
+}
+
 int main(int argc, char** argv) {
   doctest::Context context(argc, argv);
   const int result = context.run();

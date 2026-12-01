@@ -42,7 +42,28 @@ std::string quoted(const std::string& s) {
 constexpr std::pair<CameraSource, const char*> kCameras[] = {
     {CameraSource::Off, "off"}, {CameraSource::Webcam, "webcam"}, {CameraSource::TestPattern, "test"}};
 
+constexpr std::pair<GraphicsApi, const char*> kGraphicsApis[] = {{GraphicsApi::Auto, "auto"},
+                                                                 {GraphicsApi::Vulkan, "vulkan"},
+                                                                 {GraphicsApi::Direct3D12, "direct3d12"},
+                                                                 {GraphicsApi::Metal, "metal"}};
+
 }  // namespace
+
+const char* graphics_api_name(GraphicsApi api) {
+  for (const auto& [a, name] : kGraphicsApis)
+    if (a == api) return name;
+  return "auto";
+}
+
+bool parse_graphics_api(const std::string& name, GraphicsApi* api) {
+  for (const auto& [a, n] : kGraphicsApis) {
+    if (name == n) {
+      *api = a;
+      return true;
+    }
+  }
+  return false;
+}
 
 const char* camera_name(CameraSource camera) {
   for (const auto& [c, name] : kCameras)
@@ -120,6 +141,8 @@ bool load_settings(const std::string& path, Settings* settings, std::string* err
       std::clamp(video["internal_resolution"].value_or(static_cast<int>(s.internal_resolution)), 0, 8));
   s.vsync = video["vsync"].value_or(s.vsync);
   s.even_pacing = video["even_pacing"].value_or(s.even_pacing);
+  if (const auto api = video["graphics_api"].value<std::string>(); api && !parse_graphics_api(*api, &s.graphics_api))
+    warn("unknown graphics_api \"" + *api + "\" (kept " + graphics_api_name(s.graphics_api) + ")");
   s.volume = std::clamp(root["audio"]["volume"].value_or(s.volume), 0, 100);
   const auto game = root["game"];
   s.free_play = game["free_play"].value_or(s.free_play);
@@ -167,6 +190,11 @@ bool save_settings(const std::string& path, const Settings& s, std::string* erro
          "even_pacing = "
       << (s.even_pacing ? "true" : "false")
       << "\n"
+         "# The graphics API to try first: \"auto\", \"vulkan\" or \"direct3d12\" (Windows), or \"metal\"\n"
+         "# (macOS). If it can't be used, the others are tried. Read when the game starts.\n"
+         "graphics_api = \""
+      << graphics_api_name(s.graphics_api)
+      << "\"\n"
          "\n"
          "[audio]\n"
          "volume = "
