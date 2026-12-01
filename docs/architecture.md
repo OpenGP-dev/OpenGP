@@ -315,7 +315,8 @@ Rendering is split in two, with plain data (`gx::Frame`, `runtime/gx/frame.h`) i
     write guest memory). A copy to the XFB ends the frame.
 - **Renderer** (`video::Renderer`, on the main thread, which owns the window). It runs the
   frames through SDL3's GPU API: Vulkan, or Metal on macOS, or Direct3D 12 on Windows PCs where
-  Vulkan can't be used (the renderer tries them in that order; `OPENGP_GPU_DRIVER` picks one). The
+  Vulkan can't be used (the renderer tries them in that order, after the player's Graphics API setting if it names one;
+  `OPENGP_GPU_DRIVER` picks one). The
   EFB is a colour and depth render target (640x528 times the internal resolution scale).
   `shaders/tev.frag` is the TEV ubershader, ported from Dolphin's, with its integer arithmetic.
   The shaders are GLSL, compiled to SPIR-V at build time and converted with SPIRV-Cross: for

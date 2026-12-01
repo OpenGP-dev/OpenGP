@@ -48,7 +48,7 @@ ask first.
 | Page | Settings |
 |------|----------|
 | Game | The Mario Card you hold; pausing; Discord; free play |
-| Video | Full screen, aspect ratio, internal resolution, VSync, even frame pacing |
+| Video | Full screen, aspect ratio, internal resolution, VSync, even frame pacing, graphics API (Windows) |
 | Sound | Volume |
 | Controls | The keys, buttons and axes for each control; steering speed, dead zones, force feedback |
 | Camera | The webcam (or the test pattern) the game takes your photo with |
@@ -83,7 +83,7 @@ the pause control does nothing, and the menu opens over the running game.
 The menu's settings are saved in `user/settings.toml` when the menu closes and when the game quits,
 along with the window's size. The file can be edited by hand; command-line options (see
 [building.md](building.md#running)) override it for one run without changing it. An aspect ratio
-or camera source OpenGP does not know keeps its setting, and the game says so on screen; other
+camera source or graphics API OpenGP does not know keeps its setting, and the game says so on screen; other
 values of the wrong type are ignored, and numbers out of range are brought into range. A file it
 cannot read at all is kept as `settings.toml.bad`, for you to fix, and the defaults are used. If
 a setting, a Mario Card or a screenshot cannot be saved (a folder you cannot write to, a full
@@ -115,6 +115,15 @@ the motion slightly uneven. With **Even frame pacing** (Video tab, off by defaul
 even_pacing` in `user/settings.toml`), OpenGP holds each frame until the game's next tick, as a
 cabinet's display does, so the frames come evenly spaced. It costs about half a frame (8 ms) of
 delay, and matters most in fullscreen with FreeSync or G-Sync.
+
+### Graphics API (Windows)
+
+On Windows, OpenGP draws with Vulkan, or with Direct3D 12 where Vulkan doesn't work (older Intel
+graphics such as the HD 4400, for one). **Graphics API** (Video tab, **Auto** by default;
+`[video] graphics_api` in `user/settings.toml`: `"auto"`, `"vulkan"` or `"direct3d12"`) picks the
+one to try first, for a PC whose Vulkan driver is installed but draws wrongly or crashes. If the
+one chosen can't be used, the other is, so the game still starts. The change takes effect when
+the game restarts, and the Video tab's **Renderer** line shows the one in use.
 
 ### 60 Hz and 120 Hz displays
 

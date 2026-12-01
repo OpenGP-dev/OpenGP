@@ -13,6 +13,7 @@
 #include <cmath>
 #include <cstdio>
 #include <filesystem>
+#include <span>
 #include <string_view>
 #include <utility>
 
@@ -641,6 +642,26 @@ void Menu::page_video(MenuModel& m) {
   w::row_toggle({"VSync", "Lock the frame rate to your monitor. May cause input delay and screen tearing."}, &s.vsync);
   w::row_toggle({"Frame pacing (experimental)", "Syncs frame times to those of the original cabinet: smoother with FreeSync or G-Sync, but adds a slight delay."}, &s.even_pacing);
   w::row_text({"Renderer", ""}, m.video_info.c_str());
+
+  // Only Windows builds have a choice (Vulkan and Direct3D 12).
+  const std::span<const video::Renderer::Backend> backends = video::Renderer::backends();
+  if (backends.size() > 1) {
+    std::vector<std::string> labels = {"Auto"};
+    std::vector<GraphicsApi> values = {GraphicsApi::Auto};
+    for (const video::Renderer::Backend& b : backends) {
+      GraphicsApi api;
+      if (!parse_graphics_api(b.name, &api)) continue;
+      labels.emplace_back(b.title);
+      values.push_back(api);
+    }
+    int api = 0;
+    for (size_t i = 0; i < values.size(); ++i)
+      if (values[i] == s.graphics_api) api = static_cast<int>(i);
+    if (w::row_choice({"Graphics API", "Which graphics API draws the game. Auto uses Vulkan, or Direct3D 12 where Vulkan doesn't work. If the one chosen can't be used, the other is."},
+                      &api, labels))
+      s.graphics_api = values[static_cast<size_t>(api)];
+    if (m.video_restart_needed) w::info_box("The graphics API changes when the game restarts.");
+  }
 }
 
 void Menu::page_sound(MenuModel& m) {

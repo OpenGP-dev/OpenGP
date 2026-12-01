@@ -107,10 +107,7 @@ struct CopyUniforms {
 // which is for Windows PCs without a Vulkan driver (Intel Haswell and
 // Broadwell graphics, for one); Metal, on macOS, comes first, as SDL would
 // pick it.
-struct Backend {
-  const char* name;
-  const char* title;
-};
+using Backend = Renderer::Backend;
 constexpr Backend kBackends[] = {
 #ifdef OPENGP_METAL_SHADERS
     {"metal", "Metal"},
@@ -286,17 +283,25 @@ SDL_GPUShader* Renderer::shader(const ShaderCode& code, bool fragment, u32 sampl
   return SDL_CreateGPUShader(device_, &info);
 }
 
-bool Renderer::create_device(SDL_Window* window, bool debug, std::string* error) {
+std::span<const Renderer::Backend> Renderer::backends() { return kBackends; }
+
+bool Renderer::create_device(SDL_Window* window, bool debug, const char* preferred, std::string* error) {
   // Each backend in turn, by name (unnamed, SDL would try Direct3D 12 before
-  // Vulkan), until one gives a device that can draw in the window. Every
-  // attempt offers all of this build's shader formats (SDL's own
-  // SDL_GPU_DRIVER hint overrides the name), and the device says which one it
-  // takes.
+  // Vulkan), until one gives a device that can draw in the window: the
+  // preferred one first, then the rest in kBackends' order. Every attempt
+  // offers all of this build's shader formats (SDL's own SDL_GPU_DRIVER hint
+  // overrides the name), and the device says which one it takes.
   const char* forced = std::getenv("OPENGP_GPU_DRIVER");
   if (forced && !*forced) forced = nullptr;
+  std::vector<const Backend*> order;
+  for (const Backend& backend : kBackends)
+    if (preferred && SDL_strcasecmp(preferred, backend.name) == 0) order.push_back(&backend);
+  for (const Backend& backend : kBackends)
+    if (order.empty() || order.front() != &backend) order.push_back(&backend);
   std::string tried, reasons;
   GpuWarnings warnings;
-  for (const Backend& backend : kBackends) {
+  for (const Backend* b : order) {
+    const Backend& backend = *b;
     if (forced && SDL_strcasecmp(forced, backend.name) != 0) continue;
     tried += tried.empty() ? "" : " or ";
     tried += backend.title;
@@ -346,10 +351,10 @@ bool Renderer::create_device(SDL_Window* window, bool debug, std::string* error)
   return false;
 }
 
-bool Renderer::init(SDL_Window* window, u32 scale, std::string* error) {
+bool Renderer::init(SDL_Window* window, u32 scale, std::string* error, const char* preferred) {
   const char* debug_env = std::getenv("OPENGP_GPU_DEBUG");
   const bool debug = debug_env && *debug_env && *debug_env != '0';
-  if (!create_device(window, debug, error)) return false;
+  if (!create_device(window, debug, preferred, error)) return false;
   if (window) {
     window_ = window;
     SDL_SetGPUSwapchainParameters(device_, window_, SDL_GPU_SWAPCHAINCOMPOSITION_SDR, SDL_GPU_PRESENTMODE_VSYNC);

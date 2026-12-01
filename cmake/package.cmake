@@ -160,6 +160,21 @@ install(FILES ${PROJECT_SOURCE_DIR}/tools/installer/ISO-README.txt DESTINATION I
 # How RecompLauncher (recomplauncher.com) sets the package up, next to the
 # launcher. Its setup step is versioned with the package: each version builds
 # the game again.
+# Only Windows has a choice of graphics API (Vulkan or Direct3D 12), so only
+# its package offers the setting; the others get an empty line.
+set(OPENGP_RECOMPLAUNCHER_GRAPHICS_API "")
+if(WIN32)
+  set(OPENGP_RECOMPLAUNCHER_GRAPHICS_API [=[    {
+      "id": "graphics_api", "label": "Graphics API", "group": "Video",
+      "help": "Which graphics API draws the game. Automatic uses Vulkan, or Direct3D 12 where Vulkan doesn't work. If the one chosen can't be used, the other is.",
+      "choices": [
+        { "label": "Automatic", "set": { "video/graphics_api": "\"auto\"" } },
+        { "label": "Vulkan", "set": { "video/graphics_api": "\"vulkan\"" } },
+        { "label": "Direct3D 12", "set": { "video/graphics_api": "\"direct3d12\"" } }
+      ],
+      "defaults": { "video/graphics_api": "\"auto\"" }
+    },]=])
+endif()
 configure_file(${PROJECT_SOURCE_DIR}/tools/installer/recomplauncher.json.in
                ${CMAKE_BINARY_DIR}/package/recomplauncher.json @ONLY)
 install(FILES ${CMAKE_BINARY_DIR}/package/recomplauncher.json DESTINATION .)

@@ -40,6 +40,7 @@ struct MenuModel {
   triforce::LinkStatus link;         // what the link to other cabinets sees
   bool discord = false;              // Discord is connected (for Rich Presence)
   bool restart_needed = false;       // a camera or link setting differs from the running one
+  bool video_restart_needed = false; // the graphics API setting differs from the running one
   std::function<void()> quit;
   std::function<void()> test_menu;  // restarts into the game's test menu (if it has one)
   // Live performance information, kept in memory only.

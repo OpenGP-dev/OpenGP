@@ -289,6 +289,7 @@ Settings settings_to_save(const Settings& file, const Settings& start, const Set
   OPENGP_KEEP_CHANGE(internal_resolution);
   OPENGP_KEEP_CHANGE(vsync);
   OPENGP_KEEP_CHANGE(even_pacing);
+  OPENGP_KEEP_CHANGE(graphics_api);
   OPENGP_KEEP_CHANGE(volume);
   OPENGP_KEEP_CHANGE(free_play);
   OPENGP_KEEP_CHANGE(pause_in_menu);
@@ -783,7 +784,9 @@ int run(const Game& game, int argc, char** argv) {
       SDL_ShowWindow(window);
     }
     static video::Renderer renderer;
-    if (!renderer.init(window, internal_scale(settings.internal_resolution, 0), &error)) {
+    const char* graphics_api =
+        settings.graphics_api == GraphicsApi::Auto ? nullptr : graphics_api_name(settings.graphics_api);
+    if (!renderer.init(window, internal_scale(settings.internal_resolution, 0), &error, graphics_api)) {
 #if defined(_WIN32)
       const char* needed = "Vulkan or Direct3D 12 (feature level 11_0)";
 #elif defined(__APPLE__)
@@ -1014,6 +1017,7 @@ int run(const Game& game, int argc, char** argv) {
       model.link = machine.network().link_status();
       model.restart_needed = settings.camera != start_settings.camera || settings.webcam != start_settings.webcam ||
                              settings.cabinet != start_settings.cabinet || settings.lan != start_settings.lan;
+      model.video_restart_needed = settings.graphics_api != start_settings.graphics_api;
       const SDL_WindowFlags window_flags = window ? SDL_GetWindowFlags(window) : 0;
       const bool background = window && ((window_flags & SDL_WINDOW_MINIMIZED) || !(window_flags & SDL_WINDOW_INPUT_FOCUS));
       const bool paused = !linked && (pause_pressed || (menu.is_open() && settings.pause_in_menu) ||

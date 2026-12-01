@@ -142,7 +142,7 @@ Environment variables for debugging:
 | `OPENGP_LOG_FFB=1` | the forces the game sends to the steering wheel |
 | `OPENGP_LOG_DISCORD=1` | what Discord Rich Presence shows, each time it changes; headless runs show it too (on Discord as well, if it runs) |
 | `OPENGP_GPU_DEBUG=1` | enables the GPU API's validation (needs the Vulkan SDK's validation layers; for Direct3D 12, Windows' optional "Graphics Tools" feature) |
-| `OPENGP_GPU_DRIVER=<api>` | (not a log) uses that GPU API only: `vulkan`, `direct3d12` (Windows) or `metal` (macOS), instead of the first that works (Metal, then Vulkan, then Direct3D 12). For testing the Direct3D 12 renderer on a PC that has Vulkan |
+| `OPENGP_GPU_DRIVER=<api>` | (not a log) uses that GPU API only: `vulkan`, `direct3d12` (Windows) or `metal` (macOS), instead of the first that works (Metal, then Vulkan, then Direct3D 12). Overrides the Graphics API setting (`[video] graphics_api`), which only says which one to try first. For testing the Direct3D 12 renderer on a PC that has Vulkan |
 | `OPENGP_GX_DUMP=<n>` | every draw (with its pipeline state), texture, EFB copy and clear of frame *n* |
 | `OPENGP_EFB_SYNC=1` | (not a log) CPU reads of the EFB wait for the GPU instead of returning the previous frame's contents |
 | `OPENGP_FRAME_LOG=1` | each frame's duration, time in draws and vertex count |
