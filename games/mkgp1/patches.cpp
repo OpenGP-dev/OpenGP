@@ -4,6 +4,7 @@
 
 #include "arcade.h"
 #include "cabinet.h"
+#include "calibration.h"
 #include "camera_use.h"
 #include "ppc_recomp_shared.h"
 #include "sdk_hle.h"
@@ -25,6 +26,23 @@ PPC_FUNC(fn_8007A5CC) {
   __imp__fn_8007A5CC(ctx, base);
   camera_use::on_settings_loaded(base, 0x804B3B40u);
   cabinet::on_settings_loaded(base, 0x804B3B40u);
+}
+
+// The wheel and pedal calibration (as in GP 2): always a new backup's
+// (calibration.h).
+PPC_FUNC(JvsInput_SetSteeringCalibration) {
+  ctx.gpr[3] = calibration::steering(ctx.gpr[3]);
+  __imp__JvsInput_SetSteeringCalibration(ctx, base);
+}
+
+PPC_FUNC(JvsInput_SetAccelCalibration) {
+  ctx.gpr[3] = calibration::gas(ctx.gpr[3]);
+  __imp__JvsInput_SetAccelCalibration(ctx, base);
+}
+
+PPC_FUNC(JvsInput_SetBrakeCalibration) {
+  ctx.gpr[3] = calibration::brake(ctx.gpr[3]);
+  __imp__JvsInput_SetBrakeCalibration(ctx, base);
 }
 
 // The media board's "this cabinet's address" (as in GP 2), with the

@@ -323,10 +323,18 @@ With a coin, start and the menus, the game goes from attract mode into a race, a
   coin counter itself and never decrements it.
 - **Analog ranges**: the game calibrates the wheel and pedals from its settings block
   (`0x805986C0`: steering centre `+0x34`, default `0x7FFF`; gas and brake rest positions `+0x40`
-  and `+0x3C`, default 0), at start-up and in the test menu's handle set-up. Steering then spans
+  and `+0x3C`, default 0) at start-up, and from what the controls read at the time in the test
+  menu's handle set-up (`HandleInitialize_Page`) and when the I/O test's calibration page closes
+  (`VolumeCalibration_Dtor`, the lowest each pedal read while it was open). Steering then spans
   the centre +/- `0x5000` (0 is full left), and a pedal reads from `0x800` above its rest position
   to `0x4000` further. The I/O board scales the controls to exactly that range
-  (`triforce/mkgp.cpp`). The decomp names the setters `JvsInput_Set*Calibration`.
+  (`triforce/mkgp.cpp`), so OpenGP keeps the defaults: the setters
+  (`JvsInput_SetSteeringCalibration`, `JvsInput_SetAccelCalibration`,
+  `JvsInput_SetBrakeCalibration`) always get them (`games/common/calibration.cpp`). A calibration
+  taken while a pedal read half pressed made half pressed the pedal's rest, so it never reached
+  full. At start-up `JvsInput_ResetCalibration` first prints a cabinet's factory values
+  (`clInputJAMMA::AX 30500`, `R 35000`, `L 29000`; `R` is the gas, `L` the brake) before the
+  settings replace them.
 - **Force feedback**: centering and friction are 0 to about `0x7FFF` (a race uses `0x2800` and
   `0x1E00`); **roll is a signed push centred on `0x8000`**: `0x7F00`/`0x8100` alternate as the
   road's buzz, bumps and hits reach `0x5800`/`0xA800`. It is 0 while force feedback is off (menus).

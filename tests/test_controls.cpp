@@ -178,12 +178,12 @@ namespace {
 struct VirtualPedals {
   SDL_JoystickID id = 0;
   SDL_Joystick* joystick = nullptr;
-  VirtualPedals() {
+  explicit VirtualPedals(const char* name = "OpenGP test pedals") {
     SDL_VirtualJoystickDesc desc;
     SDL_INIT_INTERFACE(&desc);
     desc.type = SDL_JOYSTICK_TYPE_UNKNOWN;
     desc.naxes = 3;
-    desc.name = "OpenGP test pedals";
+    desc.name = name;
     id = SDL_AttachVirtualJoystick(&desc);
     if (id) joystick = SDL_OpenJoystick(id);
   }
@@ -241,5 +241,81 @@ TEST_CASE("a pedal reads released until it reports, and binds the right way roun
   fresh.set(1, -32768);
   pump(in);
   CHECK_FALSE(in.capturing());
-  CHECK(in.bindings(Kind::Joystick, control("brake")) == Names{"-axis1"});
+  CHECK(in.bindings(Kind::Joystick, control("brake")) == Names{"-axis1 @ OpenGP test pedals"});
+}
+
+TEST_CASE("a joystick input can name its device, and keeps it when saved") {
+  const fs::path path = temp_file("devices.toml");
+  std::ofstream(path) << "[keyboard]\nitem = [\"Space @ Keyboard\"]\n"
+                         "[joystick]\ngas = [\"-axis2 @ FANATEC Wheel\", \"axis1+@ Odd \\\"Box\\\" @ 2\"]\n"
+                         "brake = [\"button3 @ \", \"hat0up @ Pad\"]\n";
+  HostInput in;
+  std::string error;
+  REQUIRE_MESSAGE(in.load(path.string(), &error), error);
+  // A device is the joystick's only, and not an empty one.
+  CHECK(error.find("Space @ Keyboard") != std::string::npos);
+  CHECK(error.find("button3 @") != std::string::npos);
+  CHECK(in.bindings(Kind::Joystick, control("gas")) == Names{"-axis2 @ FANATEC Wheel", "axis1+ @ Odd \"Box\" @ 2"});
+  CHECK(in.binding_labels(Kind::Joystick, control("gas")) == Names{"-axis2 (FANATEC Wheel)", "axis1+ (Odd \"Box\" @ 2)"});
+  CHECK(in.bindings(Kind::Joystick, control("brake")) == Names{"hat0up @ Pad"});
+
+  in.remove_binding(Kind::Joystick, control("brake"), 0);
+  REQUIRE_MESSAGE(in.save(&error), error);
+  HostInput again;
+  error.clear();
+  REQUIRE_MESSAGE(again.load(path.string(), &error), error);
+  CHECK(error.empty());
+  CHECK(again.bindings(Kind::Joystick, control("gas")) == Names{"-axis2 @ FANATEC Wheel", "axis1+ @ Odd \"Box\" @ 2"});
+  CHECK(again.bindings(Kind::Joystick, control("brake")).empty());
+}
+
+TEST_CASE("another joystick's axis doesn't press the pedals (issue #19)") {
+  // Gas bound in the menu, on the pedals; brake from an older file, on every
+  // joystick.
+  const fs::path path = temp_file("two-devices.toml");
+  std::ofstream(path) << "[keyboard]\ngas = []\nbrake = []\n"
+                         "[joystick]\nsteer = []\ngas = [\"-axis2 @ OpenGP test pedals\"]\nbrake = [\"-axis1\"]\n";
+  HostInput in;
+  std::string error;
+  REQUIRE_MESSAGE(in.load(path.string(), &error), error);
+  if (!in.init(&error)) {
+    MESSAGE("no joystick support here: " << error);
+    return;
+  }
+  VirtualPedals pedals;
+  VirtualPedals stick("OpenGP test stick");  // its axes rest in the middle
+  REQUIRE(pedals.joystick);
+  REQUIRE(stick.joystick);
+  pedals.set(1, 32767);  // released
+  pedals.set(2, 32767);
+  stick.set(0, 200);  // a virtual joystick reports all its axes: 200, 0, 0
+  pump(in);
+  // The stick's axes, at rest, would read half pressed for both.
+  triforce::Controls c = in.poll();
+  CHECK(c.gas == doctest::Approx(0.0f));
+  CHECK(c.brake == doctest::Approx(0.0f));
+  // Nor does moving them press the pedals.
+  stick.set(1, -32768);
+  stick.set(2, -32768);
+  pump(in);
+  c = in.poll();
+  CHECK(c.gas == doctest::Approx(0.0f));
+  CHECK(c.brake == doctest::Approx(0.0f));
+  // The pedals do.
+  pedals.set(1, -32768);
+  pedals.set(2, -32768);
+  pump(in);
+  c = in.poll();
+  CHECK(c.gas == doctest::Approx(1.0f));
+  CHECK(c.brake == doctest::Approx(1.0f));
+
+  // Binding the brake again in the menu puts it on the pedals, in place of
+  // the one on every joystick.
+  pedals.set(1, 32767);
+  pump(in);
+  in.start_capture(Kind::Joystick, control("brake"));
+  pedals.set(1, -32768);
+  pump(in);
+  CHECK_FALSE(in.capturing());
+  CHECK(in.bindings(Kind::Joystick, control("brake")) == Names{"-axis1 @ OpenGP test pedals"});
 }

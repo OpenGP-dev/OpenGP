@@ -6,7 +6,8 @@
 //
 // Bindings come from a TOML file (user/controls.toml), which is written with
 // the defaults (see kDefaultConfig in host.cpp) the first time. Every
-// connected device works at once.
+// connected device works at once. Joysticks share one set of bindings, and
+// one bound in the menu works only on the device it was bound on.
 //
 // Force feedback: wheels with haptics get the game's centering spring,
 // friction and roll (a push to one side); gamepads rumble when it is strong.
@@ -76,11 +77,13 @@ class HostInput {
   std::vector<std::string> bindings(DeviceKind kind, std::size_t control) const;
   // The same, named for the player: keys as the keyboard's layout prints them
   // (the file keeps the key's place, so "Q" on a QWERTY keyboard shows as "A"
-  // on an AZERTY one).
+  // on an AZERTY one), and a joystick's device after its input
+  // ("-axis2 (FANATEC Wheel)").
   std::vector<std::string> binding_labels(DeviceKind kind, std::size_t control) const;
   void remove_binding(DeviceKind kind, std::size_t control, std::size_t index);
   // Waits for the next input of that kind (a key, a button, a hat, or an
-  // axis moved well away from where it was) and adds it to the control.
+  // axis moved well away from where it was) and adds it to the control; a
+  // joystick's, with its device (replacing the same input without one).
   // Esc cancels.
   void start_capture(DeviceKind kind, std::size_t control);
   void cancel_capture();

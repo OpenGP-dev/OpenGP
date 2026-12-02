@@ -46,12 +46,16 @@ constexpr const char* kDefaultConfig = R"(# OpenGP controls. Delete this file to
 #               (a b x y are positions: bottom, right, left, top).
 #               Axes: leftx lefty rightx righty lefttrigger righttrigger
 #   [joystick]  other devices, such as most wheels and pedals: "button0",
-#               "axis0", "hat0up" (hat0down, hat0left, hat0right)
+#               "axis0", "hat0up" (hat0down, hat0left, hat0right). After an
+#               "@", the device it is on, as OpenGP's log names it: one bound
+#               in the menu works on that device only ("-axis2 @ FANATEC
+#               Wheel"); one without a device works on every joystick.
 #
 # Axes: "axis2" is the whole axis, "axis2+" and "axis2-" one half of it, and
 # a leading "-" turns it around. As a pedal, a whole axis goes from released
 # at its minimum to pressed at its maximum ("-axis2" for a pedal that reads
-# highest when released).
+# highest when released). Without a device, such a pedal leaves out devices
+# whose axis rests in the middle, as a stick's does: it would be half pressed.
 #
 # Steering: "steer" takes whole axes (a wheel, a stick); "steer_left" and
 # "steer_right" take keys, buttons or half axes.
@@ -122,7 +126,21 @@ struct Source {
   u8 hat = 0;     // SDL_HAT_* mask
   Range range = Range::Whole;
   bool invert = false;
+  // [joystick]: the device it was bound on, by SDL's name for it; empty for
+  // every device. Joysticks share their bindings, so without one a pedal
+  // could be pressed by another device's axis (issue #19).
+  std::string device;
 };
+
+// Beyond this an axis rests at one end, as a pedal's does; nearer the middle,
+// as a stick's or a wheel's does.
+constexpr int kPedalRest = 24000;
+
+std::string_view trim(std::string_view s) {
+  const std::size_t first = s.find_first_not_of(" \t");
+  if (first == std::string_view::npos) return {};
+  return s.substr(first, s.find_last_not_of(" \t") - first + 1);
+}
 
 enum Control : std::size_t {
   kSteer,  // whole axes
@@ -287,11 +305,21 @@ bool parse_bindings(const toml::table* table, Source::Kind device, const char* s
     auto add = [&](const toml::node& item) {
       const auto name = item.value<std::string>();
       Source s;
-      if (!name || !parse_source(*name, device, &s)) {
+      // A joystick's input may name its device: "-axis2 @ FANATEC Wheel".
+      // Input names have no "@", device names may.
+      std::string_view input = name ? std::string_view(*name) : std::string_view();
+      std::string_view on;
+      const std::size_t at = device == Source::Kind::JoyButton ? input.find('@') : std::string_view::npos;
+      if (at != std::string_view::npos) {
+        on = trim(input.substr(at + 1));
+        input = trim(input.substr(0, at));
+      }
+      if (!name || !parse_source(input, device, &s) || (at != std::string_view::npos && on.empty())) {
         *error += std::string(error->empty() ? "" : "; ") + "[" + section + "] " + kControlNames[c] +
                   ": unknown input \"" + (name ? *name : std::string("?")) + "\" (left out)";
         return;
       }
+      s.device = on;
       sources.push_back(s);
     };
     if (const toml::array* list = node->as_array()) {
@@ -333,8 +361,8 @@ bool parse_config(std::string_view text, Config* config, std::string* error) {
   return true;
 }
 
-// An input's name in the file (the inverse of parse_source).
-std::string source_name(const Source& s) {
+// An input's name, without its device (the inverse of parse_source).
+std::string input_name(const Source& s) {
   std::string name;
   switch (s.kind) {
     case Source::Kind::Key: return SDL_GetScancodeName(static_cast<SDL_Scancode>(s.index));
@@ -360,9 +388,17 @@ std::string source_name(const Source& s) {
   return name;
 }
 
-bool same_source(const Source& a, const Source& b) {
+// An input's name in the file, with its device.
+std::string source_name(const Source& s) {
+  std::string name = input_name(s);
+  if (!name.empty() && !s.device.empty()) name += " @ " + s.device;
+  return name;
+}
+
+bool same_input(const Source& a, const Source& b) {
   return a.kind == b.kind && a.index == b.index && a.hat == b.hat && a.range == b.range && a.invert == b.invert;
 }
+bool same_source(const Source& a, const Source& b) { return same_input(a, b) && a.device == b.device; }
 
 // The file for `config`: the default file's comments, then the bindings.
 std::string config_text(const Config& c) {
@@ -387,6 +423,13 @@ std::string config_text(const Config& c) {
         if (name.empty()) continue;  // an input with no name could not be read back
         std::string quoted = "\"";
         for (const char ch : name) {
+          // Device names come from the drivers: anything TOML needs escaped.
+          if (static_cast<unsigned char>(ch) < 0x20 || ch == 0x7F) {
+            char escape[8];
+            std::snprintf(escape, sizeof(escape), "\\u%04X", static_cast<unsigned>(static_cast<unsigned char>(ch)));
+            quoted += escape;
+            continue;
+          }
           if (ch == '"' || ch == '\\') quoted += '\\';
           quoted += ch;
         }
@@ -431,6 +474,8 @@ struct HostInput::Impl {
     bool wheel = false;  // SDL says it is a steering wheel
     float sent[3] = {-2.0f, -2.0f, -2.0f};  // the spring, friction and roll last sent
     int axes = 0, buttons = 0, hats = 0;
+    std::string name;            // SDL's joystick name: what a binding's device is matched with
+    std::vector<bool> centred;   // axes the log has said are left out of pedals (see rests_centred)
   };
 
   Config config;
@@ -521,6 +566,20 @@ struct HostInput::Impl {
     Sint16 initial = 0;
     return SDL_GetJoystickAxisInitialState(d->joystick, s.index, &initial);
   }
+  // Whether a binding is for this device: one that names its device only
+  // there (joysticks share their bindings).
+  static bool for_device(const Source& s, const Device* d) {
+    return s.device.empty() || (d && !d->gamepad && s.device == d->name);
+  }
+  // Whether a whole joystick axis, as a pedal or button, rests in the middle
+  // on this device: a stick's or wheel's, not a pedal's, which would read
+  // half pressed. A binding without a device leaves it out (older files, and
+  // ones written by hand); one bound in the menu is on its own device.
+  static bool rests_centred(const Source& s, const Device* d) {
+    if (s.kind != Source::Kind::JoyAxis || s.range != Source::Range::Whole || !d || !d->joystick) return false;
+    Sint16 initial = 0;
+    return SDL_GetJoystickAxisInitialState(d->joystick, s.index, &initial) && std::abs(int{initial}) < kPedalRest;
+  }
   // As a pedal or button: 0..1.
   static float amount(const Source& s, const Device* d, float deadzone) {
     if (!reported(s, d)) return 0.0f;  // at rest, wherever that is
@@ -603,10 +662,11 @@ void HostInput::handle_event(const SDL_Event& e) {
   // Pause keys go by their key presses, which a poll can miss if they are
   // quick (the game's controls are held). The profiler's actions are quick
   // presses too: a key, or a button on a controller.
-  auto press = [&](const Bindings& b, Source::Kind kind, int index) {
+  auto press = [&](const Bindings& b, Source::Kind kind, int index, const Impl::Device* d = nullptr) {
     for (std::size_t c = kProfilerFirst; c < kControlCount; ++c)
       for (const Source& s : b.sources[c])
-        if (s.kind == kind && s.index == index) impl_->profiler_pressed |= 1u << (c - kProfilerFirst);
+        if (s.kind == kind && s.index == index && Impl::for_device(s, d))
+          impl_->profiler_pressed |= 1u << (c - kProfilerFirst);
   };
   if (e.type == SDL_EVENT_KEY_DOWN && !e.key.repeat) {
     for (const Source& s : impl_->config.keyboard.sources[kPause])
@@ -615,7 +675,9 @@ void HostInput::handle_event(const SDL_Event& e) {
   } else if (e.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN) {
     press(impl_->config.gamepad, Source::Kind::PadButton, e.gbutton.button);
   } else if (e.type == SDL_EVENT_JOYSTICK_BUTTON_DOWN) {
-    press(impl_->config.joystick, Source::Kind::JoyButton, e.jbutton.button);
+    const auto it = impl_->devices.find(e.jbutton.which);
+    press(impl_->config.joystick, Source::Kind::JoyButton, e.jbutton.button,
+          it != impl_->devices.end() ? &it->second : nullptr);
   }
 }
 
@@ -633,8 +695,10 @@ void HostInput::Impl::open(SDL_JoystickID id) {
   d.axes = SDL_GetNumJoystickAxes(d.joystick);
   d.buttons = SDL_GetNumJoystickButtons(d.joystick);
   d.hats = SDL_GetNumJoystickHats(d.joystick);
-  const char* name = d.gamepad ? SDL_GetGamepadName(d.gamepad) : SDL_GetJoystickName(d.joystick);
-  std::fprintf(stderr, "[input] %s connected: %s\n", d.gamepad ? "gamepad" : "joystick", name ? name : "?");
+  d.centred.assign(static_cast<std::size_t>(std::max(d.axes, 0)), false);
+  if (const char* joystick_name = SDL_GetJoystickName(d.joystick)) d.name = trim(joystick_name);
+  const char* name = d.gamepad ? SDL_GetGamepadName(d.gamepad) : d.name.c_str();
+  std::fprintf(stderr, "[input] %s connected: %s\n", d.gamepad ? "gamepad" : "joystick", name && *name ? name : "?");
   d.haptic = SDL_OpenHapticFromJoystick(d.joystick);
   if (d.haptic) start_effects(d);
   devices[id] = d;
@@ -755,24 +819,34 @@ triforce::Controls HostInput::poll() {
   // the wheel by its own axis 0.
   bool have_wheel = false;
   for (const auto& [id, d] : m.devices) have_wheel |= !d.gamepad && d.wheel;
-  auto gather = [&](const Bindings& b, const Impl::Device* d) {
+  auto gather = [&](const Bindings& b, Impl::Device* d) {
     for (std::size_t c = 0; c < kControlCount; ++c) {
       if (c == kPause && !d) continue;  // pause keys: see handle_event()
       for (const Source& s : b.sources[c]) {
-        if (!Impl::present(s, d)) continue;
+        if (!Impl::present(s, d) || !Impl::for_device(s, d)) continue;
         if (c == kSteer) {
           if (!Impl::is_axis(s)) continue;
-          if (d && !d->gamepad && have_wheel && !d->wheel) continue;
+          if (s.device.empty() && d && !d->gamepad && have_wheel && !d->wheel) continue;
           const float v = Impl::axis_value(s, d, b.deadzone);
           if (std::fabs(v) > std::fabs(steer_axis)) steer_axis = v;
         } else {
+          if (s.device.empty() && Impl::rests_centred(s, d)) {
+            if (!d->centred[static_cast<std::size_t>(s.index)]) {
+              d->centred[static_cast<std::size_t>(s.index)] = true;
+              std::fprintf(stderr,
+                           "[input] %s: \"%s\" leaves out %s, whose axis %d rests in the middle (bind it in "
+                           "Controls to choose its device)\n",
+                           kControlNames[c], source_name(s).c_str(), d->name.c_str(), s.index);
+            }
+            continue;
+          }
           amount[c] = std::max(amount[c], Impl::amount(s, d, c == kGas || c == kBrake ? b.deadzone : 0.0f));
         }
       }
     }
   };
   gather(m.config.keyboard, nullptr);
-  for (const auto& [id, d] : m.devices) gather(d.gamepad ? m.config.gamepad : m.config.joystick, &d);
+  for (auto& [id, d] : m.devices) gather(d.gamepad ? m.config.gamepad : m.config.joystick, &d);
 
   // Digital steering (and half axes) turns gradually, and recentres faster.
   const float target = amount[kSteerRight] - amount[kSteerLeft];
@@ -863,7 +937,9 @@ std::vector<std::string> HostInput::binding_labels(DeviceKind kind, std::size_t 
       if (key == SDLK_RETURN) name = "Enter";  // as most keyboards print it (SDL says Return)
       else if (const char* n = SDL_GetKeyName(key)) name = n;
     }
-    names.push_back(name.empty() ? source_name(source) : name);
+    if (name.empty()) name = input_name(source);
+    if (!source.device.empty()) name += " (" + source.device + ")";
+    names.push_back(name);
   }
   return names;
 }
@@ -904,6 +980,15 @@ bool HostInput::capturing() const { return impl_->capture.active; }
 
 bool HostInput::Impl::finish_capture(const Source& source) {
   auto& sources = bindings(capture.kind).sources[capture.control];
+  // The same input without a device (from an older file) is now on this one.
+  if (!source.device.empty()) {
+    const auto unbound = std::remove_if(sources.begin(), sources.end(),
+                                        [&](const Source& s) { return s.device.empty() && same_input(s, source); });
+    if (unbound != sources.end()) {
+      sources.erase(unbound, sources.end());
+      dirty = true;
+    }
+  }
   if (std::none_of(sources.begin(), sources.end(), [&](const Source& s) { return same_source(s, source); })) {
     sources.push_back(source);
     dirty = true;
@@ -917,8 +1002,8 @@ bool HostInput::capture_event(const SDL_Event& e) {
   if (!m.capture.active) return false;
   const DeviceKind kind = m.capture.kind;
   const bool steering = control_is_axis(m.capture.control);
-  // How far an axis must move from where it was, and where a pedal rests.
-  constexpr int kMoved = 16000, kRest = 24000;
+  // How far an axis must move from where it was.
+  constexpr int kMoved = 16000;
   auto baseline = [&](SDL_JoystickID id, int axis) -> int {
     const auto it = m.capture.axes.find(id);
     return it != m.capture.axes.end() && axis < static_cast<int>(it->second.size()) ? it->second[axis] : 0;
@@ -926,6 +1011,11 @@ bool HostInput::capture_event(const SDL_Event& e) {
   auto is_gamepad = [&](SDL_JoystickID id) {
     const auto it = m.devices.find(id);
     return it != m.devices.end() && it->second.gamepad;
+  };
+  // A joystick's input is bound to its device: joysticks share their bindings.
+  auto device = [&](SDL_JoystickID id) {
+    const auto it = m.devices.find(id);
+    return it != m.devices.end() ? it->second.name : std::string();
   };
   Source s;
   switch (e.type) {
@@ -962,6 +1052,7 @@ bool HostInput::capture_event(const SDL_Event& e) {
       if (kind != DeviceKind::Joystick || steering || is_gamepad(e.jbutton.which)) return kind == DeviceKind::Joystick;
       s.kind = Source::Kind::JoyButton;
       s.index = e.jbutton.button;
+      s.device = device(e.jbutton.which);
       return m.finish_capture(s);
     case SDL_EVENT_JOYSTICK_HAT_MOTION: {
       if (kind != DeviceKind::Joystick || steering || is_gamepad(e.jhat.which)) return kind == DeviceKind::Joystick;
@@ -970,6 +1061,7 @@ bool HostInput::capture_event(const SDL_Event& e) {
       s.kind = Source::Kind::JoyHat;
       s.index = e.jhat.hat;
       s.hat = v;
+      s.device = device(e.jhat.which);
       return m.finish_capture(s);
     }
     case SDL_EVENT_JOYSTICK_AXIS_MOTION: {
@@ -984,11 +1076,12 @@ bool HostInput::capture_event(const SDL_Event& e) {
       if (std::abs(moved) < kMoved) return true;
       s.kind = Source::Kind::JoyAxis;
       s.index = e.jaxis.axis;
+      s.device = device(e.jaxis.which);
       if (!steering) {
         // A pedal resting at one end is a whole axis (turned around if it
         // rests at the top); an axis resting in the middle, half of one.
-        if (base < -kRest) s.range = Source::Range::Whole;
-        else if (base > kRest) s.invert = true;
+        if (base < -kPedalRest) s.range = Source::Range::Whole;
+        else if (base > kPedalRest) s.invert = true;
         else s.range = moved > 0 ? Source::Range::Positive : Source::Range::Negative;
       }
       return m.finish_capture(s);
