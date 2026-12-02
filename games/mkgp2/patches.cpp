@@ -11,6 +11,7 @@
 #include "link_pace.h"
 #include "menu_back.h"
 #include "ppc_recomp_shared.h"
+#include "ranking.h"
 #include "sdk_hle.h"
 #include "widescreen.h"
 
@@ -138,6 +139,18 @@ PPC_FUNC(RingBuffer_GetKartSlot) {
 PPC_FUNC(fn_80138184) {
   widescreen::widen_frustum(ctx);
   __imp__fn_80138184(ctx, base);
+}
+
+// The Ranking Password's encoder: packs a Time Attack run (time, course,
+// character, kart, the card's name...) into 25 characters, kept at 80677B64
+// with a flag at 806D12F8 (-0x5688(r13)) saying they're there. Time Attack's
+// result screen (fn_8021C170) calls it, returning to 8021CC00, before it shows
+// "Internet ranking password", which it does only with a Mario Card in the
+// reader; the card's printout (Sci2Card_BuildScoreReceiptLine) calls it too.
+PPC_FUNC(fn_8018AD04) {
+  const gekko::u32 from = ctx.lr;
+  __imp__fn_8018AD04(ctx, base);
+  if (from == 0x8021CC00u && base[0x806D12F8u]) ranking::on_password(base, 0x80677B64u);
 }
 
 // A race starts: going back in the menus after it stays in its play.

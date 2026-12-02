@@ -159,10 +159,18 @@ target_link_libraries(opengp_discord
   PUBLIC gekko_isa Threads::Threads
   PRIVATE opengp_warnings)
 
+# The online services (online/client.h): signing in, and the Internet
+# Ranking. Requests go through the system's curl.
+add_library(opengp_online STATIC online/client.cpp online/http.cpp online/json.cpp)
+target_include_directories(opengp_online PUBLIC .)
+target_link_libraries(opengp_online
+  PUBLIC Threads::Threads
+  PRIVATE opengp_machine opengp_sha256 tomlplusplus opengp_warnings)
+
 # The launcher the games share: settings, window, sound, controls, menu.
 add_library(opengp_app STATIC app/launcher.cpp app/hang_watch.cpp)
 target_link_libraries(opengp_app
-  PUBLIC opengp_machine opengp_settings opengp_discord
+  PUBLIC opengp_machine opengp_settings opengp_discord opengp_online
   PRIVATE opengp_warnings)
 target_compile_definitions(opengp_app PRIVATE OPENGP_VERSION="${PROJECT_VERSION}")
 if(OPENGP_BUILD_VIDEO)

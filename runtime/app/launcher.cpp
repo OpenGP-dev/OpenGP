@@ -33,6 +33,7 @@
 #include "hw/vi.h"
 #include "input/script.h"
 #include "machine.h"
+#include "online/client.h"
 #include "os/activity.h"
 #include "os/atomic_file.h"
 #include "os/crash.h"
@@ -340,7 +341,7 @@ std::string g_reboot_file = "reboot.bin";
                           u64 frames) {
   // Messages the window can no longer show (a save just before the restart
   // failed): see quit().
-  for (const std::string& notice : os::take_player_notices()) std::fprintf(stderr, "[unseen] %s\n", notice.c_str());
+  for (const os::PlayerNotice& notice : os::take_player_notices()) std::fprintf(stderr, "[unseen] %s\n", notice.text.c_str());
   const std::string path = os::utf8(user_dir / g_reboot_file);
   if (!os::save_reboot(path, reboot)) {
     std::fprintf(stderr, "[opengp] cannot write %s\n", path.c_str());
@@ -534,6 +535,25 @@ unsigned long long elapsed_ns(std::chrono::steady_clock::time_point since) {
       std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - since).count());
 }
 
+// This build's system and processor, for the online services' OpenGP-Client
+// header ("windows-x64").
+std::string platform_name() {
+#if defined(_WIN32)
+  std::string name = "windows";
+#elif defined(__APPLE__)
+  std::string name = "macos";
+#else
+  std::string name = "linux";
+#endif
+#if defined(__aarch64__) || defined(_M_ARM64)
+  return name + "-arm64";
+#elif defined(__x86_64__) || defined(_M_X64)
+  return name + "-x64";
+#else
+  return name + "-other";
+#endif
+}
+
 }  // namespace
 
 int run(const Game& game, int argc, char** argv) {
@@ -657,6 +677,23 @@ int run(const Game& game, int argc, char** argv) {
   if (game.set_menu_back) {
     game.set_menu_back([] { return brake_goes_back.load() && !machine.network().linked() && machine.controls().brake >= 0.5f; },
                        [] { return machine.controls().gas >= 0.5f; });
+  }
+  // The Internet Ranking (online/client.h), for a game whose Ranking Passwords
+  // OpenGP hears, while a server is set. It talks to the server only once the
+  // player has signed in.
+  static std::unique_ptr<online::Client> online_client;
+  if (game.ranking_board && *game.ranking_board && !settings.online_server.empty()) {
+    online::Config config;
+    config.server = settings.online_server;
+    config.state_path = os::utf8(user_dir / "online.toml");
+    config.board = game.ranking_board;
+    config.client = std::string("OpenGP/") + OPENGP_VERSION + " (" + platform_name() + "; " + game.id + ")";
+    config.course_name = game.ranking_course_name;
+    config.notify = [](const std::string& message, bool problem) { os::notify_player(message, problem); };
+    online_client = std::make_unique<online::Client>(std::move(config));
+    online_client->set_sending(settings.send_times);
+    if (game.set_ranking_password)
+      game.set_ranking_password([](const std::string& password) { online_client->submit(password); });
   }
   machine.gpu().frontend().set_widescreen(widescreen_side(settings.aspect, 0, 0));
 
@@ -859,7 +896,7 @@ int run(const Game& game, int argc, char** argv) {
       // What the player can no longer see in the window (a save that failed
       // just now): for the console, and for the launcher, which shows lines
       // that start "[unseen]" once the game has ended.
-      for (const std::string& notice : os::take_player_notices()) std::fprintf(stderr, "[unseen] %s\n", notice.c_str());
+      for (const os::PlayerNotice& notice : os::take_player_notices()) std::fprintf(stderr, "[unseen] %s\n", notice.text.c_str());
       print_status(why);
       stop_link();
       stop_outputs();
@@ -881,6 +918,7 @@ int run(const Game& game, int argc, char** argv) {
       if (game.set_free_play && settings.free_play != applied.free_play) game.set_free_play(machine.base(), settings.free_play);
       if (settings.card != applied.card) machine.cards().hold(settings.card);
       brake_goes_back = settings.brake_goes_back;
+      if (online_client) online_client->set_sending(settings.send_times);
       machine.gpu().frontend().set_widescreen(widescreen_side(settings.aspect, pw, ph));
       renderer.set_scale(internal_scale(settings.internal_resolution, ph));
       applied = settings;
@@ -962,7 +1000,8 @@ int run(const Game& game, int argc, char** argv) {
         restart(o, user_dir, argv[0], next_boot(*g_pending_reboot), machine.frame_offset() + machine.gpu().frames());
       }
       if (use_menu) {
-        for (const std::string& notice : os::take_player_notices()) menu.notify(notice, NoticeKind::Problem);
+        for (const os::PlayerNotice& notice : os::take_player_notices())
+          menu.notify(notice.text, notice.problem ? NoticeKind::Problem : NoticeKind::Info);
         // Once the game has started (about 10 s: its device checks).
         if (settings.first_run_hint && machine.gpu().frames() >= 600 && !menu.is_open()) {
           settings.first_run_hint = applied.first_run_hint = false;
@@ -1057,6 +1096,14 @@ int run(const Game& game, int argc, char** argv) {
         rich_presence->update(status);
       }
       model.discord = rich_presence && rich_presence->connected();
+      model.online = online_client.get();
+#ifdef OPENGP_VIDEO
+      // Signing in: Discord's page, in the player's browser.
+      if (online_client) {
+        if (const std::string url = online_client->take_browser_url(); !url.empty() && !SDL_OpenURL(url.c_str()))
+          std::fprintf(stderr, "[online] the browser can't be opened: %s\n", SDL_GetError());
+      }
+#endif
       // A linked game that loses its link (another cabinet stopped) stops
       // with a link error until the cabinet is restarted, as an attendant
       // would: OpenGP restarts it.

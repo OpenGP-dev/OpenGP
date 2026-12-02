@@ -118,6 +118,12 @@ add_executable(test_discord test_discord.cpp)
 target_link_libraries(test_discord PRIVATE opengp_discord doctest opengp_warnings)
 add_test(NAME discord COMMAND test_discord)
 
+add_executable(test_online test_online.cpp)
+target_link_libraries(test_online PRIVATE opengp_online doctest opengp_warnings)
+add_test(NAME online COMMAND test_online)
+# Its curl test's server is on this computer: curl must not send its requests to a proxy.
+set_tests_properties(online PROPERTIES ENVIRONMENT "no_proxy=127.0.0.1;NO_PROXY=127.0.0.1")
+
 add_executable(test_link test_link.cpp)
 target_link_libraries(test_link PRIVATE opengp_machine doctest opengp_warnings)
 add_test(NAME link COMMAND test_link)

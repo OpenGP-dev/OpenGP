@@ -17,6 +17,7 @@
 #pragma once
 
 #include <functional>
+#include <string>
 
 #include "app/game_status.h"
 #include "gekko/types.h"
@@ -58,6 +59,13 @@ struct Game {
   // Going back through the game's menus: `back` says whether the player wants
   // to go back now, `decide` whether they are pressing the games' "Decide".
   std::function<void(std::function<bool()> back, std::function<bool()> decide)> set_menu_back;
+  // The Internet Ranking: the game's rankings on the server ("gp2"; "" if its
+  // Ranking Passwords aren't heard), its courses' names by their number
+  // there, and who hears the passwords the game shows after Time Attack runs
+  // (from the game's thread), set before the game runs.
+  const char* ranking_board = "";
+  std::function<std::string(int course)> ranking_course_name;
+  std::function<void(std::function<void(const std::string& password)>)> set_ranking_password;
 };
 
 // Runs the game; returns the process exit code.

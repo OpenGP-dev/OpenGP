@@ -239,6 +239,35 @@ To turn it off, untick **Show what you're playing** in the menu's Game tab (`[di
 rich_presence = false` in `user/settings.toml`). Discord's own Activity Privacy settings can hide
 it as well.
 
+## The Internet Ranking
+
+After a Time Attack run with a Mario Card, Mario Kart Arcade GP 2 shows an **Internet ranking
+password**: 25 characters holding your time, the course, your character and kart, and your card's
+name, which cabinets' players once typed into Namco's ranking site. Without a card the game skips
+that screen, so play Time Attack with a card to get one. OpenGP can send it to OpenGP's own Internet
+Ranking for you.
+
+To sign in, choose **Sign in** under **Internet Ranking** in the menu's Game tab: Discord's page
+opens in your browser, and once you approve there, the menu shows you signed in. OpenGP keeps a
+session for a year in `user/online.toml`. Keep that file to yourself: it signs in as you. It isn't
+in RecompLauncher's backups. **Sign out**, in the same place, ends the session.
+
+While you're signed in with **Send Time Attack times** on (`[online] send_times` in
+`user/settings.toml`), each password the game shows is sent once the run is over, and a message
+gives your place:
+
+    Internet Ranking: Yoshi Park 1 in 0'59"743, 3rd of 12 players
+
+A time that can't be sent (no internet, say) waits in `user/online.toml` and goes at the next run,
+the next start, or when OpenGP tries again a few minutes later. The game still shows the password
+either way, and the ranking site takes passwords typed in from real cabinets and other emulators too.
+
+OpenGP contacts the server only once you have signed in. It sends the passwords, and with each
+request its version, your system and the game's ID (`OpenGP/1.1.0 (windows-x64; GGPE02)`). Of
+your Discord account, the server keeps only your ID and name. Requests go through the system's
+`curl`, which Windows 10 and later, macOS and Linux distributions include. GP 1's passwords aren't
+picked up yet.
+
 ## Controls
 
 | Cabinet | Keyboard | Gamepad |

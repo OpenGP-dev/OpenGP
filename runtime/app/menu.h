@@ -18,6 +18,7 @@
 #include "app/profiler.h"
 #include "app/settings.h"
 #include "input/host.h"
+#include "online/client.h"
 #include "triforce/card_folder.h"
 #include "triforce/network.h"
 #include "video/renderer.h"
@@ -39,6 +40,7 @@ struct MenuModel {
   bool linked = false;               // linked to another cabinet: no pausing
   triforce::LinkStatus link;         // what the link to other cabinets sees
   bool discord = false;              // Discord is connected (for Rich Presence)
+  online::Client* online = nullptr;  // the Internet Ranking, if this game and build have it
   bool restart_needed = false;       // a camera or link setting differs from the running one
   bool video_restart_needed = false; // the graphics API setting differs from the running one
   std::function<void()> quit;

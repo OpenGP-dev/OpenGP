@@ -483,6 +483,22 @@ JSON; no Discord SDK), connecting while Discord runs, reconnecting when it resta
 within Discord's rate limit. The pictures are art assets in OpenGP's Discord application, uploaded
 there from the games' textures; nothing from the games is in the code.
 
+### The Internet Ranking (`runtime/online/`, `games/common/ranking.cpp`)
+
+GP 2's Time Attack result screen (`fn_8021C170`) encodes a Ranking Password with `fn_8018AD04`,
+but shows it only when a Mario Card is in the reader, since the password carries the card's name.
+The game's hook on the encoder (`games/mkgp2/patches.cpp`) reads the password when the result screen
+made it and hands it to the launcher through `app::Game::set_ranking_password`.
+
+`online::Client` (`online/client.h`) does the rest on a thread of its own, against
+OpenGP-dev/opengp-services at `https://api.opengp.officiallysp.net` (`kOnlineServer` in
+`app/settings.h`; `[online] server` in `settings.toml` names another, or `""` for none): signing in with Discord (the server takes Discord's redirect; the client
+proves it started the sign-in with a PKCE verifier while it polls for the session), and sending
+passwords, which wait in `user/online.toml` until the server has taken them. Requests go through
+the system's curl (`online/http.h`), with the request (and the session token) on curl's standard
+input rather than its command line, so OpenGP needs no TLS library. The client contacts the server
+only once the player signs in; the menu's Game tab signs in and out.
+
 ## Scope
 
 The GPU emulation leaves out some GX features (depth textures, z-freeze, destination alpha with

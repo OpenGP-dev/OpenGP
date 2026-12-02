@@ -156,6 +156,9 @@ bool load_settings(const std::string& path, Settings* settings, std::string* err
     warn("unknown camera source \"" + *source + "\" (kept " + camera_name(s.camera) + ")");
   s.webcam = camera["webcam"].value_or(s.webcam);
   s.rich_presence = root["discord"]["rich_presence"].value_or(s.rich_presence);
+  const auto online = root["online"];
+  s.online_server = online["server"].value_or(s.online_server);
+  s.send_times = online["send_times"].value_or(s.send_times);
   const auto link = root["link"];
   s.cabinet = std::clamp(link["cabinet"].value_or(s.cabinet), 0, 4);
   s.lan = link["lan"].value_or(s.lan);
@@ -238,6 +241,17 @@ bool save_settings(const std::string& path, const Settings& s, std::string* erro
          "# Discord runs on this computer.\n"
          "rich_presence = "
       << (s.rich_presence ? "true" : "false")
+      << "\n"
+         "\n"
+         "[online]\n"
+         "# OpenGP's online services (the Internet Ranking): another server's address, or \"\" for none.\n"
+         "# Left out, OpenGP's own (which a new version may change).\n"
+      << (s.online_server == kOnlineServer ? "# server = " : "server = ") << quoted(s.online_server)
+      << "\n"
+         "# Send the Ranking Password of each Time Attack run to the Internet Ranking, while signed in\n"
+         "# (the menu's Game page signs in, with Discord).\n"
+         "send_times = "
+      << (s.send_times ? "true" : "false")
       << "\n"
          "\n"
          "[link]\n"

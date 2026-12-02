@@ -48,6 +48,8 @@ TEST_CASE("settings: save and load round trip") {
   s.free_play = true;
   s.card = "Mario's \"best\" card";
   s.rich_presence = false;
+  s.online_server = "http://localhost:8787";
+  s.send_times = false;
   s.cabinet = 3;
   s.lan = true;
   s.link_port = 30000;
@@ -56,6 +58,21 @@ TEST_CASE("settings: save and load round trip") {
   app::Settings loaded;
   REQUIRE_MESSAGE(app::load_settings(path.string(), &loaded, &error), error);
   CHECK(loaded == s);
+}
+
+TEST_CASE("settings: the default online server isn't written, so a new version's default applies") {
+  const fs::path path = temp_dir("online_default") / "settings.toml";
+  app::Settings s;
+  std::string error;
+  REQUIRE_MESSAGE(app::save_settings(path.string(), s, &error), error);
+  std::ifstream f(path, std::ios::binary);
+  const std::string text((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+  CHECK(text.find("\n# server = ") != std::string::npos);
+  CHECK(text.find("\nserver = ") == std::string::npos);
+  app::Settings loaded;
+  loaded.online_server = "https://another.example";  // what a newer default would be
+  REQUIRE_MESSAGE(app::load_settings(path.string(), &loaded, &error), error);
+  CHECK(loaded.online_server == "https://another.example");
 }
 
 TEST_CASE("settings: partial files, clamping and errors") {
