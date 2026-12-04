@@ -28,7 +28,13 @@ struct Reboot {
 };
 
 bool save_reboot(const std::string& path, const Reboot& reboot);
+// Refuses a file whose region's size isn't region_end - region_start.
 bool load_reboot(const std::string& path, Reboot* reboot);
+
+// Whether [start, end) can be kept across a reboot: not empty, and all in
+// one view of MEM1 (cached 0x80000000 or uncached 0xC0000000, `mem1_size`
+// bytes).
+bool kept_region_fits(u32 start, u32 end, u32 mem1_size);
 
 // What happens when the game reboots: set by the launcher. It is called on
 // the guest thread, which then waits forever (the process is restarted).
