@@ -9,13 +9,13 @@ GP 2 Time Attack times can now go on the Internet Ranking. OpenGP also runs on W
 - Fixed pedals that only reached half their travel, or read as half pressed in the menus, with more than one controller plugged in. The games' wheel and pedal calibration now stays at the default, which also fixes saves that already had a bad one
 - A control you bind now works only on the controller you bound it on, and Controls shows that controller's name. Bindings from older versions still work on every controller, except one whose axis rests in the middle
 - Force feedback that stops partway through a race (seen on a Logitech G29) is started again
+- The games no longer ask to clean the card reader ("Please clean the card R/W"). The cards are files, and choosing to clean could get stuck
+- With **Even frame pacing** on, the Performance overlay (F7) no longer counts dropped frames that didn't happen
 
 ### Known issues
 
 - GP 1's Time Attack times aren't sent to the Internet Ranking yet
 - Graphics cards with neither Vulkan nor Direct3D 12 (such as the GeForce 200 and 300 series, and the Intel HD 2500 and HD 4000) are still not supported
-- On some PCs, cleaning the card reader ("Please clean the card R/W") gets stuck. Press the item button to skip it
-- With **Even frame pacing** on, the Performance overlay (F7) counts dropped frames that didn't happen
 
 ## 1.0.6 (17/11/2026)
 
