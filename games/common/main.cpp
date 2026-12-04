@@ -5,11 +5,14 @@
 // (game.toml) as definitions:
 //   OPENGP_GAME_ID, OPENGP_GAME_TITLE, OPENGP_DOL_SHA1, OPENGP_SYMBOLS.
 
+#include <cstring>
+
 #include "app/launcher.h"
 #include "arcade.h"
 #include "cabinet.h"
 #include "camera_use.h"
 #include "game_log.h"
+#include "ghosts.h"
 #include "menu_back.h"
 #include "ranking.h"
 #include "status.h"
@@ -34,5 +37,6 @@ int main(int argc, char** argv) {
   game.ranking_board = ranking::board();
   game.ranking_course_name = ranking::course_name;
   game.set_ranking_password = ranking::set;
+  if (std::strcmp(OPENGP_GAME_ID, "GGPE02") == 0) game.set_ghosts = ghosts::set;  // GP 2's Time Attack
   return app::run(game, argc, argv);
 }

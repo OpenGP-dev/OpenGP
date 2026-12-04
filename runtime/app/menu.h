@@ -11,6 +11,7 @@
 #pragma once
 
 #include <chrono>
+#include <filesystem>
 #include <functional>
 #include <string>
 #include <vector>
@@ -41,6 +42,7 @@ struct MenuModel {
   triforce::LinkStatus link;         // what the link to other cabinets sees
   bool discord = false;              // Discord is connected (for Rich Presence)
   online::Client* online = nullptr;  // the Internet Ranking, if this game and build have it
+  std::filesystem::path ghost_dir;   // the player's Time Attack ghosts, if the game has them
   bool restart_needed = false;       // a camera or link setting differs from the running one
   bool video_restart_needed = false; // the graphics API setting differs from the running one
   std::function<void()> quit;

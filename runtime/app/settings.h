@@ -37,6 +37,14 @@ enum class CameraSource : u8 {
   TestPattern,  // colour bars
 };
 
+// Which ghost races in a 150cc Time Attack (GP 2; games/common/ghosts.h).
+enum class GhostChoice : u8 {
+  Auto,   // the staff ghost, then the expert ghost once the staff ghost is beaten
+  Staff,  // the staff ghost, once unlocked
+  Best,   // the player's best run on the course
+  Off,    // none
+};
+
 // The online services' address (OpenGP-dev/opengp-services): the Worker's
 // custom domain, so the server can move without changing this. settings.toml
 // can name another server, or "" to turn the online services off.
@@ -70,6 +78,9 @@ struct Settings {
   // [discord]
   bool rich_presence = true;  // show what the player is doing on their Discord profile
 
+  // [time_attack]
+  GhostChoice ghost = GhostChoice::Auto;
+
   // [online] OpenGP's online services: the Internet Ranking
   std::string online_server = kOnlineServer;  // the services' address; "" turns them off
   bool send_times = true;  // send the Ranking Passwords of Time Attack runs while signed in
@@ -100,6 +111,10 @@ bool parse_camera(const std::string& name, CameraSource* camera);
 // "metal"). Apart from "auto", they are video::Renderer::Backend names.
 const char* graphics_api_name(GraphicsApi api);
 bool parse_graphics_api(const std::string& name, GraphicsApi* api);
+
+// Ghost choice names as used in the file ("auto", "staff", "best", "off").
+const char* ghost_name(GhostChoice ghost);
+bool parse_ghost(const std::string& name, GhostChoice* ghost);
 
 // Aspect ratio names as used in the file and on the command line ("auto",
 // "4:3", "16:9", "16:10", "21:9").

@@ -695,6 +695,18 @@ int run(const Game& game, int argc, char** argv) {
     if (game.set_ranking_password)
       game.set_ranking_password([](const std::string& password) { online_client->submit(password); });
   }
+  // Time Attack ghosts: the player's in user/, OpenGP's expert ghosts next to
+  // the program (or in the source tree).
+  static std::atomic<GhostChoice> ghost_choice{settings.ghost};
+  static fs::path ghost_dir = user_dir / "ghosts" / game.id;
+  if (game.set_ghosts) {
+    GhostSetup ghosts;
+    ghosts.own = ghost_dir;
+    ghosts.expert = home_dir() / "ghosts" / game.id;
+    ghosts.choice = [] { return ghost_choice.load(); };
+    ghosts.notify = [](const std::string& message) { os::notify_player(message, false); };
+    game.set_ghosts(ghosts);
+  }
   machine.gpu().frontend().set_widescreen(widescreen_side(settings.aspect, 0, 0));
 
   static audio::WavWriter wav;
@@ -918,6 +930,7 @@ int run(const Game& game, int argc, char** argv) {
       if (game.set_free_play && settings.free_play != applied.free_play) game.set_free_play(machine.base(), settings.free_play);
       if (settings.card != applied.card) machine.cards().hold(settings.card);
       brake_goes_back = settings.brake_goes_back;
+      ghost_choice = settings.ghost;
       if (online_client) online_client->set_sending(settings.send_times);
       machine.gpu().frontend().set_widescreen(widescreen_side(settings.aspect, pw, ph));
       renderer.set_scale(internal_scale(settings.internal_resolution, ph));
@@ -1097,6 +1110,7 @@ int run(const Game& game, int argc, char** argv) {
       }
       model.discord = rich_presence && rich_presence->connected();
       model.online = online_client.get();
+      if (game.set_ghosts) model.ghost_dir = ghost_dir;
 #ifdef OPENGP_VIDEO
       // Signing in: Discord's page, in the player's browser.
       if (online_client) {
