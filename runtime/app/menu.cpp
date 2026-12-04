@@ -599,6 +599,26 @@ void Menu::page_game(MenuModel& m) {
   if (w::row_button({"Card files", "Each card is a file you can copy, back up or share."}, "Open folder"))
     open_folder(cards.dir());
 
+  if (m.online) {
+    // Signing in with Discord (in the browser), and sending Time Attack times.
+    w::section("Internet Ranking");
+    const online::Client::View v = m.online->view();
+    if (v.state == online::Client::State::SignedOut) {
+      if (w::row_button({"Discord", "Sign in to send your Time Attack times. Needs a Mario Card."}, "Sign in",
+                        w::Kind::Primary))
+        m.online->sign_in();
+    } else if (v.state == online::Client::State::SigningIn) {
+      if (w::row_button({"Discord", "Finish in your browser."}, "Cancel"))
+        m.online->cancel_sign_in();
+    } else {
+      std::string help = "Signed in as " + v.name + ".";
+      if (v.pending == 1) help += " A time is waiting to be sent.";
+      else if (v.pending > 1) help += " " + std::to_string(v.pending) + " times are waiting to be sent.";
+      if (w::row_button({"Discord", help.c_str()}, "Sign out")) m.online->sign_out();
+      w::row_toggle({"Send Time Attack times", "Sent after each Time Attack run with a Mario Card."}, &s.send_times);
+    }
+  }
+
   w::section("Pause");
   w::row_toggle({"Pause while the menu is open", "Pause the game while the in-game menu is open (no effect in VS races).", !m.linked},
                 &s.pause_in_menu);

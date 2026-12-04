@@ -37,6 +37,11 @@ enum class CameraSource : u8 {
   TestPattern,  // colour bars
 };
 
+// The online services' address (OpenGP-dev/opengp-services): the Worker's
+// custom domain, so the server can move without changing this. settings.toml
+// can name another server, or "" to turn the online services off.
+inline constexpr const char* kOnlineServer = "https://api.opengp.officiallysp.net";
+
 struct Settings {
   // [video]
   bool fullscreen = false;
@@ -64,6 +69,10 @@ struct Settings {
 
   // [discord]
   bool rich_presence = true;  // show what the player is doing on their Discord profile
+
+  // [online] OpenGP's online services: the Internet Ranking
+  std::string online_server = kOnlineServer;  // the services' address; "" turns them off
+  bool send_times = true;  // send the Ranking Passwords of Time Attack runs while signed in
 
   // [link] linked cabinets (read at start-up: changes take effect when the game restarts)
   int cabinet = 0;          // this cabinet's number, 1-4, or 0 for the game's own setting (its test menu)

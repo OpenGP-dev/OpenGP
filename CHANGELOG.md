@@ -1,5 +1,7 @@
 ## Unreleased
 
+- GP 2: the Internet Ranking. Sign in with Discord in the menu's Game tab, and the password the game shows after each Time Attack run with a Mario Card is sent for you, with a message giving your place on that course. A time that can't be sent waits and goes later. OpenGP contacts the server only once you sign in
+
 - Windows: OpenGP now runs on PCs without Vulkan, using Direct3D 12 instead. This includes older Intel graphics such as the HD 4400, HD 4600 and HD 5500. Vulkan is still used when it works. To use Direct3D 12 even when Vulkan works (for example, when the Vulkan driver is broken), set **Graphics API** to Direct3D 12 in the menu's Video tab or in RecompLauncher. It takes effect when the game restarts, and if the API chosen can't be used, the other one is
 - When the game can't draw at start-up, the message now says what each graphics API reported and what your system needs: Vulkan or Direct3D 12 on Windows, Metal on macOS, Vulkan on Linux
 - Graphics cards with neither Vulkan nor Direct3D 12 (such as the GeForce 200 and 300 series, and the Intel HD 2500 and HD 4000) are still not supported

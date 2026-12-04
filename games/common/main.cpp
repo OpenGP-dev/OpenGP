@@ -11,6 +11,7 @@
 #include "camera_use.h"
 #include "game_log.h"
 #include "menu_back.h"
+#include "ranking.h"
 #include "status.h"
 #include "ppc_recomp_shared.h"
 
@@ -30,5 +31,8 @@ int main(int argc, char** argv) {
   game.status = game_status::read;
   game.link_error = game_status::link_error;
   game.set_menu_back = menu_back::set;
+  game.ranking_board = ranking::board();
+  game.ranking_course_name = ranking::course_name;
+  game.set_ranking_password = ranking::set;
   return app::run(game, argc, argv);
 }

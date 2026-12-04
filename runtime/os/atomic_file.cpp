@@ -19,6 +19,7 @@
 #else
 #include <cerrno>
 #include <fcntl.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #endif
 
@@ -31,9 +32,10 @@ namespace fs = std::filesystem;
 std::string describe(int code) { return std::system_category().message(code); }
 
 // Writes all of `data` to a new file at `path` and makes sure it is on the
-// disk before returning.
-bool write_and_sync(const fs::path& path, const void* data, std::size_t size, std::string* error) {
+// disk before returning. A private file is 0600 (POSIX).
+bool write_and_sync(const fs::path& path, const void* data, std::size_t size, bool private_file, std::string* error) {
 #ifdef _WIN32
+  (void)private_file;
   const HANDLE h = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
   if (h == INVALID_HANDLE_VALUE) {
     *error = describe(static_cast<int>(GetLastError()));
@@ -52,9 +54,16 @@ bool write_and_sync(const fs::path& path, const void* data, std::size_t size, st
   CloseHandle(h);
   return ok;
 #else
-  const int fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+  const mode_t mode = private_file ? 0600 : 0644;
+  const int fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, mode);
   if (fd < 0) {
     *error = describe(errno);
+    return false;
+  }
+  // A temporary file left behind by a crash keeps its own mode: set it.
+  if (private_file && ::fchmod(fd, mode) != 0) {
+    *error = describe(errno);
+    ::close(fd);
     return false;
   }
   const char* p = static_cast<const char*>(data);
@@ -110,22 +119,31 @@ bool replace(const fs::path& temp, const fs::path& target, std::string* error) {
   }
 }
 
-}  // namespace
-
-bool write_file_atomically(const std::string& path, const void* data, std::size_t size, std::string* error) {
+bool write_atomically(const std::string& path, const void* data, std::size_t size, bool private_file,
+                      std::string* error) {
   std::string why;
   const fs::path target = utf8_path(path);
   std::error_code ec, folder_ec;
   if (target.has_parent_path()) fs::create_directories(target.parent_path(), folder_ec);
   fs::path temp = target;
   temp += ".tmp";
-  if (write_and_sync(temp, data, size, &why) && replace(temp, target, &why)) return true;
+  if (write_and_sync(temp, data, size, private_file, &why) && replace(temp, target, &why)) return true;
   fs::remove(temp, ec);
   // A folder that could not be made is the reason (permission denied, say),
   // not the missing folder the write then found.
   if (folder_ec) why = folder_ec.message();
   if (error) *error = "cannot write " + path + ": " + why;
   return false;
+}
+
+}  // namespace
+
+bool write_file_atomically(const std::string& path, const void* data, std::size_t size, std::string* error) {
+  return write_atomically(path, data, size, false, error);
+}
+
+bool write_private_file_atomically(const std::string& path, const void* data, std::size_t size, std::string* error) {
+  return write_atomically(path, data, size, true, error);
 }
 
 }  // namespace os
