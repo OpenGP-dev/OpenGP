@@ -177,6 +177,8 @@ A 4 GiB host range is reserved, so a guest address is simply `base + addr`:
 - The **locked cache** (16 KiB) sits at `0xE0000000`.
 - Everything else is left unmapped, so a stray access crashes immediately instead of silently
   corrupting state.
+- 64 KiB after the 4 GiB are reserved and never mapped too, so an access just past the last address
+  (an 8-byte one there, or the host adding an offset to a guest address) crashes the same way.
 
 MEM1 is 24 MiB on the GameCube. Its size is a runtime parameter: the machine takes it from the
 disc's `bi2.bin`, which says 48 MiB for GP 2 and 24 MiB for GP (clamped to 24-64 MiB, as Dolphin

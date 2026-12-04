@@ -43,6 +43,11 @@ class IplDevice : public ExiDevice {
   void set_cs(bool selected) override;
   void transfer_byte(u8& byte) override;
 
+  // The UART's text waiting for the end of its line (for tests). A line is
+  // printed at most kMaxUartLine characters at a time.
+  static constexpr std::size_t kMaxUartLine = 4096;
+  std::size_t uart_pending() const { return uart_line_.size(); }
+
  private:
   std::vector<u8> rom_;
   std::array<u8, 0x44> sram_{};  // RTC (4 bytes) + 64 bytes of settings

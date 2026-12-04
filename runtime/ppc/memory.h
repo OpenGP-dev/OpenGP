@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //
 // Guest memory. A 4 GiB host range is reserved so that a guest effective
-// address maps to `base + addr`. MEM1 appears at both 0x80000000 (cached)
+// address maps to `base + addr`, with GUARD_SIZE more after it that is never
+// mapped: an access a little past the last address (an 8-byte one there, or
+// the host adding an offset to a guest address) faults there instead of
+// reaching whatever the host has next. MEM1 appears at both 0x80000000 (cached)
 // and 0xC0000000 (uncached), backed by the same pages; the locked cache sits
 // at 0xE0000000. Hardware registers (0xCC000000) are routed to hooks.
 #pragma once
@@ -22,6 +25,7 @@ inline constexpr u32 LOCKED_CACHE_BASE = 0xE0000000;
 inline constexpr u32 LOCKED_CACHE_SIZE = 0x4000;  // 16 KiB
 inline constexpr u32 IO_BASE = 0xCC000000;
 inline constexpr u32 GATHER_PIPE_BASE = 0xCC008000;
+inline constexpr u32 GUARD_SIZE = 0x10000;  // reserved, never mapped, after the 4 GiB
 
 // MEM1's size, for code that only has `base` (game hooks); set by
 // GuestMemory::init().
