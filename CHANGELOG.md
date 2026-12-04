@@ -1,9 +1,20 @@
-## Unreleased
+## 1.1.0 (06/12/2026)
+
+GP 2 Time Attack times can now go on the Internet Ranking. OpenGP also runs on Windows PCs without Vulkan, and pedals that stopped at half travel reach the full range again.
 
 - GP 2: the Internet Ranking. Sign in with Discord in the menu's Game tab, and the password the game shows after each Time Attack run with a Mario Card is sent for you, with a message giving your place on that course. A time that can't be sent waits and goes later. OpenGP contacts the server only once you sign in
-
+- The launcher has a **Rankings** tab on GP 2's page, with each course's board
 - Windows: OpenGP now runs on PCs without Vulkan, using Direct3D 12 instead. This includes older Intel graphics such as the HD 4400, HD 4600 and HD 5500. Vulkan is still used when it works. To use Direct3D 12 even when Vulkan works (for example, when the Vulkan driver is broken), set **Graphics API** to Direct3D 12 in the menu's Video tab or in RecompLauncher. It takes effect when the game restarts, and if the API chosen can't be used, the other one is
 - When the game can't draw at start-up, the message now says what each graphics API reported and what your system needs: Vulkan or Direct3D 12 on Windows, Metal on macOS, Vulkan on Linux
+- Fixed pedals that only reached half their travel, or read as half pressed in the menus, with more than one controller plugged in. The games' wheel and pedal calibration now stays at the default, which also fixes saves that already had a bad one
+- A control you bind now works only on the controller you bound it on, and Controls shows that controller's name. Bindings from older versions still work on every controller, except one whose axis rests in the middle
+- Force feedback that stops partway through a race (seen on a Logitech G29) is started again
+- The games no longer ask to clean the card reader ("Please clean the card R/W"). The cards are files, and choosing to clean could get stuck
+- With **Even frame pacing** on, the Performance overlay (F7) no longer counts dropped frames that didn't happen
+
+### Known issues
+
+- GP 1's Time Attack times aren't sent to the Internet Ranking yet
 - Graphics cards with neither Vulkan nor Direct3D 12 (such as the GeForce 200 and 300 series, and the Intel HD 2500 and HD 4000) are still not supported
 
 ## 1.0.6 (17/11/2026)
