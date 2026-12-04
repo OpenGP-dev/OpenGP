@@ -18,4 +18,11 @@ namespace os {
 // left behind.
 bool write_file_atomically(const std::string& path, const void* data, std::size_t size, std::string* error = nullptr);
 
+// The same for a file only its owner may read (a sign-in token): on macOS and
+// Linux it is 0600 from the moment it is made, so there's no instant when
+// others can read it. On Windows it is like write_file_atomically, as the
+// user folder is the player's own.
+bool write_private_file_atomically(const std::string& path, const void* data, std::size_t size,
+                                   std::string* error = nullptr);
+
 }  // namespace os

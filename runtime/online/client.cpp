@@ -17,10 +17,6 @@
 #define TOML_EXCEPTIONS 0
 #include <toml.hpp>
 
-#ifndef _WIN32
-#include <sys/stat.h>
-#endif
-
 namespace online {
 
 namespace {
@@ -472,13 +468,8 @@ void Client::save() {
   }
   const std::string text = out.str();
   std::string error;
-  if (!os::write_file_atomically(config_.state_path, text.data(), text.size(), &error)) {
+  if (!os::write_private_file_atomically(config_.state_path, text.data(), text.size(), &error))
     std::fprintf(stderr, "[online] %s\n", error.c_str());
-    return;
-  }
-#ifndef _WIN32
-  chmod(config_.state_path.c_str(), 0600);
-#endif
 }
 
 }  // namespace online

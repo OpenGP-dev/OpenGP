@@ -154,6 +154,19 @@ TEST_CASE("atomic file writes replace the file") {
   CHECK_FALSE(fs::exists(path.string() + ".tmp"));
 }
 
+#ifndef _WIN32
+TEST_CASE("private files are only the owner's, even over a left-over temporary file") {
+  const fs::path path = temp_dir("private") / "online.toml";
+  // A temporary file a crash left behind, readable by everyone.
+  write(fs::path(path.string() + ".tmp"), "old");
+  fs::permissions(path.string() + ".tmp", fs::perms::owner_read | fs::perms::owner_write | fs::perms::group_read |
+                                              fs::perms::others_read);
+  REQUIRE(os::write_private_file_atomically(path.string(), "token", 5));
+  const fs::perms perms = fs::status(path).permissions();
+  CHECK((perms & fs::perms::all) == (fs::perms::owner_read | fs::perms::owner_write));
+}
+#endif
+
 TEST_CASE("card folder") {
   const fs::path dir = temp_dir("cards");
   triforce::CardFolder cards(dir.string());
