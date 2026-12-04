@@ -285,6 +285,34 @@ TEST_CASE("signing in stops when the server has it switched off, or Discord says
   CHECK(!fs::exists(dir / "online.toml"));
 }
 
+TEST_CASE("cancelling while the last poll is on its way signs out, and ends the session it brought") {
+  const fs::path dir = opengp_test::temp_dir("online_sign_in_cancelled_late");
+  FakeServer server;
+  Client* player = nullptr;
+  server.answer = [&](const http::Request& r) -> http::Response {
+    if (r.url == "https://opengp.test/v1") return {200, R"({"features":{"sign_in":{"discord":true}}})", {}};
+    if (contains(r.url, "/start")) return {201, R"({"login_id":"L","authorize_url":"u","expires_in":600,"poll_interval":1})", {}};
+    if (contains(r.url, "/poll")) {
+      player->cancel_sign_in();  // pressed while this poll is on its way
+      return {200, R"({"status":"complete","session":{"token":"ogp_late"},"account":{"display_name":"Mario"}})", {}};
+    }
+    if (contains(r.url, "/logout")) return {204, "", {}};
+    return {404, "{}", {}};
+  };
+  Notices notices;
+  Client client(config(dir, server, notices));
+  player = &client;
+  client.sign_in();
+  client.wait_idle();
+  CHECK(client.view().state == Client::State::SignedOut);
+  CHECK(client.take_browser_url().empty());
+  CHECK(!fs::exists(dir / "online.toml"));
+  const auto logout = server.sent("/v1/auth/logout");
+  REQUIRE(logout.size() == 1);
+  CHECK(header(logout[0], "Authorization") == "Bearer ogp_late");
+  CHECK(notices.all().empty());
+}
+
 TEST_CASE("a password is sent with the session, and the notice gives the place") {
   const fs::path dir = opengp_test::temp_dir("online_submit");
   write(dir / "online.toml", kSignedIn);

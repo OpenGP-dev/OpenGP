@@ -308,6 +308,16 @@ void Client::do_sign_in() {
       bool send = false;
       {
         std::lock_guard lock(mutex_);
+        if (stop_) return;
+        if (cancel_sign_in_) {
+          // Cancelled while this poll was on its way: the session it brought
+          // is ended on the server too.
+          state_ = State::SignedOut;
+          browser_url_.clear();
+          logout_token_ = token;
+          jobs_.push_back(Job::SignOut);
+          return;
+        }
         token_ = token;
         name_ = name;
         state_ = State::SignedIn;
