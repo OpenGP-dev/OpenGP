@@ -14,6 +14,9 @@ class Profiler {
  public:
   struct FrameInfo {
     gekko::u64 finished_ns = 0, present_ns = 0, retrace = 0;
+    // With even frame pacing, the retrace the frame was shown at (the host's
+    // steady clock, ns); 0 otherwise.
+    gekko::u64 shown_at_ns = 0;
     gekko::u64 idle_ns = 0, wait_ns = 0;  // cumulative counters
     gekko::u64 render_ns = 0;
     bool active = true;

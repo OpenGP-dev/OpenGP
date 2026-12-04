@@ -1122,11 +1122,13 @@ int run(const Game& game, int argc, char** argv) {
       renderer.render(*frame, shoot ? &shot : nullptr, !paced);
       const u64 render_ns = elapsed_ns(render_start);
       g_render_ns.fetch_add(render_ns);
+      u64 shown_at_ns = 0;
       if (paced) {
         // After the last frame's retrace too: one frame a retrace.
         const u64 due = vi->next_retrace_ns(std::max(frame->finished_ns, shown_ns));
         g_wait_ns.fetch_add(renderer.redraw(due));
         if (due) shown_ns = due;
+        shown_at_ns = due;
       }
       if (frame->xfb) {
         g_rendered.fetch_add(1);
@@ -1141,6 +1143,7 @@ int run(const Game& game, int argc, char** argv) {
         info.present_ns = static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(
             last_present.time_since_epoch()).count());
         info.retrace = vi ? vi->retrace_count() : 0;
+        info.shown_at_ns = shown_at_ns;
         info.idle_ns = machine.threads().idle_ns();
         const auto& counters = machine.gpu().frontend().stats();
         info.wait_ns = counters.wait_ns.load(std::memory_order_relaxed) +

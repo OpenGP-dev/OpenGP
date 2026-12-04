@@ -19,6 +19,10 @@ namespace app {
 using gekko::u64;
 
 namespace {
+// One retrace (a field, 1001/60000 s). The game's clock may run a little
+// faster or slower to match the display, which rounding absorbs.
+constexpr u64 kRetraceNs = 16'683'333;
+
 u64 delta(u64 now, u64 before) { return now >= before ? now - before : 0; }
 float ms(u64 ns) { return static_cast<float>(static_cast<double>(ns) * 1e-6); }
 
@@ -101,7 +105,16 @@ void Profiler::on_frame(const FrameInfo& f) {
     }
     const float slow = std::max(expected * 1.5f, expected + 8.0f);
     if (l.guest_ms > slow || l.present_ms > slow) ++l.hitches;
-    if (f.retrace > last_.retrace) l.drops += f.retrace - last_.retrace - 1;
+    // With even frame pacing each frame is shown at a retrace, and the drops
+    // are the retraces between two frames' ones. The retrace counter can't
+    // say: read right at a retrace, it may not have moved yet, and a count
+    // of 0 then 2 looked like a drop (issue #13).
+    if (f.shown_at_ns && last_.shown_at_ns && f.shown_at_ns > last_.shown_at_ns) {
+      const u64 retraces = (f.shown_at_ns - last_.shown_at_ns + kRetraceNs / 2) / kRetraceNs;
+      if (retraces > 1) l.drops += retraces - 1;
+    } else if (f.retrace > last_.retrace) {
+      l.drops += f.retrace - last_.retrace - 1;
+    }
     l.graph.push_back(l.guest_ms);
     if (l.graph.size() > 120) l.graph.erase(l.graph.begin());
     auto sorted = l.graph;

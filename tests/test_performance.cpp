@@ -53,6 +53,40 @@ TEST_CASE("first frame, pause and resume do not create hitches or dropped frames
   CHECK(p.live().drops == 2);
 }
 
+TEST_CASE("with even frame pacing, drops come from the retraces frames were shown at") {
+  // Read right at the retrace, the counter moves by 0, then 2, frame after
+  // frame (issue #13); the retraces the frames were shown at don't.
+  Profiler p;
+  Profiler::FrameInfo f;
+  constexpr gekko::u64 kField = 16'683'333;
+  f.finished_ns = f.present_ns = f.shown_at_ns = 1'000'000'000;
+  f.retrace = 100;
+  for (int i = 0; i < 200; ++i) {
+    f.finished_ns += kField;
+    f.present_ns += kField;
+    f.shown_at_ns += kField - 16'000;  // a display a little faster than the game
+    f.retrace += i % 2 ? 2 : 0;
+    p.on_frame(f);
+  }
+  CHECK(p.live().drops == 0);
+
+  // A frame that missed two retraces.
+  f.finished_ns += 3 * kField;
+  f.present_ns += 3 * kField;
+  f.shown_at_ns += 3 * kField;
+  f.retrace += 3;
+  p.on_frame(f);
+  CHECK(p.live().drops == 2);
+
+  // Without pacing, the counter counts them.
+  f.shown_at_ns = 0;
+  f.finished_ns += 2 * kField;
+  f.present_ns += 2 * kField;
+  f.retrace += 2;
+  p.on_frame(f);
+  CHECK(p.live().drops == 3);
+}
+
 TEST_CASE("counter resets and overlapping wait totals cannot underflow busy time") {
   Profiler p;
   Profiler::FrameInfo f;
