@@ -3,6 +3,7 @@
 // Mario Kart Arcade GP 2 (GGPE02): replacements for recompiled functions.
 
 #include <chrono>
+#include <cstdio>
 
 #include "arcade.h"
 #include "cabinet.h"
@@ -59,6 +60,21 @@ PPC_FUNC(JvsInput_SetAccelCalibration) {
 PPC_FUNC(JvsInput_SetBrakeCalibration) {
   ctx.gpr[3] = calibration::brake(ctx.gpr[3]);
   __imp__JvsInput_SetBrakeCalibration(ctx, base);
+}
+
+// The card reader's weekly cleaning. Backup_GetMinutesSinceBoot, despite its
+// name, says whether this many hours have passed since the card reader was
+// last cleaned (an OSTime at +0x18 of the settings block). At start-up and
+// after a card job, the card reader's set-up asks it with 168, a week
+// (CardPrinterChecker_State_SetupCleaning, _RemainCardJobEnd), and on a yes
+// shows "Please clean the card R/W". OpenGP's cards are files, so there is
+// nothing to clean, and choosing to clean waits for a cleaning card that
+// never comes when no Mario Card is chosen (#29). The answer is always no.
+PPC_FUNC(Backup_GetMinutesSinceBoot) {
+  __imp__Backup_GetMinutesSinceBoot(ctx, base);
+  if (ctx.gpr[3] & 0xFF)
+    std::fprintf(stderr, "[card] the card reader is due for cleaning: not asked, as the cards are files\n");
+  ctx.gpr[3] = 0;
 }
 
 // The media board's "this cabinet's address" (acModifyMyIPaddr), which

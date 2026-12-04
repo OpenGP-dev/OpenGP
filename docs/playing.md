@@ -353,10 +353,8 @@ ahead), `gas=0..255`, `brake=0..255`. Buttons without a range are held for 10 fr
 
 ## Cleaning the card reader
 
-The game's clock is the computer's. Once a week, at start-up, the game asks for the card reader to
-be cleaned ("Please clean the card R/W"): press the **cancel button** (Backspace) to clean it
-(OpenGP inserts the cleaning card), or the **item button** (Space) to skip it until the next
-start-up.
+On a cabinet, the games ask once a week for the card reader to be cleaned ("Please clean the card
+R/W"). OpenGP's Mario Cards are files, so there is nothing to clean, and the games never ask.
 
 ## The test menu
 
