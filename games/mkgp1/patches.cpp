@@ -2,6 +2,8 @@
 //
 // Mario Kart Arcade GP (GGPE01): replacements for recompiled functions.
 
+#include <cstdio>
+
 #include "arcade.h"
 #include "cabinet.h"
 #include "calibration.h"
@@ -43,6 +45,17 @@ PPC_FUNC(JvsInput_SetAccelCalibration) {
 PPC_FUNC(JvsInput_SetBrakeCalibration) {
   ctx.gpr[3] = calibration::brake(ctx.gpr[3]);
   __imp__JvsInput_SetBrakeCalibration(ctx, base);
+}
+
+// The card reader's weekly cleaning (as in GP 2, which says more): never
+// due, as the cards are files. The time is at +0x18 of the settings block
+// (804B3B40), and the card reader's set-up asks with 168 hours (801C952C,
+// 801C96EC).
+PPC_FUNC(Backup_GetMinutesSinceBoot) {
+  __imp__Backup_GetMinutesSinceBoot(ctx, base);
+  if (ctx.gpr[3] & 0xFF)
+    std::fprintf(stderr, "[card] the card reader is due for cleaning: not asked, as the cards are files\n");
+  ctx.gpr[3] = 0;
 }
 
 // The media board's "this cabinet's address" (as in GP 2), with the

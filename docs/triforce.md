@@ -355,7 +355,11 @@ With a coin, start and the menus, the game goes from attract mode into a race, a
   the time base starts at the local time (`os::boot_time_base()`). Among other things, the game
   asks for the card reader to be cleaned when a week (168 hours) has passed since the last
   cleaning, a time kept in the settings block (`+0x18`); a clock that restarted at 2000-01-01 made
-  that last cleaning always lie in the future, and the question came back at every start-up.
+  that last cleaning always lie in the future, and the question came back at every start-up. The
+  check is `Backup_GetMinutesSinceBoot` (GP 2 `0x80073F74`, GP 1 `0x800793D0`; despite its name it
+  compares hours), which the card reader's set-up calls with 168. OpenGP makes it always answer no
+  (the cards are files): choosing to clean waited for a cleaning card that never came when no Mario
+  Card was chosen (#29).
 - **Test switch** (solved in milestone 7): the game's service-button handler (`0x8002D050`,
   every frame) reads input bit `0x1000` (test: JVS system bit `0x80`, or baseboard status bit
   `0x40` inverted) and `0x0800` (service: player 1 switch bit `0x40`, or status bit `0x80`
