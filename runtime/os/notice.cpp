@@ -10,19 +10,19 @@ namespace os {
 namespace {
 
 std::mutex g_mutex;
-std::vector<std::string> g_notices;
+std::vector<PlayerNotice> g_notices;
 
 }  // namespace
 
-void notify_player(const std::string& message) {
+void notify_player(const std::string& message, bool problem) {
   std::fprintf(stderr, "[opengp] %s\n", message.c_str());
   std::lock_guard lock(g_mutex);
-  if (g_notices.size() < 16) g_notices.push_back(message);
+  if (g_notices.size() < 16) g_notices.push_back({message, problem});
 }
 
-std::vector<std::string> take_player_notices() {
+std::vector<PlayerNotice> take_player_notices() {
   std::lock_guard lock(g_mutex);
-  std::vector<std::string> out;
+  std::vector<PlayerNotice> out;
   out.swap(g_notices);
   return out;
 }
