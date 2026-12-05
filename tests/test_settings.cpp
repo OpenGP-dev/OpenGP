@@ -50,6 +50,7 @@ TEST_CASE("settings: save and load round trip") {
   s.rich_presence = false;
   s.online_server = "http://localhost:8787";
   s.send_times = false;
+  s.ghost = app::GhostChoice::Best;
   s.cabinet = 3;
   s.lan = true;
   s.link_port = 30000;
@@ -109,6 +110,13 @@ TEST_CASE("settings: partial files, clamping and errors") {
   REQUIRE(app::load_settings(path.string(), &s, &error));
   CHECK(error.find("opengl") != std::string::npos);
   CHECK(s.graphics_api == app::GraphicsApi::Vulkan);
+  write(path, "[time_attack]\nghost = \"staff\"\n");
+  REQUIRE_MESSAGE(app::load_settings(path.string(), &s, &error), error);
+  CHECK(s.ghost == app::GhostChoice::Staff);
+  write(path, "[time_attack]\nghost = \"mine\"\n");
+  REQUIRE(app::load_settings(path.string(), &s, &error));
+  CHECK(error.find("mine") != std::string::npos);
+  CHECK(s.ghost == app::GhostChoice::Staff);
   // A file that cannot be parsed at all.
   write(path, "[video\n");
   CHECK_FALSE(app::load_settings(path.string(), &s, &error));

@@ -16,10 +16,12 @@
 // Options override user/settings.toml for one run (see docs/building.md).
 #pragma once
 
+#include <filesystem>
 #include <functional>
 #include <string>
 
 #include "app/game_status.h"
+#include "app/settings.h"
 #include "gekko/types.h"
 #include "os/reboot.h"
 #include "ppc/module.h"
@@ -27,6 +29,15 @@
 namespace app {
 
 using namespace gekko;
+
+// Time Attack ghosts (GP 2; games/common/ghosts.h): where they are kept,
+// which to race, and how to tell the player.
+struct GhostSetup {
+  std::filesystem::path own;     // the player's best runs: user/ghosts/<game ID>/
+  std::filesystem::path expert;  // OpenGP's expert ghosts: ghosts/<game ID>/ in the package or source tree
+  std::function<GhostChoice()> choice;  // the setting, read as each Time Attack starts
+  std::function<void(const std::string& message)> notify;  // a notice over the game, from the game's thread
+};
 
 struct Game {
   const char* id = "";     // disc ID, e.g. "GGPE02"
@@ -66,6 +77,8 @@ struct Game {
   const char* ranking_board = "";
   std::function<std::string(int course)> ranking_course_name;
   std::function<void(std::function<void(const std::string& password)>)> set_ranking_password;
+  // Time Attack ghosts, if the game has them; set before the game runs.
+  std::function<void(const GhostSetup&)> set_ghosts;
 };
 
 // Runs the game; returns the process exit code.

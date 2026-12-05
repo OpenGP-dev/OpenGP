@@ -47,7 +47,26 @@ constexpr std::pair<GraphicsApi, const char*> kGraphicsApis[] = {{GraphicsApi::A
                                                                  {GraphicsApi::Direct3D12, "direct3d12"},
                                                                  {GraphicsApi::Metal, "metal"}};
 
+constexpr std::pair<GhostChoice, const char*> kGhosts[] = {
+    {GhostChoice::Auto, "auto"}, {GhostChoice::Staff, "staff"}, {GhostChoice::Best, "best"}, {GhostChoice::Off, "off"}};
+
 }  // namespace
+
+const char* ghost_name(GhostChoice ghost) {
+  for (const auto& [g, name] : kGhosts)
+    if (g == ghost) return name;
+  return "auto";
+}
+
+bool parse_ghost(const std::string& name, GhostChoice* ghost) {
+  for (const auto& [g, n] : kGhosts) {
+    if (name == n) {
+      *ghost = g;
+      return true;
+    }
+  }
+  return false;
+}
 
 const char* graphics_api_name(GraphicsApi api) {
   for (const auto& [a, name] : kGraphicsApis)
@@ -156,6 +175,8 @@ bool load_settings(const std::string& path, Settings* settings, std::string* err
     warn("unknown camera source \"" + *source + "\" (kept " + camera_name(s.camera) + ")");
   s.webcam = camera["webcam"].value_or(s.webcam);
   s.rich_presence = root["discord"]["rich_presence"].value_or(s.rich_presence);
+  if (const auto ghost = root["time_attack"]["ghost"].value<std::string>(); ghost && !parse_ghost(*ghost, &s.ghost))
+    warn("unknown ghost \"" + *ghost + "\" (kept " + ghost_name(s.ghost) + ")");
   const auto online = root["online"];
   s.online_server = online["server"].value_or(s.online_server);
   s.send_times = online["send_times"].value_or(s.send_times);
@@ -242,6 +263,13 @@ bool save_settings(const std::string& path, const Settings& s, std::string* erro
          "rich_presence = "
       << (s.rich_presence ? "true" : "false")
       << "\n"
+         "\n"
+         "[time_attack]\n"
+         "# The ghost in a 150cc Time Attack: \"auto\" (the staff ghost, then the expert ghost once\n"
+         "# you beat it), \"staff\", \"best\" (your best run) or \"off\".\n"
+         "ghost = \""
+      << ghost_name(s.ghost)
+      << "\"\n"
          "\n"
          "[online]\n"
          "# OpenGP's online services (the Internet Ranking): another server's address, or \"\" for none.\n"

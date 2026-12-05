@@ -80,6 +80,11 @@ target_include_directories(test_menu_back PRIVATE ../games/common)
 target_link_libraries(test_menu_back PRIVATE ppc_runtime doctest opengp_warnings)
 add_test(NAME menu_back COMMAND test_menu_back)
 
+add_executable(test_ghosts test_ghosts.cpp ../games/common/ghosts.cpp)
+target_include_directories(test_ghosts PRIVATE ../games/common)
+target_link_libraries(test_ghosts PRIVATE opengp_settings doctest opengp_warnings)
+add_test(NAME ghosts COMMAND test_ghosts)
+
 add_executable(test_calibration test_calibration.cpp ../games/common/calibration.cpp)
 target_include_directories(test_calibration PRIVATE ../games/common)
 target_link_libraries(test_calibration PRIVATE ppc_runtime doctest opengp_warnings)

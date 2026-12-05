@@ -499,6 +499,28 @@ the system's curl (`online/http.h`), with the request (and the session token) on
 input rather than its command line, so OpenGP needs no TLS library. The client contacts the server
 only once the player signs in; the menu's Game tab signs in and out.
 
+### Time Attack ghosts (`games/common/ghosts.cpp`)
+
+GP 2 already races ghosts: `TaMode_Init` makes a see-through kart at 150cc when the Mario Card's
+byte for the course says its staff ghost is unlocked, and loads the course's file from the disc
+(`ta_<course>.bin`). A ghost is a run's inputs, not positions: 16 bytes a frame (steering, gas and
+brake as big-endian floats, then whether the countdown is over, an item used, and the coins picked
+up), which `TaMode_FrameUpdate` feeds through the game's own physics. So the replay is exact.
+
+OpenGP records the player's 150cc runs in the same form, from their kart's
+`CarObject_ApplyInput`, `RenderObj_UseItem` and coin count. At the finish (`TaRecord_InsertResult`)
+it keeps the run in `user/ghosts/GGPE02/` if it is the course's best. Each file is a 32-byte header
+(the course, the character, the kart, the time) and the game's frames. To race one of these files
+instead of the disc's ghost, the hooks give the ghost's kart (`CarObject_Init`) the run's character
+and kart, and give the game the file's frames in place of the disc file (`DVDFile_LoadSync`, in a
+buffer from the same allocator). They also set the card's byte while `TaMode_Init` reads it, then
+put it back. The result's card updates count only Namco's ghost: `fn_801D611C` (staff ghost beaten)
+is skipped for OpenGP's ghosts. A course whose staff ghost is still locked takes the arcade's
+no-ghost path, so its target time still unlocks it.
+
+Expert ghosts are runs of OpenGP's own, in `ghosts/GGPE02/` in the source tree and the package
+(`home_dir()`). They are the player's inputs, not the game's data.
+
 ## Scope
 
 The GPU emulation leaves out some GX features (depth textures, z-freeze, destination alpha with
