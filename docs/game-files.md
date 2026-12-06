@@ -81,8 +81,9 @@ functions the runtime replaces are named by hand afterwards (see [triforce.md](t
 calls it `__OSGetExecParams`).
 
 The game's own functions and globals are named from
-[mkgp2-decomp](https://github.com/naari3/mkgp2-decomp) (CC0), a decompilation of the Japanese
-release of GP 2 (`GNLJ82`). Its code and data are the same as `GGPE02`'s apart from a few
+[mkgp2-decomp](https://github.com/naari3/mkgp2-decomp) (CC0), a matching decompilation of the
+Japanese release of GP 2 (`GNLJ82`), complete since December 2026: all of its code compiles to
+the original's. Its code and data are the same as `GGPE02`'s apart from a few
 functions and objects of other sizes, so `tools/decompnames.py` lines up the two symbol lists by
 the sizes of their functions and, section by section, of their objects, and takes the decomp's
 names. Where the decomp has split an object to name a field of it (`g_DebugPrintfEnable` in the
@@ -104,9 +105,18 @@ python tools/crossmatch.py orig/GGPE02/sys/main.dol games/mkgp2/config/symbols.t
 
 Both only rename generated names (`fn_XXXXXXXX`, `dtor_XXXXXXXX`, `lbl_XXXXXXXX`), and keep
 names that are already taken; run them again as the decomp names more. With
-`--rename-differing`, they also give functions that already have other names the decomp's (or
-GP 2's), which picks up the decomp's own renames and corrects signature matches (its code is
-matched against the original); names hand-written code uses are kept.
+`--rename-differing`, they also give functions and objects that already have other names the
+decomp's (or GP 2's), which picks up the decomp's own renames and corrects signature matches
+(its code is matched against the original). `decompnames.py` renames an object only where it is
+the decomp's size: one that is half of the decomp's 8-byte time keeps its own name. Names
+hand-written code uses are kept: overrides (`PPC_FUNC(AmCoin_Init)`, or a macro that makes one,
+such as `MENU_SCREEN_UPDATE`), calls (`AllocArray(ctx, base)`) and `recomp.toml` hooks. Where two
+functions swap names (`GetBaseSpeedMin` and `GetBaseSpeedMax`), each takes the other's.
+
+A class's methods have the names the decomp's compiler gives them (`Update__11clFlowEntryFv` is
+`clFlowEntry::Update()`). The recompiler makes a C++ name of one by adding its address
+(`Update_11clFlowEntryFv_801B9D90`), so hand-written code that overrides or calls one keeps a
+plain name for it instead (`clFlowClass_Update`).
 
 Where one release has merged or split objects the other has not (an 8-byte time in two 4-byte
 halves), pairing objects by size can slip, so `decompnames.py` keeps a pair of objects only if
