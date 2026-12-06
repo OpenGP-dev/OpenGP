@@ -5,8 +5,8 @@
 // JvsInput_SetAccelCalibration and JvsInput_SetBrakeCalibration: at start-up
 // from their settings block, and again from what the controls read at the
 // time on the test menu's handle set-up page (HandleInitialize_Page) and when
-// the I/O test's calibration page closes (VolumeCalibration_Dtor, which takes
-// the lowest each pedal read while it was open).
+// the I/O test's calibration page closes (clCab's destructor, which takes the
+// lowest each pedal read while it was open).
 //
 // A cabinet needs that, as its potentiometers differ. OpenGP's I/O board
 // doesn't: it already scales the controls to the calibration a new backup has

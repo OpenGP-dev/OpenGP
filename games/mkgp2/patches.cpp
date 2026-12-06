@@ -37,8 +37,8 @@ PPC_FUNC(fn_8014EDC0) {
 // backup (SegaBoot's, normally set in its test menu) to 80690AA0. Its restart
 // into the test menu is at 802878CC, and start-up reads the kept memory back
 // at 802879C4.
-PPC_FUNC(fn_80289B54) {
-  __imp__fn_80289B54(ctx, base);
+PPC_FUNC(AmCoin_Init) {
+  __imp__AmCoin_Init(ctx, base);
   arcade::on_coin_setup(base, 0x80690AA0u);
 }
 
@@ -155,20 +155,21 @@ PPC_FUNC(RingBuffer_GetKartSlot) {
 }
 
 // The culling frustum builder: widened in widescreen (widescreen.h).
-PPC_FUNC(fn_80138184) {
+PPC_FUNC(Frustum_Build) {
   widescreen::widen_frustum(ctx);
-  __imp__fn_80138184(ctx, base);
+  __imp__Frustum_Build(ctx, base);
 }
 
 // The Ranking Password's encoder: packs a Time Attack run (time, course,
 // character, kart, the card's name...) into 25 characters, kept at 80677B64
 // with a flag at 806D12F8 (-0x5688(r13)) saying they're there. Time Attack's
-// result screen (fn_8021C170) calls it, returning to 8021CC00, before it shows
-// "Internet ranking password", which it does only with a Mario Card in the
-// reader; the card's printout (Sci2Card_BuildScoreReceiptLine) calls it too.
-PPC_FUNC(fn_8018AD04) {
+// result screen (clCSSceneAccoladeTA's Update) calls it, returning to
+// 8021CC00, before it shows "Internet ranking password", which it does only
+// with a Mario Card in the reader; the card's printout
+// (Sci2Card_BuildScoreReceiptLine) calls it too.
+PPC_FUNC(TaPassword_Build) {
   const gekko::u32 from = ctx.lr;
-  __imp__fn_8018AD04(ctx, base);
+  __imp__TaPassword_Build(ctx, base);
   if (from == 0x8021CC00u && base[0x806D12F8u]) ranking::on_password(base, 0x80677B64u);
 }
 
@@ -177,14 +178,15 @@ PPC_FUNC(fn_8018AD04) {
 // copying it to 806D1000: CarObject_Init(ghost, 4, character, 2, 3, ...),
 // returning to 800A3A00 (the player's kart returns to 800A3818), then loads
 // the disc's file with DVDFile_LoadSync, returning to 800A3A4C, for the frames
-// at 806D0FE8 (and 806D0FF0, which TaMode_Dtor frees), their count at
-// 806D0FEC. TaMode_FrameUpdate gives each frame's inputs to the ghost's kart
-// while the byte is set. At the finish, the result (TaMode_FrameUpdate again)
-// calls TaRecord_InsertResult (returning to 800A3040) with the time; then
-// with the byte set, fn_801D611C (returning to 800A3094) marks the staff
+// at 806D0FE8 (and 806D0FF0, which clGameTimeAttack's destructor frees), their
+// count at 806D0FEC. TaMode_FrameUpdate gives each frame's inputs to the
+// ghost's kart while the byte is set. At the finish, the result
+// (TaMode_FrameUpdate again) calls TaRecord_InsertResult (returning to
+// 800A3040) with the time; then with the byte set,
+// PlayerProgress_MarkCourseVisited (returning to 800A3094) marks the staff
 // ghost beaten (+0x88) if the player was ahead; without it, a time under the
-// course's target unlocks it (fn_801D617C) and counts in the statistics
-// (PlayStats_IncTaBestRecord, returning to 800A30F0).
+// course's target unlocks it (PlayerProgress_MarkCourseCompleted, +0x48) and
+// counts in the statistics (PlayStats_IncTaBestRecord, returning to 800A30F0).
 namespace {
 constexpr ghosts::Layout kGhosts{
     .cup = 0x806CED68u,
@@ -222,7 +224,7 @@ PPC_FUNC(CarObject_Init) {
 }
 
 // The ghost's file: OpenGP's frames in a buffer of their own, from the
-// allocator DVDFile_LoadSync uses (fn_8003AB08, 32-byte aligned).
+// allocator DVDFile_LoadSync uses (AllocArray, 32-byte aligned).
 PPC_FUNC(DVDFile_LoadSync) {
   const std::vector<gekko::u8>* frames = ctx.lr == 0x800A3A4Cu ? ghosts::frames() : nullptr;
   if (!frames) {
@@ -232,7 +234,7 @@ PPC_FUNC(DVDFile_LoadSync) {
   const gekko::u32 from = ctx.lr, name = ctx.gpr[3];
   ctx.gpr[3] = (static_cast<gekko::u32>(frames->size()) + 31u) & ~31u;
   ctx.lr = 0x8003464Cu;
-  fn_8003AB08(ctx, base);
+  AllocArray(ctx, base);
   ctx.lr = from;
   if (const gekko::u32 buffer = ctx.gpr[3]) {
     std::memcpy(base + buffer, frames->data(), frames->size());
@@ -270,9 +272,9 @@ PPC_FUNC(TaRecord_InsertResult) {
   __imp__TaRecord_InsertResult(ctx, base);
 }
 
-PPC_FUNC(fn_801D611C) {
+PPC_FUNC(PlayerProgress_MarkCourseVisited) {
   if (ctx.lr == 0x800A3094u && !ghosts::counts_as_staff()) return;
-  __imp__fn_801D611C(ctx, base);
+  __imp__PlayerProgress_MarkCourseVisited(ctx, base);
 }
 
 PPC_FUNC(PlayStats_IncTaBestRecord) {
@@ -302,7 +304,7 @@ constexpr menu_back::Menus kMenus{0x806CED74, kStarts, kStops, kBack};
     __imp__##name(ctx, base);                                       \
     ctx.gpr[3] = menu_back::after_update(base, kMenus, ctx.gpr[3]); \
   }
-MENU_SCREEN_UPDATE(fn_801BA498)                // the Mario Card
+MENU_SCREEN_UPDATE(clFlowCard_Update)          // the Mario Card
 MENU_SCREEN_UPDATE(clFlowClass_Update)
 MENU_SCREEN_UPDATE(clFlowChara_Update)
 MENU_SCREEN_UPDATE(clFlowKart_Update)
