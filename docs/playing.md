@@ -380,6 +380,12 @@ cabinet's effects: a centering spring, friction, and pushes from bumps and crash
 rumble on bumps and crashes. `[force_feedback]` in `controls.toml` sets the strength (0 turns it
 off).
 
+A wheel's effects play until the game ends, and OpenGP checks once a second that they still do:
+one that a wheel's driver (or another program using the wheel) stopped is started again, and the
+log says so (`[input] force feedback: the spring effect had stopped`). If the forces still stop,
+start the game with `OPENGP_LOG_FFB=1` set: the log then shows each force the game sends and each
+time an effect is started again.
+
 ## Sound
 
 Sound plays on the system's default output device. The menu's volume (or `--volume PERCENT`)

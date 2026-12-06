@@ -9,6 +9,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <map>
@@ -476,7 +477,15 @@ struct HostInput::Impl {
     int axes = 0, buttons = 0, hats = 0;
     std::string name;            // SDL's joystick name: what a binding's device is matched with
     std::vector<bool> centred;   // axes the log has said are left out of pedals (see rests_centred)
+    // Whether the effects are playing is asked once a second (see keep_effects).
+    bool status = false;  // the device can say
+    std::chrono::steady_clock::time_point checked{};
+    u8 stopped[3] = {};   // checks in a row that found each effect stopped
+    u32 restarts[3] = {};
+    bool failed[3] = {};  // an update was refused (logged once)
+    int effect(int i) const { return i == 0 ? spring : i == 1 ? friction : torque; }
   };
+  static constexpr const char* kEffectNames[3] = {"spring", "friction", "torque"};
 
   Config config;
   std::string path;
@@ -506,6 +515,7 @@ struct HostInput::Impl {
   std::chrono::steady_clock::time_point last_poll = std::chrono::steady_clock::now();
   triforce::Outputs outputs;
   std::chrono::steady_clock::time_point last_play{};
+  bool outputs_stopped = false;  // stop_outputs(): the effects stay stopped
 
   void open(SDL_JoystickID id);
   void close(SDL_JoystickID id);
@@ -514,6 +524,8 @@ struct HostInput::Impl {
   }
   bool finish_capture(const Source& source);
   void start_effects(Device& d);
+  void keep_effects(Device& d, std::chrono::steady_clock::time_point now);
+  void update_effect(Device& d, int i, const SDL_HapticEffect& effect);
   void play(Device& d);
   static SDL_HapticEffect condition_effect(Uint16 type, float amount);
   static SDL_HapticEffect constant_effect(float level);
@@ -596,6 +608,7 @@ struct HostInput::Impl {
 HostInput::HostInput() : impl_(std::make_unique<Impl>()) {}
 
 void HostInput::stop_outputs() {
+  impl_->outputs_stopped = true;
   for (auto& [id, d] : impl_->devices) {
     if (d.haptic) SDL_StopHapticEffects(d.haptic);
     for (float& s : d.sent) s = -2.0f;
@@ -717,14 +730,22 @@ void HostInput::Impl::close(SDL_JoystickID id) {
 
 // Wheels: a spring and friction on the steering axis, and a constant force
 // for the roll. Started once, then updated as the game changes them.
+//
+// They are meant to play until stopped, but SDL can't ask DirectInput for
+// that: it turns SDL_HAPTIC_INFINITY into an end about 71 minutes away (the
+// length in microseconds, in 32 bits), which a wheel's driver may handle in
+// its own way. So they also repeat without end, and keep_effects() starts
+// again any that stops (issue #24: a G29's forces stopped about 20 seconds
+// into each race).
 void HostInput::Impl::start_effects(Device& d) {
   const Uint32 features = SDL_GetHapticFeatures(d.haptic);
   if (features & SDL_HAPTIC_AUTOCENTER) SDL_SetHapticAutocenter(d.haptic, 0);
   if (features & SDL_HAPTIC_GAIN) SDL_SetHapticGain(d.haptic, 100);
+  d.status = features & SDL_HAPTIC_STATUS;
   auto create = [&](Uint32 feature, const SDL_HapticEffect& effect) -> int {
     if (!(features & feature)) return -1;
     const int id = SDL_CreateHapticEffect(d.haptic, &effect);
-    if (id >= 0) SDL_RunHapticEffect(d.haptic, id, 1);
+    if (id >= 0) SDL_RunHapticEffect(d.haptic, id, SDL_HAPTIC_INFINITY);
     return id;
   };
   d.spring = create(SDL_HAPTIC_SPRING, condition_effect(SDL_HAPTIC_SPRING, 0.0f));
@@ -734,6 +755,43 @@ void HostInput::Impl::start_effects(Device& d) {
     std::fprintf(stderr, "[input] force feedback:%s%s%s\n", d.spring >= 0 ? " spring" : "",
                  d.friction >= 0 ? " friction" : "", d.torque >= 0 ? " torque" : "");
   }
+}
+
+// Starts again an effect that has stopped: one that ran out, or that stopped
+// when another program took the device. The first time each one stops is
+// logged (each time with OPENGP_LOG_FFB=1). A device that never says its
+// effects are playing isn't asked any more.
+void HostInput::Impl::keep_effects(Device& d, std::chrono::steady_clock::time_point now) {
+  if (!d.haptic || !d.status || outputs_stopped || now - d.checked < std::chrono::seconds(1)) return;
+  d.checked = now;
+  static const bool log_all = std::getenv("OPENGP_LOG_FFB") != nullptr;
+  for (int i = 0; i < 3; ++i) {
+    const int id = d.effect(i);
+    if (id < 0) continue;
+    if (SDL_GetHapticEffectStatus(d.haptic, id)) {
+      d.stopped[i] = 0;
+      continue;
+    }
+    if (++d.stopped[i] > 3) {
+      std::fprintf(stderr, "[input] force feedback: the %s effect never says it is playing; no longer checked\n",
+                   kEffectNames[i]);
+      d.status = false;
+      return;
+    }
+    const bool ran = SDL_RunHapticEffect(d.haptic, id, SDL_HAPTIC_INFINITY);
+    if (++d.restarts[i] == 1 || log_all) {
+      std::fprintf(stderr, "[input] force feedback: the %s effect had stopped (%u time%s); %s\n", kEffectNames[i],
+                   d.restarts[i], d.restarts[i] == 1 ? "" : "s",
+                   ran ? "started it again" : (std::string("could not start it again: ") + SDL_GetError()).c_str());
+    }
+  }
+}
+
+void HostInput::Impl::update_effect(Device& d, int i, const SDL_HapticEffect& effect) {
+  if (SDL_UpdateHapticEffect(d.haptic, d.effect(i), &effect) || d.failed[i]) return;
+  d.failed[i] = true;
+  std::fprintf(stderr, "[input] force feedback: the %s effect could not be changed: %s\n", kEffectNames[i],
+               SDL_GetError());
 }
 
 SDL_HapticEffect HostInput::Impl::condition_effect(Uint16 type, float amount) {
@@ -767,17 +825,16 @@ void HostInput::Impl::play(Device& d) {
   if (d.haptic && (d.spring >= 0 || d.friction >= 0 || d.torque >= 0)) {
     // Only what changed: the road's roll changes most frames, the spring and
     // friction seldom, and each update is a report to the wheel.
-    SDL_HapticEffect e;
     if (d.spring >= 0 && centering != d.sent[0]) {
-      SDL_UpdateHapticEffect(d.haptic, d.spring, &(e = condition_effect(SDL_HAPTIC_SPRING, centering)));
+      update_effect(d, 0, condition_effect(SDL_HAPTIC_SPRING, centering));
       d.sent[0] = centering;
     }
     if (d.friction >= 0 && friction != d.sent[1]) {
-      SDL_UpdateHapticEffect(d.haptic, d.friction, &(e = condition_effect(SDL_HAPTIC_FRICTION, friction)));
+      update_effect(d, 1, condition_effect(SDL_HAPTIC_FRICTION, friction));
       d.sent[1] = friction;
     }
     if (d.torque >= 0 && roll != d.sent[2]) {
-      SDL_UpdateHapticEffect(d.haptic, d.torque, &(e = constant_effect(roll)));
+      update_effect(d, 2, constant_effect(roll));
       d.sent[2] = roll;
     }
     return;
@@ -795,8 +852,9 @@ void HostInput::set_outputs(const triforce::Outputs& outputs) {
   m.outputs = outputs;
   const bool changed = previous.centering != outputs.centering || previous.friction != outputs.friction ||
                        previous.roll != outputs.roll;
-  // Rumble runs out by itself, so it is renewed while it lasts.
   const auto now = std::chrono::steady_clock::now();
+  for (auto& [id, d] : m.devices) m.keep_effects(d, now);
+  // Rumble runs out by itself, so it is renewed while it lasts.
   const bool renew = now - m.last_play > std::chrono::milliseconds(150);
   if (!changed && !renew) return;
   m.last_play = now;
