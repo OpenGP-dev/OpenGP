@@ -47,8 +47,8 @@ ask first.
 
 | Page | Settings |
 |------|----------|
-| Game | The Mario Card you hold; pausing; Discord; free play |
-| Video | Full screen, aspect ratio, internal resolution, VSync, even frame pacing, graphics API (Windows) |
+| Game | The Mario Card you hold; the Time Attack ghost; the Internet Ranking; pausing; brake goes back; Discord; free play |
+| Video | Full screen, window size, aspect ratio, internal resolution, VSync, even frame pacing, graphics API (Windows) |
 | Sound | Volume |
 | Controls | The keys, buttons and axes for each control; steering speed, dead zones, force feedback |
 | Camera | The webcam (or the test pattern) the game takes your photo with |
@@ -270,8 +270,9 @@ name, which cabinets' players once typed into Namco's ranking site. Without a ca
 that screen, so play Time Attack with a card to get one. OpenGP can send it to OpenGP's own Internet
 Ranking for you.
 
-To sign in, choose **Sign in** under **Internet Ranking** in the menu's Game tab: Discord's page
-opens in your browser, and once you approve there, the menu shows you signed in. OpenGP keeps a
+To sign in, choose **Sign in** under **Internet Ranking** in the menu's Game tab, or on the Game
+page of the launcher's Settings: Discord's page opens in your browser, and once you approve there,
+the menu shows you signed in. OpenGP keeps a
 session for a year in `user/online.toml`. Keep that file to yourself: it signs in as you. It isn't
 in RecompLauncher's backups. **Sign out**, in the same place, ends the session.
 
