@@ -85,9 +85,13 @@ PPC_FUNC(OSResetSystem) {
   constexpr gekko::u32 kRam = 0x80000000, kMaxRegion = 0x01000000;
   const gekko::u32 start = g_save_start | kRam, end = g_save_end | kRam;
   if (r.restart && g_save_end && start < end && end - start <= kMaxRegion) {
-    r.region_start = start;
-    r.region_end = end;
-    r.region.assign(base + start, base + end);
+    if (os::kept_region_fits(start, end, ppc::g_mem1_size)) {
+      r.region_start = start;
+      r.region_end = end;
+      r.region.assign(base + start, base + end);
+    } else {
+      std::fprintf(stderr, "[os] the memory to keep (%08X-%08X) isn't in MEM1: not kept\n", start, end);
+    }
   }
   os::reboot(r);
 }
@@ -106,10 +110,15 @@ PPC_FUNC(OSGetExecParams) {
   std::fprintf(stderr, "[os] booting after a restart (reset code %08X, %zu bytes kept)\n", r->reset_code,
                r->region.size());
   // OSExecParams: valid, restartCode, bootDol, regionStart, regionEnd, argsUseDefault, argsAddr.
+  // The reboot file's region is put back only where it fits in MEM1.
+  const bool keep = !r->region.empty() && os::kept_region_fits(r->region_start, r->region_end, ppc::g_mem1_size);
+  if (!r->region.empty() && !keep)
+    std::fprintf(stderr, "[os] the memory kept (%08X-%08X) isn't in MEM1: left out\n", r->region_start,
+                 r->region_end);
   const gekko::u32 p = ctx.gpr[3];
-  const gekko::u32 fields[7] = {1, r->reset_code, 0, r->region_start, r->region_end, 1, 0};
+  const gekko::u32 fields[7] = {1, r->reset_code, 0, keep ? r->region_start : 0u, keep ? r->region_end : 0u, 1, 0};
   for (int i = 0; i < 7; ++i) write_be32(base, p + 4 * i, fields[i]);
-  if (!r->region.empty()) std::copy(r->region.begin(), r->region.end(), base + r->region_start);
+  if (keep) std::copy(r->region.begin(), r->region.end(), base + r->region_start);
 }
 
 // memcpy(dst, src, n): the game's is a byte loop with memmove's rule for

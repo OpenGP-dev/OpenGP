@@ -29,7 +29,8 @@ namespace ppc {
 
 namespace {
 
-constexpr u64 kReserveSize = u64{1} << 32;
+// The guest's 4 GiB and the guard after it (memory.h).
+constexpr u64 kReserveSize = (u64{1} << 32) + GUARD_SIZE;
 
 void set_error(std::string* error, const char* what) {
   if (!error) return;

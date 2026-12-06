@@ -173,6 +173,11 @@ void IplDevice::transfer_byte(u8& data) {
           uart_line_.clear();
         } else if (data) {
           uart_line_ += static_cast<char>(data);
+          // A line that never ends is printed in pieces rather than kept.
+          if (uart_line_.size() >= kMaxUartLine) {
+            std::fprintf(stdout, "[UART] %s\n", uart_line_.c_str());
+            uart_line_.clear();
+          }
         }
       } else {
         data = 0;  // queue length: we are instant

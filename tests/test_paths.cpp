@@ -79,6 +79,8 @@ TEST_CASE("settings, reboot files and cards in such a folder") {
 
   os::Reboot r;
   r.reset_code = 7;
+  r.region_start = 0x811FFF00;
+  r.region_end = 0x811FFF10;
   r.region.assign(16, 1);
   const std::string reboot = os::utf8(dir / "reboot.bin");
   REQUIRE(os::save_reboot(reboot, r));

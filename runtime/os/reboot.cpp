@@ -58,12 +58,20 @@ bool load_reboot(const std::string& path, Reboot* r) {
   const u8* p = data.data() + sizeof(kMagic);
   const u32 size = get32(p + 16);
   if (data.size() != kHeader + size) return false;
+  const u32 start = get32(p + 8), end = get32(p + 12);
+  if (end < start || end - start != size) return false;
   r->restart = get32(p) != 0;
   r->reset_code = get32(p + 4);
-  r->region_start = get32(p + 8);
-  r->region_end = get32(p + 12);
+  r->region_start = start;
+  r->region_end = end;
   r->region.assign(data.begin() + kHeader, data.end());
   return true;
+}
+
+bool kept_region_fits(u32 start, u32 end, u32 mem1_size) {
+  const u32 view = start & 0xF0000000;
+  if (start >= end || (view != 0x80000000 && view != 0xC0000000)) return false;
+  return u64{start & 0x0FFFFFFF} + (end - start) <= mem1_size;
 }
 
 void reboot(const Reboot& r) {
