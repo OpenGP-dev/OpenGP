@@ -20,9 +20,10 @@ data at the same places in their code (through r2, r13 or lis), which pairs
 an object of A with one of B when every such place agrees. An address of A
 at the end of a name becomes B's (or B's own address); one inside a name
 (CGameCoin_8012B944_rodata_8031AB30) becomes B's, and a name with one that
-is not paired is skipped. With --rename-differing too, B's functions that
-already have other names get A's (not names hand-written code uses), to
-carry over corrections made in A.
+is not paired is skipped. With --rename-differing too, B's functions and
+objects that already have other names get A's (not names hand-written code
+uses), to carry over corrections made in A; where two of them swap names
+(GetBaseSpeedMin and GetBaseSpeedMax), each takes the other's.
 
     python tools/crossmatch.py orig/GGPE02/sys/main.dol games/mkgp2/config/symbols.txt \\
                                orig/GGPE01/sys/main.dol games/mkgp1/config/symbols.txt 80289B54
@@ -171,7 +172,7 @@ def apply_names(pairs, dols, functions, symbols, rename_differing: bool = False)
     differing: list[tuple[str, str, bool]] = []  # old name, new name, renamed
     reserved = handwritten_names()
     used |= reserved
-    functions_b = {address for address, _, _ in functions[1]}
+    suffixed: list[tuple[int, str, str]] = []  # line, A's name, the name given with B's address
 
     def base(text: str) -> str:
         m = ADDRESS_SUFFIX.match(text)
@@ -190,20 +191,35 @@ def apply_names(pairs, dols, functions, symbols, rename_differing: bool = False)
             continue
         name = EMBEDDED_ADDRESS.sub(lambda e: f"{address_map[int(e[1], 16)]:08X}", name)
         already = not GENERATED.match(names_b[address])
-        # Already named: only functions, with --rename-differing, and not
-        # where the names differ only by an address at the end.
-        if already and not (rename_differing and address in functions_b and base(name) != base(names_b[address])):
+        # Already named: only with --rename-differing, and not where the
+        # names differ only by an address at the end.
+        if already and not (rename_differing and base(name) != base(names_b[address])):
             continue
+        plain = name
+        if name in used and already and not ADDRESS_SUFFIX.match(name):
+            # The name may be one a symbol renamed later gives up (two that
+            # swap names): take it with B's address, dropped again below.
+            name = f"{name}_{address:08X}"
         if name in used:
             if already:
-                differing.append((names_b[address], name, False))
+                differing.append((names_b[address], plain, False))
             continue
         if already:
             differing.append((names_b[address], name, True))
+            used.discard(names_b[address])
+            if name != plain:
+                suffixed.append((line_of[address], plain, name))
         m = SYMBOL_LINE.match(lines[line_of[address]])
         lines[line_of[address]] = f"{name} = {m['sec']}:0x{m['addr']};{m['rest']}"
         used.add(name)
         renamed["type:object" in m["rest"]] += not already
+    for i, plain, name in suffixed:
+        if plain in used:
+            continue
+        lines[i] = plain + lines[i][len(name):]
+        used.discard(name)
+        used.add(plain)
+        differing = [(old, plain if new == name else new, done) for old, new, done in differing]
     # newline="\n": keep LF line endings on Windows (decomp-toolkit writes LF).
     with open(symbols[1], "w", encoding="utf-8", newline="\n") as f:
         f.write("\n".join(lines) + "\n")

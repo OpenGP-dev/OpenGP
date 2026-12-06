@@ -503,8 +503,9 @@ there from the games' textures; nothing from the games is in the code.
 
 ### The Internet Ranking (`runtime/online/`, `games/common/ranking.cpp`)
 
-GP 2's Time Attack result screen (`fn_8021C170`) encodes a Ranking Password with `fn_8018AD04`,
-but shows it only when a Mario Card is in the reader, since the password carries the card's name.
+GP 2's Time Attack result screen (`Update__19clCSSceneAccoladeTAFv`) encodes a Ranking Password
+with `TaPassword_Build`, but shows it only when a Mario Card is in the reader, since the password
+carries the card's name.
 The game's hook on the encoder (`games/mkgp2/patches.cpp`) reads the password when the result screen
 made it and hands it to the launcher through `app::Game::set_ranking_password`.
 
@@ -532,9 +533,10 @@ it keeps the run in `user/ghosts/GGPE02/` if it is the course's best. Each file 
 instead of the disc's ghost, the hooks give the ghost's kart (`CarObject_Init`) the run's character
 and kart, and give the game the file's frames in place of the disc file (`DVDFile_LoadSync`, in a
 buffer from the same allocator). They also set the card's byte while `TaMode_Init` reads it, then
-put it back. The result's card updates count only Namco's ghost: `fn_801D611C` (staff ghost beaten)
-is skipped for the player's ghosts. A course whose staff ghost is still locked takes the arcade's
-no-ghost path, so its target time still unlocks it.
+put it back. The result's card updates count only Namco's ghost:
+`PlayerProgress_MarkCourseVisited` (staff ghost beaten) is skipped for the player's ghosts. A
+course whose staff ghost is still locked takes the arcade's no-ghost path, so its target time
+still unlocks it.
 
 ## Scope
 
