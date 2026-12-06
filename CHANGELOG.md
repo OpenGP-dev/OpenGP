@@ -1,11 +1,24 @@
-## Unreleased
+## 1.1.0 (06/12/2026)
 
-- GP 2: the Internet Ranking. Sign in with Discord in the menu's Game tab, and the password the game shows after each Time Attack run with a Mario Card is sent for you, with a message giving your place on that course. A time that can't be sent waits and goes later. OpenGP contacts the server only once you sign in
-- GP 2: Time Attack ghosts. OpenGP records your 150cc runs and keeps your best on each course. **Ghost** in the menu's Game tab picks which ghost to race: Namco's staff ghost, your best, or none. Only Namco's ghost counts on your Mario Card
+GP 2's Time Attack gets ghosts and Internet Ranking. OpenGP also gets a new DX12 Backend, Plus a plethora of external controller fixes and cleanup.
 
-- Windows: OpenGP now runs on PCs without Vulkan, using Direct3D 12 instead. This includes older Intel graphics such as the HD 4400, HD 4600 and HD 5500. Vulkan is still used when it works. To use Direct3D 12 even when Vulkan works (for example, when the Vulkan driver is broken), set **Graphics API** to Direct3D 12 in the menu's Video tab or in RecompLauncher. It takes effect when the game restarts, and if the API chosen can't be used, the other one is
+- GP 2: Internet Ranking. Sign in with Discord in the menu's Game tab or the launcher's Settings, and the password the game shows after each Time Attack run with a Mario Card is sent to the server.
+- GP 2: Time Attack ghosts. OpenGP records your 150cc runs and keeps your best on each course. Choose to race against Namco's staff ghost, your best, or no ghost.
+- The launcher has a **Rankings** tab on GP 2's page, with each course's board
+- The menu and the launcher's Settings now have the same pages in the same order with updated descriptions
+- Restoring the default controls now asks for a confirmation
+- Windows: OpenGP now runs on PCs without Vulkan, using Direct3D 12 instead.
 - When the game can't draw at start-up, the message now says what each graphics API reported and what your system needs: Vulkan or Direct3D 12 on Windows, Metal on macOS, Vulkan on Linux
-- Graphics cards with neither Vulkan nor Direct3D 12 (such as the GeForce 200 and 300 series, and the Intel HD 2500 and HD 4000) are still not supported
+- Fixed pedals that only reached half their travel, or read as half pressed in the menus.
+- A control you bind now works only on the controller you bound it on
+- Controls shows the current controller's name.
+- Force feedback that stops partway through a race (seen on a Logitech G29) is fixed
+- The games no longer ask to clean the card reader ("Please clean the card R/W").
+- With **Frame pacing** on, the Performance overlay (F7) no longer counts dropped frames that didn't happen
+
+### Known issues
+
+- GP 1's Time Attack has no ghosts and isn't on the Internet Ranking yet
 
 ## 1.0.6 (17/11/2026)
 

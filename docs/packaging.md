@@ -268,20 +268,19 @@ Some settings must change together:
    new one: the installer rebuilds the games only when the version changes.
 2. In `CHANGELOG.md`, give the `## Unreleased` heading the version and the date, with a short
    summary under it.
-3. In `README.md`, name the new version as the latest release.
-4. Set `LAUNCHER_REF` in `.github/workflows/package.yml` to the tag the launcher release for it
+3. Set `LAUNCHER_REF` in `.github/workflows/package.yml` to the tag the launcher release for it
    will have, such as `v1.0.0`.
-5. Run the package workflow by hand on the release commit (Actions > Package > Run workflow, or
+4. Run the package workflow by hand on the release commit (Actions > Package > Run workflow, or
    `gh workflow run package.yml --ref <branch>`), and check that all three packages build. Until
    the launcher's tag exists, give its release branch as `launcher_ref`
    (`-f launcher_ref=<branch>`).
-6. Release the launcher: merge its release branch into its `main`, tag the merge as `LAUNCHER_REF`
+5. Release the launcher: merge its release branch into its `main`, tag the merge as `LAUNCHER_REF`
    says, and push the tag. The packages are built from that tag.
-7. Merge the release branch into `main` with `git merge --no-ff`.
-8. Tag the merge `v<version>`, the same version as in `CMakeLists.txt`, and push the tag. The
+6. Merge the release branch into `main` with `git merge --no-ff`.
+7. Tag the merge `v<version>`, the same version as in `CMakeLists.txt`, and push the tag. The
    workflow builds the packages again and attaches them to a draft release; it fails if the tag
    and the version differ. Check the draft, then publish it.
-9. Put the release on the launcher: `python tools/copy_release_to_launcher.py v<version>`. The
+8. Put the release on the launcher: `python tools/copy_release_to_launcher.py v<version>`. The
    launcher updates itself and OpenGP from the latest release of
    [opengp-launcher](https://github.com/OpenGP-dev/opengp-launcher), whose tag is the launcher's
    version (`LAUNCHER_REF`) and whose files are OpenGP's packages. The script replaces that
