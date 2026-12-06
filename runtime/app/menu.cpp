@@ -478,11 +478,13 @@ void Menu::draw_settings(MenuModel& m) {
     // The hints and the note sit at the bottom.
     {
       ImGui::Indent(px(10));
-      const char* note = "Settings are shared with the launcher.";
+      const char* note = "Settings are shared by both games.";
+      const char* version = "OpenGP " OPENGP_VERSION;
       float note_h;
       {
         theme::push_font(theme::Weight::Regular, theme::kSmall);
-        note_h = ImGui::CalcTextSize(note, nullptr, false, ImGui::GetContentRegionAvail().x).y;
+        note_h = ImGui::CalcTextSize(note, nullptr, false, ImGui::GetContentRegionAvail().x).y +
+                 ImGui::CalcTextSize(version).y;
         theme::pop_font();
       }
       const float hints_h = px(22) * 2 + px(8);
@@ -498,6 +500,7 @@ void Menu::draw_settings(MenuModel& m) {
       w::key_hint(pad ? "RB" : "PgDn", "Page");
       w::gap(4);
       w::text_wrapped(note, theme::kSmall, theme::kDim);
+      w::text(version, theme::kSmall, theme::kFaint);
       ImGui::Unindent(px(10));
     }
     ImGui::EndChild();
@@ -510,21 +513,16 @@ void Menu::draw_settings(MenuModel& m) {
     {
       ImGui::SetCursorPos(ImVec2(px(36), px(16)));
       w::text(kPageNames[static_cast<int>(page_)], theme::kHeading, theme::kChalk, theme::Weight::Bold);
-      // Back and Resume, right-aligned on the same line.
-      float back_w, resume_w;
+      // Done (back to the pause card), right-aligned on the same line.
+      float done_w;
       {
-        theme::push_font(theme::Weight::Regular, theme::kBody);
-        back_w = std::round(ImGui::CalcTextSize("Back").x + px(32));
-        theme::pop_font();
         theme::push_font(theme::Weight::Bold, theme::kBody);
-        resume_w = std::round(ImGui::CalcTextSize("Resume").x + px(32));
+        done_w = std::round(ImGui::CalcTextSize("Done").x + px(32));
         theme::pop_font();
       }
-      ImGui::SameLine(size.x - nav_w - px(16) - back_w - px(10) - resume_w, 0);
+      ImGui::SameLine(size.x - nav_w - px(16) - done_w, 0);
       ImGui::SetCursorPosY(px(16) + (px(26) * 1.3f - px(34)) * 0.5f);
-      if (w::pill_button("Back")) go_back(m);
-      ImGui::SameLine(0, px(10));
-      if (w::pill_button("Resume", w::Kind::Primary)) set_open(false);
+      if (w::pill_button("Done", w::Kind::Primary)) go_back(m);
     }
     ImGui::SetCursorPos(ImVec2(0, px(16) + px(26) * 1.3f + px(10)));
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(px(24), px(8)));
@@ -582,16 +580,16 @@ void Menu::page_game(MenuModel& m) {
     if (names[i] == held) index = static_cast<int>(i);
   }
   std::string status;
-  if (cards.inserted()) status = "The card is in the virtual card reader.";
-  else if (held_exists) status = "You insert it when the game asks for your card.";
-  else if (!held.empty()) status = "A blank card: when the game asks \"Do you have Mario Card?\", answer No, then create one when it offers. It is saved as \"" + held + "\".";
-  else status = "Playing without a card. You can still create one after the game ends.";
+  if (cards.inserted()) status = "In the card reader.";
+  else if (held_exists) status = "Currently selected card that gets read by the game.";
+  else if (!held.empty()) status = "A blank card: answer No when the game asks \"Do you have Mario Card?\" to create one.";
+  else status = "Playing without a card.";
   if (w::row_choice({"Card", status.c_str()}, &index, labels)) {
     cards.hold(names[static_cast<std::size_t>(index)]);
     s.card = names[static_cast<std::size_t>(index)];
   }
   take_focus();
-  if (w::row_button({"New card", "A blank card, for a new player: the game fills it in."}, "New card")) {
+  if (w::row_button({"New card", "A blank card."}, "New card")) {
     const std::string name = cards.unused_name();
     cards.hold(name);
     s.card = name;
@@ -604,15 +602,15 @@ void Menu::page_game(MenuModel& m) {
     static const std::vector<std::string> kGhosts = {"Staff ghost", "Your best", "Off"};
     static constexpr GhostChoice kGhostValues[] = {GhostChoice::Staff, GhostChoice::Best, GhostChoice::Off};
     static constexpr const char* kGhostHelp[] = {
-        "Namco's ghost, once you beat the course's target time. 150cc only.",
-        "Your fastest 150cc run on the course.",
+        "Namco's ghost (150cc only).",
+        "Your fastest time.",
         "No ghost.",
     };
     int ghost = 0;
     for (int i = 0; i < 3; ++i)
       if (kGhostValues[i] == s.ghost) ghost = i;
     if (w::row_choice({"Ghost", kGhostHelp[ghost]}, &ghost, kGhosts)) s.ghost = kGhostValues[ghost];
-    if (w::row_button({"Your ghosts", "Your best run on each course, saved after every 150cc run."}, "Open folder"))
+    if (w::row_button({"Your ghosts", "Your best run on each course (150cc only)."}, "Open folder"))
       open_folder(os::utf8(m.ghost_dir));
   }
 
@@ -632,7 +630,7 @@ void Menu::page_game(MenuModel& m) {
       if (v.pending == 1) help += " A time is waiting to be sent.";
       else if (v.pending > 1) help += " " + std::to_string(v.pending) + " times are waiting to be sent.";
       if (w::row_button({"Discord", help.c_str()}, "Sign out")) m.online->sign_out();
-      w::row_toggle({"Send Time Attack times", "Sent after each Time Attack run with a Mario Card."}, &s.send_times);
+      w::row_toggle({"Send Time Attack times", "Automatically send Time Attack runs to the server."}, &s.send_times);
     }
   }
 
@@ -642,7 +640,7 @@ void Menu::page_game(MenuModel& m) {
   w::row_toggle({"Pause when unfocused", "Pause the game when it's in the background (no effect in VS races).", !m.linked},
                 &s.pause_in_background);
 
-  w::section("Menus");
+  w::section("QoL");
   w::row_toggle({"Brake goes back", "Press the brake to go back a screen, to choose another class, character or course (no effect in VS races).", !m.linked},
                 &s.brake_goes_back);
 
@@ -660,6 +658,27 @@ void Menu::page_video(MenuModel& m) {
   if (w::row_toggle({"Full screen", "F11 or Alt+Enter switches in the game too."}, &s.fullscreen)) {}
   take_focus();
 
+  // The window's size (the launcher takes any): a few sizes, and the window's
+  // own if it is none of them (it was resized by hand).
+  static constexpr std::pair<int, int> kSizes[] = {{640, 528}, {1280, 720}, {1280, 1056}, {1600, 900}, {1920, 1080}, {2560, 1440}};
+  std::vector<std::string> sizes;
+  int size = -1;
+  for (const auto& [width, height] : kSizes) {
+    if (width == s.window_width && height == s.window_height) size = static_cast<int>(sizes.size());
+    sizes.push_back(std::to_string(width) + "\xC3\x97" + std::to_string(height));
+  }
+  const bool own_size = size < 0;
+  if (own_size) {
+    sizes.insert(sizes.begin(), std::to_string(s.window_width) + "\xC3\x97" + std::to_string(s.window_height));
+    size = 0;
+  }
+  if (w::row_choice({"Window size", "Set the default size of the game window. This has no effect in full screen."}, &size, sizes) &&
+      !(own_size && size == 0)) {
+    const auto [width, height] = kSizes[static_cast<std::size_t>(size - (own_size ? 1 : 0))];
+    s.window_width = width;
+    s.window_height = height;
+  }
+
   static const std::vector<std::string> kAspects = {"Auto", "4:3 (Original)", "16:9 (Widescreen)", "16:10", "21:9 (Ultrawide)"};
   static constexpr AspectRatio kAspectValues[] = {AspectRatio::Auto, AspectRatio::Original, AspectRatio::Wide16x9,
                                                   AspectRatio::Wide16x10, AspectRatio::Wide21x9};
@@ -676,8 +695,8 @@ void Menu::page_video(MenuModel& m) {
   if (w::row_choice({"Resolution", "How sharply the game draws, as a multiple of the cabinet's 640\xC3\x97" "528."}, &resolution, resolutions))
     s.internal_resolution = static_cast<u32>(resolution);
 
-  w::row_toggle({"VSync", "Lock the frame rate to your monitor. May cause input delay and screen tearing."}, &s.vsync);
-  w::row_toggle({"Frame pacing (experimental)", "Syncs frame times to those of the original cabinet: smoother with FreeSync or G-Sync, but adds a slight delay."}, &s.even_pacing);
+  w::row_toggle({"VSync", "Lock the frame rate to your monitor. Stops screen tearing, but may add input delay."}, &s.vsync);
+  w::row_toggle({"Frame pacing (experimental)", "Syncs frame times to those of the original cabinet: smoother with FreeSync or G-Sync, but introduces a slight delay."}, &s.even_pacing);
   w::row_text({"Renderer", ""}, m.video_info.c_str());
 
   // Only Windows builds have a choice (Vulkan and Direct3D 12).
@@ -694,10 +713,10 @@ void Menu::page_video(MenuModel& m) {
     int api = 0;
     for (size_t i = 0; i < values.size(); ++i)
       if (values[i] == s.graphics_api) api = static_cast<int>(i);
-    if (w::row_choice({"Graphics API", "Which graphics API draws the game. Auto uses Vulkan, or Direct3D 12 where Vulkan doesn't work. If the one chosen can't be used, the other is."},
+    if (w::row_choice({"Graphics API", "Which graphics API draws the game. Auto uses Vulkan, or Direct3D 12 where Vulkan isn't available."},
                       &api, labels))
       s.graphics_api = values[static_cast<size_t>(api)];
-    if (m.video_restart_needed) w::info_box("The graphics API changes when the game restarts.");
+    if (m.video_restart_needed) w::info_box("Changing the graphics API requires a restart.");
   }
 }
 
@@ -722,9 +741,22 @@ void Menu::page_controls(MenuModel& m) {
     }
     if (kind == Kind::Keyboard) take_focus();
   }
+  const Kind kind = controls_kind_;
+  if (kind != Kind::Keyboard) {
+    std::string connected;
+    int count = 0;
+    if (SDL_JoystickID* ids = SDL_GetJoysticks(&count)) {
+      for (int i = 0; i < count; ++i) {
+        const char* name = SDL_IsGamepad(ids[i]) ? SDL_GetGamepadNameForID(ids[i]) : SDL_GetJoystickNameForID(ids[i]);
+        connected += (connected.empty() ? "" : ", ") + std::string(name ? name : "Controller");
+      }
+      SDL_free(ids);
+    }
+    w::gap(4);
+    w::text_wrapped(connected.empty() ? "No controllers connected." : ("Connected: " + connected).c_str(), theme::kSmall, theme::kDim);
+  }
   ImGui::Unindent(px(12));
   w::gap(6);
-  const Kind kind = controls_kind_;
 
   // The cabinet's controls and what drives each.
   const float label_w = px(150), chip_h = px(30);
@@ -799,8 +831,8 @@ void Menu::page_controls(MenuModel& m) {
   bool background = in.background_input();
   if (w::row_toggle({"Background input", "Allows the game to be controlled while the window is not in focus."}, &background))
     in.set_background_input(background);
-  if (w::row_button({"Bindings", "Every device goes back to OpenGP's defaults."}, "Restore the defaults")) confirm_ = Confirm::RestoreDefaults;
-  if (w::row_button({"Controls file", "Your bindings are kept in controls.toml."}, "Open folder"))
+  if (w::row_button({"Bindings", "Reset all bindings back to OpenGP's defaults."}, "Restore defaults")) confirm_ = Confirm::RestoreDefaults;
+  if (w::row_button({"Controls file", "Bindings are stored in controls.toml."}, "Open folder"))
     open_folder(os::utf8(os::utf8_path(in.path()).parent_path()));
 }
 
@@ -831,16 +863,22 @@ void Menu::page_camera(MenuModel& m) {
     if (w::row_choice({"Webcam", ""}, &index, names, [&] { webcams_ = m.webcams ? m.webcams() : std::vector<std::string>{}; }))
       s.webcam = index == 0 ? std::string() : names[static_cast<std::size_t>(index)];
   }
-  w::row_text({"This run's camera", ""}, m.camera_info.c_str());
+  w::row_text({"Current camera device", ""}, m.camera_info.c_str());
 }
 
 void Menu::page_link(MenuModel& m) {
   Settings& s = *m.settings;
   const triforce::LinkStatus& link = m.link;
+  const char* note = "Link up to four cabinets for Versus races on computers on your local network. Give each its own number. "
+                     "These apply when the game starts.";
   if (m.restart_needed) {
-    w::info_box("Changes take effect when the game restarts.");
-    w::gap(4);
+    w::info_box(note);
+  } else {
+    ImGui::Indent(px(12));
+    w::text_wrapped(note, theme::kBody, theme::kDim);
+    ImGui::Unindent(px(12));
   }
+  w::gap(4);
   static const std::vector<std::string> kNumbers = {"Use Machine Value (test menu)", "1", "2", "3", "4"};
   int cabinet = std::clamp(s.cabinet, 0, 4);
   if (w::row_choice({"Cabinet number", "Give each OpenGP its own number, 1 to 4."}, &cabinet, kNumbers)) s.cabinet = cabinet;
@@ -971,9 +1009,9 @@ void Menu::draw_confirm(MenuModel& m) {
         action = "Test menu";
         break;
       case Confirm::RestoreDefaults:
-        heading = "Restore the default controls?";
-        text = "Every device's bindings go back to OpenGP's defaults.";
-        action = "Restore";
+        heading = "Are you sure?";
+        text = "This can't be undone.";
+        action = "Restore defaults";
         kind = w::Kind::Danger;
         break;
       case Confirm::None: break;

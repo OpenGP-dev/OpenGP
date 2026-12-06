@@ -635,10 +635,10 @@ bool HostInput::load(const std::string& path, std::string* error) {
     if (ec) {
       impl_->keep_file = true;  // never overwrite it
       if (error)
-        *error = path + ": " + why + ". The default controls are used, and changes are not saved until it is fixed.";
+        *error = "The controls file can't be read (" + why + "), so OpenGP's defaults are in use. Changes aren't saved until it's fixed.";
     } else {
       impl_->dirty = true;
-      if (error) *error = path + ": " + why + ". It was kept as controls.toml.bad; the default controls are used.";
+      if (error) *error = "The controls file can't be read (" + why + "), so OpenGP's defaults are in use. The old file was renamed to controls.toml.bad.";
     }
   } else if (!why.empty() && error) {
     *error = path + ": " + why;

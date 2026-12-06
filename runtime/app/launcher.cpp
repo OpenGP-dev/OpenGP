@@ -610,9 +610,9 @@ int run(const Game& game, int argc, char** argv) {
     fs::rename(os::utf8_path(settings_path), os::utf8_path(settings_path + ".bad"), ec);
     if (ec) {
       g_keep_settings_file = true;  // never overwrite it
-      settings_problem = error + ". The default settings are used, and changes are not saved until it is fixed.";
+      settings_problem = "Settings cannot be read: " + error + ". Using the defaults; changes aren't saved until the file is fixed.";
     } else {
-      settings_problem = error + ". It was kept as settings.toml.bad; the default settings are used.";
+      settings_problem = "Settings cannot be read: " + error + ". Reset to default; the old file was renamed to settings.toml.bad.";
     }
     file_settings = Settings{};
   } else {
@@ -923,6 +923,12 @@ int run(const Game& game, int argc, char** argv) {
       if (window) SDL_GetWindowSizeInPixels(window, &pw, &ph);
       if (settings == applied && pw == applied_width && ph == applied_height) return;
       if (window && settings.fullscreen != applied.fullscreen) SDL_SetWindowFullscreen(window, settings.fullscreen);
+      // A size picked in the menu (resizing the window sets both at once).
+      if (window && !settings.fullscreen &&
+          (settings.window_width != applied.window_width || settings.window_height != applied.window_height)) {
+        if (SDL_GetWindowFlags(window) & SDL_WINDOW_MAXIMIZED) SDL_RestoreWindow(window);
+        size_window(window, settings.window_width, settings.window_height);
+      }
       if (settings.vsync != applied.vsync || applied_width < 0) renderer.set_vsync(settings.vsync);
       if (g_audio_out && settings.volume != applied.volume) g_audio_out->set_volume(static_cast<float>(settings.volume) / 100.0f);
       if (game.set_free_play && settings.free_play != applied.free_play) game.set_free_play(machine.base(), settings.free_play);
