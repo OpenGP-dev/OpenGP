@@ -34,7 +34,6 @@ using namespace gekko;
 // which to race, and how to tell the player.
 struct GhostSetup {
   std::filesystem::path own;     // the player's best runs: user/ghosts/<game ID>/
-  std::filesystem::path expert;  // OpenGP's expert ghosts: ghosts/<game ID>/ in the package or source tree
   std::function<GhostChoice()> choice;  // the setting, read as each Time Attack starts
   std::function<void(const std::string& message)> notify;  // a notice over the game, from the game's thread
 };

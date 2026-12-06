@@ -1,7 +1,7 @@
 ## Unreleased
 
 - GP 2: the Internet Ranking. Sign in with Discord in the menu's Game tab, and the password the game shows after each Time Attack run with a Mario Card is sent for you, with a message giving your place on that course. A time that can't be sent waits and goes later. OpenGP contacts the server only once you sign in
-- GP 2: Time Attack ghosts. OpenGP records your 150cc runs and keeps your best on each course. Beat a course's staff ghost (Namco's) to unlock its expert ghost (OpenGP's). **Ghost** in the menu's Game tab picks which ghost to race: Auto, the staff ghost, your best, or none. Only Namco's ghost counts on your Mario Card
+- GP 2: Time Attack ghosts. OpenGP records your 150cc runs and keeps your best on each course. **Ghost** in the menu's Game tab picks which ghost to race: Namco's staff ghost, your best, or none. Only Namco's ghost counts on your Mario Card
 
 - Windows: OpenGP now runs on PCs without Vulkan, using Direct3D 12 instead. This includes older Intel graphics such as the HD 4400, HD 4600 and HD 5500. Vulkan is still used when it works. To use Direct3D 12 even when Vulkan works (for example, when the Vulkan driver is broken), set **Graphics API** to Direct3D 12 in the menu's Video tab or in RecompLauncher. It takes effect when the game restarts, and if the API chosen can't be used, the other one is
 - When the game can't draw at start-up, the message now says what each graphics API reported and what your system needs: Vulkan or Direct3D 12 on Windows, Metal on macOS, Vulkan on Linux

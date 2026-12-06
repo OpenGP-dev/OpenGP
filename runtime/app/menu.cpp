@@ -601,17 +601,15 @@ void Menu::page_game(MenuModel& m) {
 
   if (!m.ghost_dir.empty()) {
     w::section("Time Attack");
-    static const std::vector<std::string> kGhosts = {"Auto", "Staff ghost", "Your best", "Off"};
-    static constexpr GhostChoice kGhostValues[] = {GhostChoice::Auto, GhostChoice::Staff, GhostChoice::Best,
-                                                   GhostChoice::Off};
+    static const std::vector<std::string> kGhosts = {"Staff ghost", "Your best", "Off"};
+    static constexpr GhostChoice kGhostValues[] = {GhostChoice::Staff, GhostChoice::Best, GhostChoice::Off};
     static constexpr const char* kGhostHelp[] = {
-        "The staff ghost, then the expert ghost once you beat it. 150cc only.",
         "Namco's ghost, once you beat the course's target time. 150cc only.",
         "Your fastest 150cc run on the course.",
         "No ghost.",
     };
     int ghost = 0;
-    for (int i = 0; i < 4; ++i)
+    for (int i = 0; i < 3; ++i)
       if (kGhostValues[i] == s.ghost) ghost = i;
     if (w::row_choice({"Ghost", kGhostHelp[ghost]}, &ghost, kGhosts)) s.ghost = kGhostValues[ghost];
     if (w::row_button({"Your ghosts", "Your best run on each course, saved after every 150cc run."}, "Open folder"))

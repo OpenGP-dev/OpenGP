@@ -39,9 +39,8 @@ enum class CameraSource : u8 {
 
 // Which ghost races in a 150cc Time Attack (GP 2; games/common/ghosts.h).
 enum class GhostChoice : u8 {
-  Auto,   // the staff ghost, then the expert ghost once the staff ghost is beaten
-  Staff,  // the staff ghost, once unlocked
-  Best,   // the player's best run on the course
+  Staff,  // Namco's staff ghost, once unlocked
+  Best,   // the player's best run on the course (the staff ghost until there is one)
   Off,    // none
 };
 
@@ -79,7 +78,7 @@ struct Settings {
   bool rich_presence = true;  // show what the player is doing on their Discord profile
 
   // [time_attack]
-  GhostChoice ghost = GhostChoice::Auto;
+  GhostChoice ghost = GhostChoice::Staff;
 
   // [online] OpenGP's online services: the Internet Ranking
   std::string online_server = kOnlineServer;  // the services' address; "" turns them off
@@ -112,7 +111,7 @@ bool parse_camera(const std::string& name, CameraSource* camera);
 const char* graphics_api_name(GraphicsApi api);
 bool parse_graphics_api(const std::string& name, GraphicsApi* api);
 
-// Ghost choice names as used in the file ("auto", "staff", "best", "off").
+// Ghost choice names as used in the file ("staff", "best", "off").
 const char* ghost_name(GhostChoice ghost);
 bool parse_ghost(const std::string& name, GhostChoice* ghost);
 

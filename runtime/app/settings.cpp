@@ -48,14 +48,14 @@ constexpr std::pair<GraphicsApi, const char*> kGraphicsApis[] = {{GraphicsApi::A
                                                                  {GraphicsApi::Metal, "metal"}};
 
 constexpr std::pair<GhostChoice, const char*> kGhosts[] = {
-    {GhostChoice::Auto, "auto"}, {GhostChoice::Staff, "staff"}, {GhostChoice::Best, "best"}, {GhostChoice::Off, "off"}};
+    {GhostChoice::Staff, "staff"}, {GhostChoice::Best, "best"}, {GhostChoice::Off, "off"}};
 
 }  // namespace
 
 const char* ghost_name(GhostChoice ghost) {
   for (const auto& [g, name] : kGhosts)
     if (g == ghost) return name;
-  return "auto";
+  return "staff";
 }
 
 bool parse_ghost(const std::string& name, GhostChoice* ghost) {
@@ -265,8 +265,7 @@ bool save_settings(const std::string& path, const Settings& s, std::string* erro
       << "\n"
          "\n"
          "[time_attack]\n"
-         "# The ghost in a 150cc Time Attack: \"auto\" (the staff ghost, then the expert ghost once\n"
-         "# you beat it), \"staff\", \"best\" (your best run) or \"off\".\n"
+         "# The ghost in a 150cc Time Attack: \"staff\" (Namco's), \"best\" (your best run) or \"off\".\n"
          "ghost = \""
       << ghost_name(s.ghost)
       << "\"\n"

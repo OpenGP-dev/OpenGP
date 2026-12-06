@@ -175,7 +175,6 @@ constexpr ghosts::Layout kGhosts{
     .long_layout = 0x806D0EC8u,
     .reverse = 0x806D0ED0u,
     .engine = 0x806D0F2Cu,
-    .position = 0x806D0FA0u,
     .card = 0x805D21E0u,
     .unlocked = 0x48,
     .beaten = 0x88,

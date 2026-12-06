@@ -11,14 +11,12 @@
 // finish ahead of it.
 //
 // OpenGP records the player's 150cc runs in the same form and keeps their
-// best for each course (user/ghosts/<game ID>/). It also adds expert ghosts:
-// OpenGP's own runs, shipped in ghosts/<game ID>/. As in later Mario Kart
-// games, a course's expert ghost unlocks once its staff ghost is beaten. One
-// ghost races at a time, and the ghost setting chooses which.
+// best for each course (user/ghosts/<game ID>/). One ghost races at a time,
+// and the ghost setting chooses which: the staff ghost or the player's best.
 //
-// The game's hooks (patches.cpp) call the functions below. They hand OpenGP's
-// ghosts to the game in place of the disc's, and keep the card honest: only
-// a staff ghost beaten counts on the card.
+// The game's hooks (patches.cpp) call the functions below. They hand the
+// player's best to the game in place of the disc's ghost, and keep the card
+// honest: only a staff ghost beaten counts on the card.
 #pragma once
 
 #include <filesystem>
@@ -65,7 +63,6 @@ void set(const app::GhostSetup& setup);
 // GP 2's Time Attack, in guest memory.
 struct Layout {
   gekko::u32 cup, long_layout, reverse, engine;  // the race globals (status.h)
-  gekko::u32 position;    // the player's place when they finish: 0 ahead of the ghost
   gekko::u32 card;        // g_playerData: the Mario Card's data
   gekko::u32 unlocked;    // + course index: the staff ghost is unlocked (the target time beaten)
   gekko::u32 beaten;      // + course index: the staff ghost is beaten

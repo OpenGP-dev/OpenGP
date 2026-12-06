@@ -515,11 +515,8 @@ instead of the disc's ghost, the hooks give the ghost's kart (`CarObject_Init`) 
 and kart, and give the game the file's frames in place of the disc file (`DVDFile_LoadSync`, in a
 buffer from the same allocator). They also set the card's byte while `TaMode_Init` reads it, then
 put it back. The result's card updates count only Namco's ghost: `fn_801D611C` (staff ghost beaten)
-is skipped for OpenGP's ghosts. A course whose staff ghost is still locked takes the arcade's
+is skipped for the player's ghosts. A course whose staff ghost is still locked takes the arcade's
 no-ghost path, so its target time still unlocks it.
-
-Expert ghosts are runs of OpenGP's own, in `ghosts/GGPE02/` in the source tree and the package
-(`home_dir()`). They are the player's inputs, not the game's data.
 
 ## Scope
 
