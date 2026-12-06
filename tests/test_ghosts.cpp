@@ -25,7 +25,6 @@ constexpr ghosts::Layout kLayout{
     .long_layout = 0x04,
     .reverse = 0x08,
     .engine = 0x0C,
-    .position = 0x10,
     .card = 0x100,
     .unlocked = 0x48,
     .beaten = 0x88,
@@ -52,14 +51,13 @@ ghosts::Run run_of(int frames, u32 time_ms, int character = 3) {
 struct Game {
   std::vector<u8> memory = std::vector<u8>(0x1000);
   u8* base = memory.data();
-  fs::path own, expert;
-  app::GhostChoice choice = app::GhostChoice::Auto;
+  fs::path own;
+  app::GhostChoice choice = app::GhostChoice::Staff;
   std::vector<std::string> notices;
 
   explicit Game(const std::string& name) {
     own = opengp_test::temp_dir(name + "_own");
-    expert = opengp_test::temp_dir(name + "_expert");
-    ghosts::set({own, expert, [this] { return choice; }, [this](const std::string& m) { notices.push_back(m); }});
+    ghosts::set({own, [this] { return choice; }, [this](const std::string& m) { notices.push_back(m); }});
     // A 150cc Time Attack on the Yoshi Cup's first course (cup 7).
     ppc::store_be<u32>(base + kLayout.cup, 7);
     ppc::store_be<u32>(base + kLayout.engine, ghosts::k150cc);
@@ -88,10 +86,9 @@ struct Game {
     ppc::store_be<u32>(base + kRender + kLayout.coins, static_cast<u32>(coins));
     ghosts::after_frame(base, kLayout);
   }
-  void finish(double seconds, bool ahead = false) {
+  void finish(double seconds) {
     ghosts::before_frame();
     ghosts::on_input(0.5f, 1.0f, 0.0f, true);
-    ppc::store_be<u32>(base + kLayout.position, ahead ? 0 : 1);
     ghosts::on_finish(base, kLayout, seconds);
     ghosts::after_frame(base, kLayout);
   }
@@ -191,9 +188,8 @@ TEST_CASE("not at 150cc: no ghost, nothing recorded") {
   CHECK(ghosts::counts_target_time());
 }
 
-TEST_CASE("auto: the staff ghost, then the expert ghost once it is beaten") {
-  Game g("ghost_auto");
-  REQUIRE(ghosts::write(g.expert / "yoshi_park_1_150cc.ghost", run_of(50, 60000, 8), nullptr));
+TEST_CASE("staff: Namco's ghost once unlocked, and beating it counts on the card") {
+  Game g("ghost_staff");
 
   // Locked: the arcade's rule, no ghost.
   CHECK(g.start() == 0);
@@ -212,34 +208,24 @@ TEST_CASE("auto: the staff ghost, then the expert ghost once it is beaten") {
   CHECK(kart == 3);
   CHECK(ghosts::counts_as_staff());
   CHECK(!ghosts::counts_target_time());
-  g.finish(65.0, true);
-  REQUIRE(g.notices.size() == 2);
-  CHECK(g.notices[0] == "Expert ghost unlocked: Yoshi Park 1");
-
-  // Beaten: the expert ghost, which doesn't count as the staff ghost.
-  g.beaten() = 1;
-  g.notices.clear();
-  CHECK(g.start() == 1);
-  REQUIRE(ghosts::frames() != nullptr);
-  CHECK(ghosts::frames()->size() == 50 * ghosts::kFrameSize);
-  CHECK(g.count() == 50u);
-  ghosts::on_ghost_kart(&character, &kart);
-  CHECK(character == 8);
-  CHECK(kart == 2);
-  CHECK(!ghosts::counts_as_staff());
-  g.finish(59.0, true);
-  CHECK(g.base[kLayout.ghost_on] == 1);
-  REQUIRE(!g.notices.empty());
-  CHECK(g.notices[0] == "You beat the expert ghost!");
-}
-
-TEST_CASE("the staff ghost beaten with no expert ghost: no notice of one") {
-  Game g("ghost_no_expert");
-  g.unlocked() = 1;
-  g.start();
-  g.finish(65.0, true);
+  g.finish(65.0);
   REQUIRE(g.notices.size() == 1);
   CHECK(g.notices[0].rfind("New best", 0) == 0);
+
+  // Beaten: still Namco's ghost.
+  g.beaten() = 1;
+  CHECK(g.start() == 1);
+  CHECK(ghosts::frames() == nullptr);
+  CHECK(ghosts::counts_as_staff());
+}
+
+TEST_CASE("your best with none saved yet: the staff ghost") {
+  Game g("ghost_best_none");
+  g.choice = app::GhostChoice::Best;
+  g.unlocked() = 1;
+  CHECK(g.start() == 1);
+  CHECK(ghosts::frames() == nullptr);
+  CHECK(ghosts::counts_as_staff());
 }
 
 TEST_CASE("your best on a locked course: raced, and the target time still unlocks the staff ghost") {
@@ -255,7 +241,6 @@ TEST_CASE("your best on a locked course: raced, and the target time still unlock
   CHECK(ghosts::counts_target_time());
   // At the finish, the result sees no ghost (the target time's path), then the ghost drives on.
   ghosts::before_frame();
-  ppc::store_be<u32>(g.base + kLayout.position, 0);
   ghosts::on_finish(g.base, kLayout, 85.0);
   CHECK(g.base[kLayout.ghost_on] == 0);
   ghosts::after_frame(g.base, kLayout);

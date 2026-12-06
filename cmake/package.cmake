@@ -127,9 +127,6 @@ foreach(game mkgp2 mkgp1)
 endforeach()
 install(DIRECTORY ${PROJECT_SOURCE_DIR}/games/common/ DESTINATION sdk/games/common)
 
-# OpenGP's expert Time Attack ghosts (ghosts/README.md): runs of OpenGP's own.
-install(DIRECTORY ${PROJECT_SOURCE_DIR}/ghosts/ DESTINATION ghosts FILES_MATCHING PATTERN "*.ghost")
-
 # Documents, and the folder for the player's images.
 install(FILES ${PROJECT_SOURCE_DIR}/README.md ${PROJECT_SOURCE_DIR}/LICENSE ${PROJECT_SOURCE_DIR}/CHANGELOG.md
               ${PROJECT_SOURCE_DIR}/THIRD-PARTY-NOTICES.md

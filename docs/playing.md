@@ -241,12 +241,10 @@ it as well.
 
 ## Time Attack ghosts
 
-In Mario Kart Arcade GP 2's Time Attack at 150cc you can race a ghost. There are three kinds:
+In Mario Kart Arcade GP 2's Time Attack at 150cc you can race a ghost. There are two kinds:
 
 - **Staff ghosts** are Namco's, from the disc. As on the cabinet, a course's staff ghost appears
   once you beat its target time with a Mario Card. Finishing ahead of it is marked on the card.
-- **Expert ghosts** are OpenGP's own, faster runs. A course's expert ghost unlocks once you beat
-  its staff ghost.
 - **Your best**: OpenGP records every 150cc run and keeps your fastest on each course and
   direction, in `user/ghosts/GGPE02/` (**Your ghosts** in the menu's Game tab opens the folder).
 
@@ -255,17 +253,14 @@ One ghost races at a time. **Ghost** in the menu's Game tab (`[time_attack] ghos
 
 | Ghost | Races |
 |-------|-------|
-| Auto (`auto`) | The staff ghost, then the expert ghost once you've beaten the staff ghost |
 | Staff ghost (`staff`) | The staff ghost, once unlocked |
-| Your best (`best`) | Your best run on the course, or Auto's ghost if you have none yet |
+| Your best (`best`) | Your best run on the course, or the staff ghost if you have none yet |
 | Off (`off`) | None |
 
-Only staff ghosts count on the card: beating your own or an expert ghost doesn't mark a staff
-ghost beaten. There are no ghosts at 100cc, as on the cabinet.
+Only staff ghosts count on the card: beating your own ghost doesn't mark a staff ghost beaten. There are no ghosts at 100cc, as on the cabinet.
 
 A ghost file holds only the run's inputs, so you can share one: put it in someone's
-`user/ghosts/GGPE02/` and they can race it with **Your best**. Expert ghosts are in `ghosts/GGPE02/`,
-next to the launcher.
+`user/ghosts/GGPE02/` and they can race it with **Your best**.
 
 ## The Internet Ranking
 

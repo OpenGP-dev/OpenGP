@@ -56,8 +56,8 @@ std::string course_name(int course, bool reverse) {
   return std::string(c.name) + (reverse ? " (reverse)" : "");
 }
 
-enum class Kind { None, Staff, Expert, Best };
-constexpr const char* kKindNames[] = {"none", "staff", "expert", "your best"};
+enum class Kind { None, Staff, Best };
+constexpr const char* kKindNames[] = {"none", "staff", "your best"};
 
 // This Time Attack.
 struct State {
@@ -68,7 +68,7 @@ struct State {
   u32 index = 0;  // the course's index on the card: (cup - 1) * 4 + reverse * 2 + long
   bool was_unlocked = false, was_beaten = false;  // the staff ghost, on the card as the run started
   Kind kind = Kind::None;
-  Run ghost;  // an expert ghost's or the player's best, raced
+  Run ghost;  // the player's best, raced
   bool forced = false;  // the card's unlocked byte was changed for TaMode_Init
   u8 card_byte = 0;     // ... from this
   bool ghost_on_cleared = false;  // TaMode's ghost byte, until the result is done
@@ -100,12 +100,6 @@ bool load_for_course(const std::filesystem::path& dir, Run* run) {
     return false;
   }
   return true;
-}
-
-bool has_expert() {
-  if (g.setup.expert.empty()) return false;
-  std::error_code ec;
-  return std::filesystem::exists(g.setup.expert / file_name(g.course, g.reverse, k150cc), ec);
 }
 
 void notify(const std::string& message) {
@@ -225,15 +219,11 @@ void before_init(u8* base, const Layout& l) {
   g.was_unlocked = base[unlocked] == 1;  // as TaMode_Init reads it
   g.was_beaten = base[l.card + l.beaten + g.index] != 0;
 
-  const app::GhostChoice choice = g.setup.choice ? g.setup.choice() : app::GhostChoice::Auto;
-  if (choice == app::GhostChoice::Best && load_for_course(g.setup.own, &g.ghost)) {
+  const app::GhostChoice choice = g.setup.choice ? g.setup.choice() : app::GhostChoice::Staff;
+  if (choice == app::GhostChoice::Best && load_for_course(g.setup.own, &g.ghost))
     g.kind = Kind::Best;
-  } else if (choice == app::GhostChoice::Auto || choice == app::GhostChoice::Best) {
-    if (g.was_beaten && load_for_course(g.setup.expert, &g.ghost)) g.kind = Kind::Expert;
-    else if (g.was_unlocked) g.kind = Kind::Staff;
-  } else if (choice == app::GhostChoice::Staff && g.was_unlocked) {
-    g.kind = Kind::Staff;
-  }
+  else if (choice != app::GhostChoice::Off && g.was_unlocked)
+    g.kind = Kind::Staff;  // also for Best with no run saved yet
   // TaMode_Init races a ghost when the card's byte says the staff ghost is unlocked.
   const bool race = g.kind != Kind::None;
   if (race != g.was_unlocked) {
@@ -246,7 +236,7 @@ void before_init(u8* base, const Layout& l) {
 void after_init(u8* base, const Layout& l) {
   if (!g.active) return;
   if (g.forced) base[l.card + l.unlocked + g.index] = g.card_byte;
-  if (g.kind == Kind::Expert || g.kind == Kind::Best) {
+  if (g.kind == Kind::Best) {
     if (word(base, l.ghost_car) == 0) {
       g.kind = Kind::None;
     } else if (!g.disc_frames) {
@@ -263,7 +253,7 @@ void on_player_kart(int character, int kart) {
 }
 
 void on_ghost_kart(int* character, int* kart) {
-  if (!g.active || (g.kind != Kind::Expert && g.kind != Kind::Best)) return;
+  if (!g.active || g.kind != Kind::Best) return;
   *character = g.ghost.character;
   // The card's own kart has the standard kart's handling (GetKartParamBlock), and
   // would be drawn as this player's.
@@ -271,7 +261,7 @@ void on_ghost_kart(int* character, int* kart) {
 }
 
 const std::vector<u8>* frames() {
-  if (!g.active || (g.kind != Kind::Expert && g.kind != Kind::Best)) return nullptr;
+  if (!g.active || g.kind != Kind::Best) return nullptr;
   return &g.ghost.frames;
 }
 
@@ -323,19 +313,14 @@ void on_finish(u8* base, const Layout& l, double seconds) {
   if (!g.active || g.finished) return;
   g.finished = true;
   g.time_ms = static_cast<u32>(std::max(seconds, 0.0) * 1000.0);  // cut to the millisecond, as the game shows it
-  const bool ahead = word(base, l.position) == 0;
-  // A ghost of OpenGP's on a course whose staff ghost is locked: the result would
+  // The player's best on a course whose staff ghost is locked: the result would
   // count it as the staff ghost and skip the target time. With TaMode's ghost
   // byte clear it takes the arcade's no-ghost path (the target time unlocks the
   // staff ghost); the byte comes back after the frame, for the ghost to drive on.
-  if ((g.kind == Kind::Expert || g.kind == Kind::Best) && !g.was_unlocked) {
+  if (g.kind == Kind::Best && !g.was_unlocked) {
     base[l.ghost_on] = 0;
     g.ghost_on_cleared = true;
   }
-  if (g.kind == Kind::Staff && ahead && !g.was_beaten && has_expert())
-    notify("Expert ghost unlocked: " + course_name(g.course, g.reverse));
-  else if (g.kind == Kind::Expert && ahead)
-    notify("You beat the expert ghost!");
 }
 
 bool counts_as_staff() { return !g.active || g.kind == Kind::Staff; }

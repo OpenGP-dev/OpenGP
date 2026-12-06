@@ -695,14 +695,12 @@ int run(const Game& game, int argc, char** argv) {
     if (game.set_ranking_password)
       game.set_ranking_password([](const std::string& password) { online_client->submit(password); });
   }
-  // Time Attack ghosts: the player's in user/, OpenGP's expert ghosts next to
-  // the program (or in the source tree).
+  // Time Attack ghosts: the player's best runs, in user/.
   static std::atomic<GhostChoice> ghost_choice{settings.ghost};
   static fs::path ghost_dir = user_dir / "ghosts" / game.id;
   if (game.set_ghosts) {
     GhostSetup ghosts;
     ghosts.own = ghost_dir;
-    ghosts.expert = home_dir() / "ghosts" / game.id;
     ghosts.choice = [] { return ghost_choice.load(); };
     ghosts.notify = [](const std::string& message) { os::notify_player(message, false); };
     game.set_ghosts(ghosts);
