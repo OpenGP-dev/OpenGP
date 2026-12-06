@@ -246,14 +246,19 @@ readable with decomp-toolkit's `vfs` commands.
 | `.bss` | `0x804FDCC0` | `0x1D0CB8` | |
 | `.sdata` / `.sdata2` | `0x806CE980` / `0x806D1EC0` | | `_SDA_BASE_` (r13) = `0x806D6980`, `_SDA2_BASE_` (r2) = `0x806D9EC0` |
 
-decomp-toolkit finds 7,612 functions covering all of `.text`. 4,296 are named. decomp-toolkit's
+decomp-toolkit finds 7,612 functions covering all of `.text`. 7,499 are named. decomp-toolkit's
 own signatures (about 280) and `tools/sigmatch.py` (Dolphin's signature database) named the
-SDK's first; `tools/decompnames.py` gives 4,288 of them the names the mkgp2-decomp project uses
+SDK's first; `tools/decompnames.py` gives 7,489 of them the names the mkgp2-decomp project uses
 (the two agree on most SDK functions; see
-[game-files.md](game-files.md#regenerating-the-symbol-list)).
+[game-files.md](game-files.md#regenerating-the-symbol-list)). The decomp matches all of the
+game's code since December 2026, so a class's methods have the names its compiler gives them:
+`Update__11clFlowClassFv` is `clFlowClass::Update()`, and `__ct__` and `__dt__` are constructors
+and destructors. The functions left unnamed are the few the decomp hasn't named and those whose
+names are templates (`__dt__15Own<9FlowPanel>Fv`), which aren't identifiers.
 
-Of the data, 5,794 objects are named, nearly all from the decomp (most of them by the part of
-the program their data belongs to, such as `CGameCoin_8012B944_rodata_...`).
+Of the data, 6,654 objects are named, nearly all from the decomp: 2,931 by what they are
+(`g_strPcbIntensityScales`, or a class's vtable such as `__vt__5clCab`), the rest by the part of
+the program their data belongs to (`clCSSceneAttract_rodata_...`).
 
 The game's `main` is at `0x800AC27C`.
 
@@ -263,7 +268,6 @@ The game's `main` is at `0x800AC27C`.
 - **MusyX** (Factor 5) for audio: `synth*`, `snd*`, `sal*` and `mcmd*` functions. It uploads
   Nintendo's stock AX microcode, which OpenGP emulates at a high level (milestone 6).
 - **MetroTRK** debugger stub (`TRK*`): present, but never reached, so nothing replaces it.
-- Possibly **ODE** (Open Dynamics Engine) for physics: one signature matched `dBodyGetMass`.
 
 ### How far it runs (milestone 3)
 
@@ -325,7 +329,7 @@ With a coin, start and the menus, the game goes from attract mode into a race, a
   (`0x805986C0`: steering centre `+0x34`, default `0x7FFF`; gas and brake rest positions `+0x40`
   and `+0x3C`, default 0) at start-up, and from what the controls read at the time in the test
   menu's handle set-up (`HandleInitialize_Page`) and when the I/O test's calibration page closes
-  (`VolumeCalibration_Dtor`, the lowest each pedal read while it was open). Steering then spans
+  (`__dt__5clCabFv`, the lowest each pedal read while it was open). Steering then spans
   the centre +/- `0x5000` (0 is full left), and a pedal reads from `0x800` above its rest position
   to `0x4000` further. The I/O board scales the controls to exactly that range
   (`triforce/mkgp.cpp`), so OpenGP keeps the defaults: the setters
@@ -400,7 +404,7 @@ in `recomp.toml` and one patched function.
 - 24 MiB of RAM (arena `0x805D1FA0`-`0x817DE380`).
 - Matching functions between the two games by their code (with relocated fields masked, and the
   same size) pairs up 3,367 of them one to one (`tools/crossmatch.py`). That is how most of the
-  addresses below were found, and how 1,560 functions and 1,269 objects got GP 2's names from
+  addresses below were found, and how 2,520 functions and 1,464 objects got GP 2's names from
   the decomp.
 
 ### What it needed
