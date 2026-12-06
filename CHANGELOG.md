@@ -1,3 +1,16 @@
+## 1.2.0 (06/12/2026)
+
+[mkgp2-decomp](https://github.com/naari3/mkgp2-decomp), the GP 2 decompilation, has reached 100%: all of the game's code now builds from its source exactly as the original. Thank you to naari3 and everyone who worked on it! This release brings in its names, so nearly every function in GP 2 now has one, which makes hang reports easier to read and the code easier to work on. No gameplay changes.
+
+- Updated the game's names from the finished [mkgp2-decomp](https://github.com/naari3/mkgp2-decomp) (CC0): GP 2 now has 7,499 of its 7,612 functions and 6,654 of its data objects named (up from 4,296 and 5,794). A class's methods have the names its compiler gives them, such as `Update__11clFlowEntryFv` for `clFlowEntry::Update()`, and hang reports and status backtraces show those
+- GP 1 picks up GP 2's new names wherever the two games share code: 2,520 functions and 1,464 data objects (up from 1,560 and 1,269)
+- 181 GP 2 functions and 1,159 data objects named earlier, by signature matching or by older decomp names, now use the decomp's current names: `GetBaseSpeedMin` and `GetBaseSpeedMax` were the wrong way round, `dBodyGetMass` is `clMnCardInfo_CopyName`, and most of the data named by the part of the game it belongs to now says what it is (`StrPcb_rodata_802E9228` is `g_strPcbIntensityScales`, and vtables are named after their class). GP 1 gets the same corrections for the 43 functions and 304 data objects it shares
+- 11 GP 2 data objects are split into their named parts, as the decomp has them. None of them is a jump table, so the recompiled code of both games is the same as 1.1.0's apart from the names
+- OpenGP's own hooks into the games use the decomp's names where it has a plain one: `AmCoin_Init`, `Frustum_Build`, `TaPassword_Build`, `PlayerProgress_MarkCourseVisited`, `clFlowCard_Update` and `AllocArray`
+- The notes no longer say GP 2 may use the ODE physics library: the one function that matched ODE's signature is the game's own
+- `tools/decompnames.py` and `tools/crossmatch.py`: `--rename-differing` renames data objects too (`decompnames.py` only where they are the decomp's size, so the halves of an 8-byte time keep their names), and two functions that swap names each take the other's, without an address added
+- The naming tools no longer rename functions that hand-written code overrides through a macro (`MENU_SCREEN_UPDATE`) or calls directly, which broke the game's build
+
 ## 1.1.0 (06/12/2026)
 
 GP 2's Time Attack gets ghosts and Internet Ranking. OpenGP also gets a new DX12 Backend, Plus a plethora of external controller fixes and cleanup.
