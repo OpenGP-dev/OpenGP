@@ -208,6 +208,36 @@ jobs:
           ctest --preset package-linux
           cmake --install build/package-linux
           python tools/package_probe.py out/OpenGP-linux-x64 build/package-linux --cxx g++-12
+      # The compiler the installer downloads where the system's cannot build
+      # (SteamOS): the package must build with it too. This runner's glibc is
+      # older than the one its programs need, so the probe checks the program
+      # it links instead of running it.
+      - name: Read the pinned Linux toolchain
+        id: toolchain
+        run: |
+          echo "dir=$(sed -n 's/^set(OPENGP_LINUX_TOOLCHAIN_DIR \(.*\))$/\1/p' cmake/package.cmake)" >> "$GITHUB_OUTPUT"
+          echo "sha256=$(sed -n 's/^set(OPENGP_LINUX_TOOLCHAIN_SHA256 \([0-9a-f]*\))$/\1/p' cmake/package.cmake)" >> "$GITHUB_OUTPUT"
+      - name: Cache the Linux toolchain
+        id: toolchain-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+        with:
+          path: ~/toolchain
+          key: linux-toolchain-${{ steps.toolchain.outputs.dir }}-${{ steps.toolchain.outputs.sha256 }}
+      - name: Download the Linux toolchain
+        if: steps.toolchain-cache.outputs.cache-hit != 'true'
+        run: |
+          dir="${{ steps.toolchain.outputs.dir }}"
+          curl -fL --retry 3 -o toolchain.tar.bz2 \
+            "https://toolchains.bootlin.com/downloads/releases/toolchains/x86-64/tarballs/$dir.tar.bz2"
+          echo "${{ steps.toolchain.outputs.sha256 }}  toolchain.tar.bz2" | sha256sum -c
+          mkdir -p ~/toolchain
+          tar -xf toolchain.tar.bz2 -C ~/toolchain --exclude '*/lib/python3.11/*' --exclude '*/include/python3.11/*' \
+            --exclude '*/share/*'
+          rm toolchain.tar.bz2
+      - name: Check the package with the Linux toolchain
+        run: >
+          python tools/package_probe.py out/OpenGP-linux-x64 build/package-linux
+          --toolchain ~/toolchain/${{ steps.toolchain.outputs.dir }}
       - name: Check out the launcher
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
@@ -240,6 +270,11 @@ jobs:
           ctest --test-dir build/launcher --output-on-failure
           # A full path: Qt's deployment fails on a relative prefix.
           cmake --install build/launcher --prefix "${{ github.workspace }}/out/OpenGP-linux-x64"
+      # Qt's deployment links each library's SONAME to its file, and a drive
+      # that cannot hold links (an exFAT microSD card on a Steam Deck) gets
+      # none of them: the launcher would find none of its libraries there.
+      - name: Replace the package's symbolic links with their files
+        run: python tools/flatten_symlinks.py out/OpenGP-linux-x64
       # In a copy, as the launcher writes user/ and build/ where it runs, and
       # with only the package's Qt, not the one installed above. There is no
       # display: the offscreen platform, which the package carries for this.

@@ -1,3 +1,8 @@
+## Unreleased
+
+- SteamOS (and other Linux systems whose compiler can't build, such as one missing the C library's headers): OpenGP now downloads its own compiler, once, about 160 MB, and builds the games with it. It used to stop with `features.h: No such file or directory`. Nothing is installed on the system: the compiler goes in the package's `toolchain/` folder
+- Linux: OpenGP now works from a drive formatted exFAT or FAT, such as a Steam Deck's microSD card. The launcher used to stop there, missing its Qt libraries, as the package's symbolic links can't be made on such a drive. The package has none now, and the compiler OpenGP downloads goes in `~/.local/share/OpenGP/toolchain/` when the package is on such a drive
+
 ## 1.1.0 (06/12/2026)
 
 GP 2's Time Attack gets ghosts and Internet Ranking. OpenGP also gets a new DX12 Backend, Plus a plethora of external controller fixes and cleanup.

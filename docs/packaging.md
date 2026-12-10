@@ -15,14 +15,18 @@ matters.
   neither, such as NVIDIA's GeForce 200 and 300 series and Intel's HD 2500 and HD 4000, are not
   supported.
 - **Linux**: x86-64, a Vulkan driver (Mesa's, or the GPU maker's), and GCC 12 or later or Clang 16
-  or later to build the games. OpenGP runs on Ubuntu 22.04, Debian 12 or newer, with an X11
-  desktop, or XWayland on a Wayland one.
+  or later to build the games, or glibc 2.36 or later, where OpenGP downloads its own compiler.
+  OpenGP runs on Ubuntu 22.04, Debian 12 or newer, and SteamOS, with an X11 desktop,
+  or XWayland on a Wayland one.
 - **macOS**: macOS 13 or later on Apple Silicon, with the Xcode Command Line Tools.
 
 [The compiler](#the-compiler) says where the compiler that builds the games comes from.
 
 The package's folder must be one you can write to: the games, their compiler and your saves all go
-in it. Your Documents folder or your desktop is fine; Program Files is not.
+in it. Your Documents folder or your desktop is fine; Program Files is not. On Linux it may be on a
+drive formatted exFAT or FAT, such as a Steam Deck's microSD card: the package has no symbolic
+links, and the compiler, which has many, then goes in your home folder (see
+[The compiler](#the-compiler)).
 
 On Linux, OpenGP's window uses Qt's X11 support. The package carries the libraries for it that a
 desktop may lack: `libxcb-cursor0`, which the Ubuntu and Xubuntu desktops of 22.04 and 24.04 leave
@@ -77,8 +81,9 @@ the notice shows **Download** instead, which opens the release page. To update b
 
 1. Unpack the new package over the old one, replacing its files. Or unpack it into a new folder and
    move `user/` into it from the old one. Move your images from the old `ISO/` folder into the new
-   one too, and `private/` if you made one. On Windows, move `toolchain/` as well, so the compiler
-   isn't downloaded again if the new version uses the same one. Images you keep elsewhere stay
+   one too, and `private/` if you made one. Move `toolchain/` as well if there is one (Windows, and
+   Linux systems such as SteamOS), so the compiler isn't downloaded again if the new version uses
+   the same one. Images you keep elsewhere stay
    where they are.
 2. Open `OpenGP` and choose **Update** on each game. OpenGP builds it again for the new version,
    from the image it recorded or one in `ISO/`. If you unpacked into a new folder, don't delete the
@@ -126,8 +131,20 @@ the `curl` and `tar` that come with Windows 10 and later.
 
 **Linux.** The installer uses the system's C++ compiler: the first of `c++`, `g++`, `clang++` and
 the versioned names (`g++-12` to `g++-20`, `clang++-16` to `clang++-25`) that is GCC 12 or later or
-Clang 16 or later. It skips older ones. On Ubuntu 22.04, whose `g++` is GCC 11,
+Clang 16 or later, and that can build a small program. It skips older ones, and ones that are
+missing the system's headers or libraries. On Ubuntu 22.04, whose `g++` is GCC 11,
 `sudo apt install g++-12` installs one; on newer Debian and Ubuntu, `sudo apt install g++` does.
+
+When no compiler on the system can build, the installer downloads its own, once:
+[Bootlin's](https://toolchains.bootlin.com) GCC 12 toolchain for x86-64 with glibc, which carries
+its own C library headers and libraries. SteamOS needs it: it has a compiler, but leaves out the C
+library's headers (`features.h: No such file or directory`), and its system folders are read-only.
+The download is about 160 MB. The installer checks its SHA-256 and unpacks it, about 390 MB, into
+`toolchain/`, with the system's `curl` and `tar`. It has symbolic links, which a drive formatted
+exFAT or FAT can't hold: when the package is on one, the compiler goes in
+`~/.local/share/OpenGP/toolchain/` (`$XDG_DATA_HOME/OpenGP/toolchain/`) instead, where every
+OpenGP package finds it. The games it builds carry their own C++ runtime
+and need glibc 2.36 or later, so on older systems the installer asks for a compiler instead.
 
 **macOS.** The installer uses Apple's Clang from the Xcode Command Line Tools, which
 `xcode-select --install` installs. The package needs Apple Silicon and macOS 13 or later.
@@ -175,8 +192,13 @@ licenses/               the licences of the third-party code in the package
 docs/, README.md, LICENSE, CHANGELOG.md, THIRD-PARTY-NOTICES.md
 ```
 
-After installing, the folder also holds the games, `opengp-<game>[.exe]`, and `user/`. On Windows
-it holds `toolchain/` too.
+After installing, the folder also holds the games, `opengp-<game>[.exe]`, and `user/`. On Windows,
+and on Linux systems that can't build with their own compiler, it holds `toolchain/` too.
+
+The Linux package has no symbolic links, so that it unpacks onto any drive. Qt's deployment names
+each library by its full version and links the name the loader looks for to it
+(`libQt6Core.so.6 -> libQt6Core.so.6.10.3`). The package workflow replaces those links with the
+files, under the names the loader looks for, with `tools/flatten_symlinks.py`.
 
 ## Building the package
 
@@ -242,6 +264,7 @@ cmake -S <launcher> -B build/launcher -G Ninja -DCMAKE_BUILD_TYPE=Release \
   -DCMAKE_PREFIX_PATH=<Qt>/6.10.3/<kit> -DOPENGP_SOURCE_DIR=$PWD -DLAUNCHER_DEV_HOME= -DLAUNCHER_NEWS_URL=
 cmake --build build/launcher
 cmake --install build/launcher --prefix $PWD/out/OpenGP-linux-x64     # or -windows-x64, -macos-arm64
+python tools/flatten_symlinks.py out/OpenGP-linux-x64                  # Linux only
 ```
 
 To try a package build, open its launcher, for example `out/OpenGP-windows-x64/OpenGP.exe`, or run
@@ -250,6 +273,10 @@ its installer, `opengp-cli`, with an image.
 Some settings must change together:
 - CI builds the runtime with the llvm-mingw release that `cmake/package.cmake` pins, and the
   Windows installer downloads that same release. Change its version and SHA-256 together.
+- The Linux toolchain that `cmake/package.cmake` pins (`OPENGP_LINUX_TOOLCHAIN_*`): change its
+  name and SHA-256 together, and the `glibc` its programs need with them. The package workflow
+  builds the probe with it, and `tools/package_probe.py --toolchain` fails if the probe needs a
+  newer glibc than `package.toml` says.
 - `cxx_flags` in `cmake/package.cmake` must match the flags the generated code needs, which
   `opengp_guest_flags` in `CMakeLists.txt` sets.
 - The games' hand-written sources are listed once, in `cmake/game_sources.cmake`. The source build

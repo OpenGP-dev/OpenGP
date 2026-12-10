@@ -9,6 +9,7 @@
 
 #include <atomic>
 #include <cerrno>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
@@ -220,7 +221,120 @@ TEST_CASE("a compiler download that fails otherwise is kept, to be resumed") {
   CHECK(read(p.home / "toolchain" / "compiler.zip") == "x");
 }
 
+TEST_CASE("a package's toolchain settings are read") {
+  installer::Package p;
+  std::string error;
+  const fs::path home = package("toolchain_read", "");
+  {
+    std::ofstream f(home / "sdk" / "package.toml", std::ios::app);
+    f << "\n[toolchain]\nfallback = true\nurl = \"https://example.com/tc.tar.bz2\"\nsha256 = \"none\"\n"
+         "size = \"about 160 MB\"\ndir = \"tc\"\ncxx = \"bin/g++\"\nlink_flags = [\"-static-libstdc++\"]\n"
+         "glibc = \"2.36\"\n";
+  }
+  REQUIRE(installer::load_package(home, &p, &error));
+  CHECK(p.toolchain_fallback);
+  CHECK(p.toolchain_size == "about 160 MB");
+  CHECK(p.toolchain_link_flags == std::vector<std::string>{"-static-libstdc++"});
+  CHECK(p.toolchain_glibc == "2.36");
+  CHECK_FALSE(installer::uses_toolchain(p, "c++"));
+  write(home / "toolchain" / "tc" / "bin" / "g++", "");
+  CHECK(installer::uses_toolchain(p, (home / "toolchain" / "tc" / "bin" / "g++").string()));
+}
+
+TEST_CASE("a package from 1.1.0 always uses its toolchain, and only on Windows") {
+  installer::Package p;
+  std::string error;
+  REQUIRE(installer::load_package(package("toolchain_1_1_0", ""), &p, &error));
+  CHECK_FALSE(p.toolchain_fallback);
+  CHECK(p.toolchain_link_flags.empty());
+  CHECK(p.toolchain_glibc.empty());
+}
+
 #ifndef _WIN32
+namespace {
+
+// A compiler like SteamOS's: it runs, and is new enough, but cannot build a
+// program, as the C library's headers are missing.
+std::string headerless_compiler(const fs::path& home) {
+  const fs::path path = home / "bin" / "headerless-c++";
+  write(path,
+        "#!/bin/sh\n"
+        "for a in \"$@\"; do [ \"$a\" = --version ] || [ \"$a\" = -fsyntax-only ] && exit 0; done\n"
+        "echo 'In file included from /usr/include/c++/16/bit:38,' >&2\n"
+        "echo '/usr/include/c++/16/x86_64-pc-linux-gnu/bits/os_defines.h:39:10: fatal error: features.h: No such "
+        "file or directory' >&2\n"
+        "exit 1\n");
+  fs::permissions(path, fs::perms::owner_all);
+  return path.string();
+}
+
+}  // namespace
+
+TEST_CASE("a compiler that cannot build a program is not used") {
+  installer::Package p;
+  std::string error;
+  REQUIRE(installer::load_package(package("cannot_build", ""), &p, &error));
+  p.cxx_candidates = {headerless_compiler(p.home)};
+  std::string cxx;
+  CHECK_FALSE(installer::find_compiler(p, "", kQuiet, &cxx, &error));
+  CHECK(error.find("cannot build programs: ") != std::string::npos);
+  CHECK(error.find("fatal error: features.h: No such file or directory") != std::string::npos);
+}
+
+TEST_CASE("without a compiler that can build, the fallback toolchain is downloaded") {
+  Server server("abc");
+  installer::Package p = downloading("fallback_download", server.url());
+  p.toolchain_fallback = true;
+  p.cxx_candidates = {headerless_compiler(p.home)};
+  std::vector<std::string> lines;
+  const installer::Reporter report{[&](const std::string& line) { lines.push_back(line); }, [](double) {}};
+  std::string cxx, error;
+  CHECK_FALSE(installer::find_compiler(p, "", report, &cxx, &error));
+  // It came down (and was not the compiler expected).
+  CHECK(error.starts_with("the download's SHA-256 is "));
+  REQUIRE_FALSE(lines.empty());
+  CHECK(lines[0].find("cannot build programs here") != std::string::npos);
+  CHECK(lines[0].find("features.h") != std::string::npos);
+}
+
+TEST_CASE("a toolchain in the user's data folder is found and used") {
+  // Where the installer puts it when the package's drive cannot hold symbolic
+  // links (exFAT). Never downloaded: nothing listens there.
+  installer::Package p = downloading("toolchain_user_dir", "http://127.0.0.1:9/compiler.zip");
+  p.toolchain_fallback = true;
+  p.cxx_candidates = {headerless_compiler(p.home)};
+  const fs::path data = opengp_test::temp_dir("toolchain_user_data");
+  const fs::path compiler = data / "OpenGP" / "toolchain" / "compiler" / "c++";
+  write(compiler, "");
+  const char* old = std::getenv("XDG_DATA_HOME");
+  const std::string saved = old ? old : "";
+  ::setenv("XDG_DATA_HOME", data.c_str(), 1);
+  std::string cxx, error;
+  const bool found = installer::find_compiler(p, "", kQuiet, &cxx, &error);
+  const bool uses = installer::uses_toolchain(p, cxx);
+  if (old) ::setenv("XDG_DATA_HOME", saved.c_str(), 1);
+  else ::unsetenv("XDG_DATA_HOME");
+  CHECK(found);
+  CHECK(error.empty());
+  CHECK(fs::equivalent(cxx, compiler));
+  CHECK(uses);
+}
+
+#ifdef __linux__
+TEST_CASE("a fallback toolchain is not used where its programs could not run") {
+  Server server("abc");
+  installer::Package p = downloading("fallback_old_glibc", server.url());
+  p.toolchain_fallback = true;
+  p.toolchain_glibc = "999.0";
+  p.cxx_candidates = {headerless_compiler(p.home)};
+  std::string cxx, error;
+  CHECK_FALSE(installer::find_compiler(p, "", kQuiet, &cxx, &error));
+  CHECK(error.starts_with("no C++ compiler found"));
+  CHECK(error.find("needs glibc 999.0 or later") != std::string::npos);
+  CHECK(server.requests().empty());
+}
+#endif
+
 TEST_CASE("a new package in a folder the player cannot write to says so") {
   // Program Files, say: no build/ yet, and none can be made there. The
   // reason is the permission, not the missing build/.

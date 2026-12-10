@@ -8,11 +8,19 @@ libraries and compiler from the package's sdk/package.toml), links it, and
 runs it with --version. CI uses it for the packages it cannot play.
 
     python tools/package_probe.py PACKAGE_DIR BUILD_DIR [--cxx COMPILER]
+    python tools/package_probe.py PACKAGE_DIR BUILD_DIR --toolchain DIR
+
+--toolchain builds with the package's [toolchain], unpacked in DIR (the folder
+its archive makes), and its link flags, as the installer does with the
+compiler it downloads. Where a fallback toolchain names the glibc its programs
+need, the probe checks that they need no newer one, and runs the probe only on
+a system that has it.
 """
 
 from __future__ import annotations
 
 import argparse
+import os
 import re
 import subprocess
 import sys
@@ -38,7 +46,9 @@ def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("package", type=Path)
     parser.add_argument("build", type=Path)
-    parser.add_argument("--cxx")
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument("--cxx")
+    group.add_argument("--toolchain", type=Path)
     args = parser.parse_args()
 
     sdk = args.package / "sdk"
@@ -53,9 +63,16 @@ def main() -> int:
         print("the package lacks game sources it lists:", *missing, sep="\n  ")
         return 1
     cxx = args.cxx
-    if not cxx:
-        toolchain = config.get("toolchain")
-        if toolchain:
+    toolchain = config.get("toolchain")
+    extra_link_flags = []
+    if args.toolchain:
+        if not toolchain:
+            print("the package has no [toolchain]")
+            return 1
+        cxx = str(args.toolchain / toolchain["cxx"])
+        extra_link_flags = toolchain.get("link_flags", [])
+    elif not cxx:
+        if toolchain and not toolchain.get("fallback", False):
             cxx = str(args.package / "toolchain" / toolchain["dir"] / toolchain["cxx"])
         else:
             cxx = build["cxx"][0]
@@ -82,8 +99,20 @@ def main() -> int:
         libs = [str(sdk / lib) for lib in build["libs"]]
         if build.get("link_group", True):
             libs = ["-Wl,--start-group", *libs, "-Wl,--end-group"]
-        subprocess.run([cxx, *objects, *build["link_flags"], *libs, *build["system_libs"], "-o", str(exe)],
-                       check=True)
+        subprocess.run([cxx, *objects, *build["link_flags"], *extra_link_flags, *libs, *build["system_libs"],
+                        "-o", str(exe)], check=True)
+        glibc = toolchain.get("glibc") if args.toolchain else None
+        if glibc:
+            needed = glibc_needed(exe)
+            print(f"the probe needs glibc {fmt(needed)}; the package says {glibc}")
+            if needed > version(glibc):
+                print("the toolchain's programs need a newer glibc than package.toml's [toolchain] glibc says")
+                return 1
+            have = os.confstr("CS_GNU_LIBC_VERSION").split()[-1]
+            if version(have) < version(glibc):
+                print(f"not run: this system has glibc {have}")
+                print("package probe: OK")
+                return 0
         out = subprocess.run([str(exe), "--version"], capture_output=True, text=True, check=True).stdout
         print(out.strip())
         if not out.startswith(f"OpenGP {config['version']}: Package probe"):
@@ -91,6 +120,20 @@ def main() -> int:
             return 1
     print("package probe: OK")
     return 0
+
+
+def version(text: str) -> tuple[int, ...]:
+    return tuple(int(n) for n in text.split("."))
+
+
+def fmt(v: tuple[int, ...]) -> str:
+    return ".".join(map(str, v))
+
+
+def glibc_needed(exe: Path) -> tuple[int, ...]:
+    """The newest GLIBC_ symbol version the program asks for."""
+    out = subprocess.run(["readelf", "-V", "-W", str(exe)], capture_output=True, text=True, check=True).stdout
+    return max(version(v) for v in re.findall(r"Name: GLIBC_([0-9.]+)", out))
 
 
 if __name__ == "__main__":
