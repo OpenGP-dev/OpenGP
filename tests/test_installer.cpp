@@ -9,6 +9,7 @@
 
 #include <atomic>
 #include <cerrno>
+#include <cstdint>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
@@ -254,7 +255,7 @@ TEST_CASE("an image that isn't one of the games says why") {
   REQUIRE(opengp_test::write_file(dir / "other.chd", opengp_test::make_chd(image, 4096, "DVD ")));
   for (const char* name : {"other.iso", "other.chd"}) {
     const std::string why = installer::why_not_supported(package, (dir / name).string());
-    CHECK_MESSAGE(why.rfind("its game is GTST01, not a supported release", 0) == 0, why);
+    CHECK_MESSAGE(why.rfind("its game is GTST01, not one OpenGP supports", 0) == 0, why);
     CHECK(installer::identify_image(package, (dir / name).string()) == nullptr);
   }
   // A CD's CHD, and an image of no disc at all.
@@ -263,4 +264,86 @@ TEST_CASE("an image that isn't one of the games says why") {
   REQUIRE(opengp_test::write_file(dir / "zeros.iso", std::vector<gekko::u8>(0x100, 0)));
   CHECK(installer::why_not_supported(package, (dir / "zeros.iso").string()) == "not a GameCube or Triforce disc image; skipped");
   CHECK(installer::why_not_supported(package, (dir / "compressed.rvz").string()) == "no such file; skipped");
+}
+
+namespace {
+
+// A disc image with this header ID whose main.dol has one section holding `text`.
+std::vector<gekko::u8> image_with_dol(const char* id, const std::string& text) {
+  std::vector<gekko::u8> image(0x3000, 0);
+  auto be32 = [&](std::size_t at, gekko::u32 x) {
+    for (int i = 0; i < 4; ++i) image[at + i] = static_cast<gekko::u8>(x >> (24 - 8 * i));
+  };
+  std::copy(id, id + 6, image.begin());
+  be32(0x1C, disc::GC_MAGIC);
+  be32(0x420, 0x2000);
+  be32(0x2000, 0x100);  // text 0: its offset in the DOL and its size
+  be32(0x2090, 0x200);
+  std::copy(text.begin(), text.end(), image.begin() + 0x2100);
+  return image;
+}
+
+}  // namespace
+
+TEST_CASE("another release of a game is named, with its SHA-1") {
+  const auto dir = opengp_test::temp_dir("releases");
+  // The package's games, read from their game.toml as the package has them.
+  write(dir / "mkgp2" / "game.toml",
+        "id = \"GGPE02\"\ntitle = \"Mario Kart Arcade GP 2\"\ndol_sha1 = \"2969\"\nexecutable = \"opengp-mkgp2\"\n"
+        "release_tag = \"MK2100-4-NA-\"\nrelease = \"MK2100-4-NA-MPR0-A36\"\nbuilt = \"2007-02-06\"\n");
+  write(dir / "mkgp1" / "game.toml",
+        "id = \"GGPE01\"\ntitle = \"Mario Kart Arcade GP\"\ndol_sha1 = \"0e84\"\nexecutable = \"opengp-mkgp1\"\n"
+        "release_tag = \"MKA3\"\nrelease = \"MKA3B8\"\nbuilt = \"2006-02-08\"\n");
+  installer::Package package;
+  for (const char* game : {"mkgp2", "mkgp1"}) {
+    installer::GameInfo g;
+    std::string error;
+    REQUIRE_MESSAGE(installer::read_game(dir / game, &g, &error), error);
+    package.games.push_back(g);
+  }
+  CHECK(package.games[0].release == "MK2100-4-NA-MPR0-A36");
+  CHECK(package.games[1].built == "2006-02-08");
+
+  auto why = [&](const char* name, const char* id, const std::string& text) {
+    const std::vector<gekko::u8> image = image_with_dol(id, text);
+    REQUIRE(opengp_test::write_file(dir / name, image));
+    const std::string path = (dir / name).string();
+    disc::Image img;
+    REQUIRE(img.open(path, nullptr));
+    return std::pair(installer::why_not_supported(package, path), disc::dol_sha1(img));
+  };
+  // A placeholder header around GP 2's later release and GP 1's earlier one:
+  // named by the text in their executables.
+  using namespace std::string_literals;
+  const std::string b00 = "MK2100-1-NA-MPRO-B00\0MK2100-4-NA-MPRO-B00\0BUILD Aug 20 2007 : 10:12:13\0"s;
+  auto [gp2, gp2_sha1] = why("gp2.iso", "RELSAB", b00);
+  CHECK(gp2 == "Mario Kart Arcade GP 2 release MK2100-4-NA-MPRO-B00 (built 2007-08-20), not the release OpenGP "
+               "supports (MK2100-4-NA-MPR0-A36, built 2007-02-06): its main.dol's SHA-1 is " + gp2_sha1 +
+               ", not 2969; skipped");
+  const auto r = [&] {
+    std::vector<std::uint8_t> dol(b00.begin(), b00.end());
+    return installer::identify_release(package, dol);
+  }();
+  CHECK(r.game == &package.games[0]);
+  CHECK(r.name == "MK2100-4-NA-MPRO-B00");
+  CHECK(r.built == "2007-08-20");
+  auto [gp1, gp1_sha1] = why("gp1.iso", "RELSAB", "MKA1A1\0\0MKA2A1\0\0MKA3A1\0BUILD Oct  1 2005 : 09:00:00\0"s);
+  CHECK(gp1 == "Mario Kart Arcade GP release MKA3A1 (built 2005-10-01), not the release OpenGP supports (MKA3B8, "
+               "built 2006-02-08): its main.dol's SHA-1 is " + gp1_sha1 + ", not 0e84; skipped");
+  // The supported release's name and date, but another executable.
+  auto [changed, changed_sha1] = why("changed.iso", "GGPE01", "MKA3B8\0BUILD Feb  8 2006 : 11:41:05\0"s);
+  CHECK(changed == "Mario Kart Arcade GP release MKA3B8 (built 2006-02-08), but its main.dol has been changed or "
+                   "is damaged: its SHA-1 is " + changed_sha1 + ", not 0e84; skipped");
+  // GP 2's header around an executable that doesn't say which release it is.
+  auto [unnamed, unnamed_sha1] = why("unnamed.iso", "GGPE02", "BUILD Aug 20 2007 : 10:12:13");
+  CHECK(unnamed == "Mario Kart Arcade GP 2, but not the release OpenGP supports (MK2100-4-NA-MPR0-A36, built "
+                   "2007-02-06): its main.dol's SHA-1 is " + unnamed_sha1 + ", not 2969; skipped");
+  // Neither game.
+  auto [other, other_sha1] = why("other.iso", "RELSAB", "Sample Game Name");
+  CHECK(other == "its game is RELSAB, not one OpenGP supports (Mario Kart Arcade GP 2, GGPE02 or Mario Kart "
+                 "Arcade GP, GGPE01); its main.dol's SHA-1 is " + other_sha1 + "; skipped");
+  // A build date that isn't one.
+  CHECK(installer::identify_release(package, std::vector<std::uint8_t>{'M', 'K', 'A', '3', 'X', 0, 'B', 'U', 'I',
+                                                                        'L', 'D', ' ', 'n', 'o'})
+            .built.empty());
 }

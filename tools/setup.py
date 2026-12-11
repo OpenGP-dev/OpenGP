@@ -51,6 +51,13 @@ GAMES = {
     "GGPE01": ("Mario Kart Arcade GP (USA)", "0e84df7cac27eab7d6dbb1892933ae3bf762f742"),
     "GGPE02": ("Mario Kart Arcade GP 2 (USA)", "2969c177219dda71ad36b41575bede7ad4637f96"),
 }
+# Each release's main.dol names it in text starting with a tag: game ID ->
+# (tag, the supported release, the day it was built). As in games/*/game.toml.
+RELEASES = {
+    "GGPE01": (b"MKA3", "MKA3B8", "2006-02-08"),
+    "GGPE02": (b"MK2100-4-NA-", "MK2100-4-NA-MPR0-A36", "2007-02-06"),
+}
+MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
 
 GC_MAGIC = 0xC2339F3D
 MAX_DOL = 16 << 20  # the games' main.dol is a few MiB; the GameCube has 24 MiB of RAM
@@ -202,6 +209,53 @@ def read_dol(disc: Disc) -> bytes:
     return data
 
 
+def text_at(dol: bytes, start: bytes) -> str:
+    """The printable text in the executable that starts with `start` ("" if none)."""
+    at = dol.find(start)
+    if at < 0:
+        return ""
+    end = at
+    while end < len(dol) and end - at < 64 and 0x20 <= dol[end] < 0x7F:
+        end += 1
+    return dol[at:end].decode("ascii")
+
+
+def identify_release(dol: bytes) -> tuple[str | None, str, str]:
+    """The game an executable is a release of (by its release tag; None if
+    neither), the release's name, and the day it was built ("YYYY-MM-DD", from
+    its "BUILD Feb  6 2007 : 08:25:20"; "" if it doesn't say)."""
+    for game_id, (tag, _, _) in RELEASES.items():
+        name = text_at(dol, tag)
+        if name:
+            break
+    else:
+        return None, "", ""
+    built = ""
+    words = text_at(dol, b"BUILD ").split()
+    if len(words) >= 4 and words[1] in MONTHS and words[2].isdigit() and words[3].isdigit():
+        built = f"{words[3]}-{MONTHS.index(words[1]) + 1:02d}-{int(words[2]):02d}"
+    return game_id, name, built
+
+
+def describe_release(game_id: str, dol: bytes) -> str:
+    """Which release of the game an executable that isn't the supported one is,
+    when it was built, the release OpenGP supports, and the SHA-1s."""
+    _, name, built = identify_release(dol)
+    supported_name, supported_built = RELEASES[game_id][1:]
+    title, expected = GAMES[game_id]
+    what = title.removesuffix(" (USA)")
+    if name:
+        what += f" release {name}"
+    if built:
+        what += f" (built {built})"
+    if name and name == supported_name and built == supported_built:
+        what += ", but its main.dol has been changed or is damaged: its SHA-1"
+    else:
+        what += f"{',' if name else ', but'} not the release OpenGP supports ({supported_name}, built {supported_built})"
+        what += ": its main.dol's SHA-1"
+    return f"{what} is {hashlib.sha1(dol).hexdigest()}, not {expected}"
+
+
 def find_images() -> list[Path]:
     images: list[Path] = []
     for folder in ("ISO", "private"):
@@ -257,10 +311,17 @@ def main(argv: list[str]) -> int:
         name, expected = GAMES.get(game_id, (None, None))
         if name is None:
             # Some converted dumps have a placeholder header ("RELSAB"): go by
-            # the executable instead.
+            # the executable instead, and name another release of a game.
             found = [gid for gid, (_, sha) in GAMES.items() if sha == actual]
+            release_of = identify_release(dol)[0]
+            if not found and release_of:
+                print(f"{image.name}: {describe_release(release_of, dol)}. This release is not supported "
+                      f"yet; skipped")
+                problems += 1
+                continue
             if not found:
-                print(f"{image.name}: {game_id} is not a supported game, skipped")
+                print(f"{image.name}: {game_id} is not a supported game (its main.dol's SHA-1 is {actual}), "
+                      f"skipped")
                 problems += named
                 continue
             print(f"{image.name}: its header says {game_id}, but it holds {found[0]}'s main.dol")
@@ -268,8 +329,8 @@ def main(argv: list[str]) -> int:
             name, expected = GAMES[game_id]
         if actual != expected:
             problems += 1
-            print(f"{name} [{game_id}]: main.dol SHA-1 {actual} does not match the supported revision "
-                  f"({expected}). This revision is not supported yet; orig/{game_id}/ is left as it is.")
+            print(f"{image.name}: {describe_release(game_id, dol)}. This release is not supported yet; "
+                  f"orig/{game_id}/ is left as it is.")
             continue
         try:
             how = write_dol(game_id, dol)

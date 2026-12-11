@@ -456,14 +456,21 @@ bool check_image(const Game& game, const std::string& path) {
                    img.game_id().c_str(), game.id, game.id);
     return true;
   }
-  if (img.game_id() != game.id) {
+  if (!game.dol_sha1) {
+    if (img.game_id() == game.id) return true;
     start_failed(path + " is " + img.game_id() + ", not " + game.title + " (" + game.id + ").");
     return false;
   }
-  if (!game.dol_sha1) return true;
-  start_failed(path + ": its main.dol (SHA-1 " + (actual.empty() ? std::string("unreadable") : actual) +
-               ") is not the release of " + game.title + " this build supports (SHA-1 " + game.dol_sha1 +
-               "). See docs/game-files.md.");
+  // Another game, or another release of this one (whose header may say "RELSAB"):
+  // its executable's SHA-1 says which.
+  const std::string sha1 = actual.empty() ? std::string("unreadable") : actual;
+  if (img.game_id() != game.id)
+    start_failed(path + " is " + img.game_id() + ", not " + game.title + " (" + game.id +
+                 "): its main.dol's SHA-1 is " + sha1 + ", and this build needs " + game.dol_sha1 +
+                 ". See docs/game-files.md.");
+  else
+    start_failed(path + ": its main.dol (SHA-1 " + sha1 + ") is not the release of " + game.title +
+                 " this build supports (SHA-1 " + game.dol_sha1 + "). See docs/game-files.md.");
   return false;
 }
 

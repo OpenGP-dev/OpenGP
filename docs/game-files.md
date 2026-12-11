@@ -5,10 +5,15 @@ them stays on your machine.
 
 ## Supported releases
 
-| Game | ID | `main.dol` SHA-1 |
-|------|----|------------------|
-| Mario Kart Arcade GP (USA) | `GGPE01` | `0e84df7cac27eab7d6dbb1892933ae3bf762f742` |
-| Mario Kart Arcade GP 2 (USA) | `GGPE02` | `2969c177219dda71ad36b41575bede7ad4637f96` |
+| Game | ID | Release | `main.dol` SHA-1 |
+|------|----|---------|------------------|
+| Mario Kart Arcade GP (USA) | `GGPE01` | MKA3B8, built 2006-02-08 | `0e84df7cac27eab7d6dbb1892933ae3bf762f742` |
+| Mario Kart Arcade GP 2 (USA) | `GGPE02` | MK2100-4-NA-MPR0-A36, built 2007-02-06 | `2969c177219dda71ad36b41575bede7ad4637f96` |
+
+OpenGP is built around these releases' executables: each address it patches and each function it
+knows by name is one of theirs, so other releases (an earlier or later revision of the same game)
+aren't supported yet. An image of another release is refused with the release its `main.dol`
+names, the day it was built and its SHA-1, whatever its header says.
 
 ## Preparing an image
 

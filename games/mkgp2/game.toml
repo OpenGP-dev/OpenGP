@@ -4,3 +4,9 @@ id = "GGPE02"
 title = "Mario Kart Arcade GP 2"
 dol_sha1 = "2969c177219dda71ad36b41575bede7ad4637f96"
 executable = "opengp-mkgp2"
+# Each release's main.dol names it in text that starts with release_tag; the
+# supported one is `release`, built on `built`. For telling a player which
+# release an image holds when it isn't that one.
+release_tag = "MK2100-4-NA-"
+release = "MK2100-4-NA-MPR0-A36"
+built = "2007-02-06"
