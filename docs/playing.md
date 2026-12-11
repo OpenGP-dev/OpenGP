@@ -241,12 +241,14 @@ it as well.
 
 ## Time Attack ghosts
 
-In Mario Kart Arcade GP 2's Time Attack at 150cc you can race a ghost. There are two kinds:
+In Time Attack you can race a ghost: in Mario Kart Arcade GP 2 at 150cc, in Mario Kart Arcade GP
+at 50cc. There are two kinds:
 
 - **Staff ghosts** are Namco's, from the disc. As on the cabinet, a course's staff ghost appears
   once you beat its target time with a Mario Card. Finishing ahead of it is marked on the card.
-- **Your best**: OpenGP records every 150cc run and keeps your fastest on each course and
-  direction, in `user/ghosts/GGPE02/` (**Your ghosts** in the menu's Game tab opens the folder).
+- **Your best**: OpenGP records every run at that class and keeps your fastest on each course and
+  direction, in `user/ghosts/GGPE02/` for GP 2 and `user/ghosts/GGPE01/` for GP 1 (**Your
+  ghosts** in the menu's Game tab opens the folder).
 
 One ghost races at a time. **Ghost** in the menu's Game tab (`[time_attack] ghost` in
 `user/settings.toml`) picks which:
@@ -257,18 +259,21 @@ One ghost races at a time. **Ghost** in the menu's Game tab (`[time_attack] ghos
 | Your best (`best`) | Your best run on the course, or the staff ghost if you have none yet |
 | Off (`off`) | None |
 
-Only staff ghosts count on the card: beating your own ghost doesn't mark a staff ghost beaten. There are no ghosts at 100cc, as on the cabinet.
+Only staff ghosts count on the card: beating your own ghost doesn't mark a staff ghost beaten.
+There are no ghosts at GP 2's 100cc or GP 1's 150cc, as on the cabinet.
 
 A ghost file holds only the run's inputs, so you can share one: put it in someone's
-`user/ghosts/GGPE02/` and they can race it with **Your best**.
+`user/ghosts/GGPE02/` (or `GGPE01/`) and they can race it with **Your best**.
 
 ## The Internet Ranking
 
 After a Time Attack run with a Mario Card, Mario Kart Arcade GP 2 shows an **Internet ranking
 password**: 25 characters holding your time, the course, your character and kart, and your card's
 name, which cabinets' players once typed into Namco's ranking site. Without a card the game skips
-that screen, so play Time Attack with a card to get one. OpenGP can send it to OpenGP's own Internet
-Ranking for you.
+that screen, so play Time Attack with a card to get one. Mario Kart Arcade GP makes a 24-character
+password from the same run (without the kart: its karts have no variants) and prints it on the card
+rather than showing it. OpenGP can send either to OpenGP's own Internet Ranking for you, GP 1's and
+GP 2's on boards of their own.
 
 To sign in, choose **Sign in** under **Internet Ranking** in the menu's Game tab, or on the Game
 page of the launcher's Settings: Discord's page opens in your browser, and once you approve there,
@@ -289,8 +294,7 @@ either way, and the ranking site takes passwords typed in from real cabinets and
 OpenGP contacts the server only once you have signed in. It sends the passwords, and with each
 request its version, your system and the game's ID (`OpenGP/1.1.0 (windows-x64; GGPE02)`). Of
 your Discord account, the server keeps only your ID and name. Requests go through the system's
-`curl`, which Windows 10 and later, macOS and Linux distributions include. GP 1's passwords aren't
-picked up yet.
+`curl`, which Windows 10 and later, macOS and Linux distributions include.
 
 ## Controls
 

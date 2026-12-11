@@ -1121,7 +1121,7 @@ int run(const Game& game, int argc, char** argv) {
       }
       model.discord = rich_presence && rich_presence->connected();
       model.online = online_client.get();
-      if (game.set_ghosts) model.ghost_dir = ghost_dir;
+      if (game.set_ghosts) model.ghost_dir = ghost_dir, model.ghost_engine = game.ghost_engine;
 #ifdef OPENGP_VIDEO
       // Signing in: Discord's page, in the player's browser.
       if (online_client) {
