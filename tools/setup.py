@@ -2,8 +2,9 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Prepare the game files OpenGP builds from.
 
-For each disc image (default: every *.iso / *.gcm in ISO/ and private/), this
-reads the game ID, extracts sys/main.dol into orig/<ID>/sys/main.dol, and
+For each disc image (default: every *.iso / *.gcm / *.chd in ISO/ and
+private/; a CHD made with chdman createdvd), this reads the game ID, extracts
+sys/main.dol into orig/<ID>/sys/main.dol, and
 checks its SHA-1 against the supported revisions. An image whose header has a
 placeholder ID (some converted dumps say "RELSAB") is identified by its
 main.dol. Only a main.dol of a supported revision is written. Then it
@@ -29,6 +30,9 @@ import sys
 import urllib.error
 import urllib.request
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import chd  # noqa: E402  (tools/chd.py)
 
 ROOT = Path(__file__).resolve().parent.parent
 DTK_VERSION = "v1.8.4"
@@ -139,35 +143,60 @@ def ensure_dtk() -> bool:
         return False
 
 
-def read_game_id(image: Path) -> str | None:
-    with image.open("rb") as f:
-        header = f.read(0x20)
+class Disc:
+    """A disc image, plain or a CHD, read by offset."""
+
+    def __init__(self, image: Path) -> None:
+        if chd.is_chd(image):
+            try:
+                self.chd: chd.Chd | None = chd.Chd(image)
+            except chd.ChdError as e:
+                raise BadImage(str(e)) from None
+            self.size = self.chd.size
+        else:
+            self.chd = None
+            self.file = image.open("rb")
+            self.size = image.stat().st_size
+
+    def read(self, offset: int, size: int) -> bytes:
+        if self.chd:
+            try:
+                return self.chd.read(offset, size)
+            except chd.ChdError as e:
+                raise BadImage(str(e)) from None
+        self.file.seek(offset)
+        return self.file.read(size)
+
+    def close(self) -> None:
+        if self.chd:
+            self.chd.close()
+        else:
+            self.file.close()
+
+
+def read_game_id(disc: Disc) -> str | None:
+    header = disc.read(0, 0x20)
     if len(header) < 0x20 or struct.unpack(">I", header[0x1C:0x20])[0] != GC_MAGIC:
         return None
     return header[:6].decode("ascii", errors="replace")
 
 
-def read_dol(image: Path) -> bytes:
+def read_dol(disc: Disc) -> bytes:
     """The executable (sys/main.dol): its offset is in the disc header, its size
     follows from its section table. Checked against the image's size."""
-    size = image.stat().st_size
-    with image.open("rb") as f:
-        f.seek(0x420)
-        raw = f.read(4)
-        if len(raw) < 4:
-            raise BadImage("truncated: no disc header")
-        dol = struct.unpack(">I", raw)[0]
-        if dol + 0x100 > size:
-            raise BadImage("damaged: the executable's offset is past the end of the image")
-        f.seek(dol)
-        header = f.read(0x100)
-        offsets = struct.unpack(">18I", header[0:72])
-        sizes = struct.unpack(">18I", header[144:216])
-        end = max([0x100] + [o + s for o, s in zip(offsets, sizes) if s])
-        if end > MAX_DOL or dol + end > size:
-            raise BadImage("truncated or damaged: the executable's sections run past the end of the image")
-        f.seek(dol)
-        data = f.read(end)
+    raw = disc.read(0x420, 4)
+    if len(raw) < 4:
+        raise BadImage("truncated: no disc header")
+    dol = struct.unpack(">I", raw)[0]
+    if dol + 0x100 > disc.size:
+        raise BadImage("damaged: the executable's offset is past the end of the image")
+    header = disc.read(dol, 0x100)
+    offsets = struct.unpack(">18I", header[0:72])
+    sizes = struct.unpack(">18I", header[144:216])
+    end = max([0x100] + [o + s for o, s in zip(offsets, sizes) if s])
+    if end > MAX_DOL or dol + end > disc.size:
+        raise BadImage("truncated or damaged: the executable's sections run past the end of the image")
+    data = disc.read(dol, end)
     if len(data) != end:
         raise BadImage("truncated: the executable is cut short")
     return data
@@ -178,7 +207,7 @@ def find_images() -> list[Path]:
     for folder in ("ISO", "private"):
         d = ROOT / folder
         if d.is_dir():
-            images += sorted(p for p in d.rglob("*") if p.suffix.lower() in (".iso", ".gcm"))
+            images += sorted(p for p in d.rglob("*") if p.suffix.lower() in (".iso", ".gcm", ".chd"))
     return images
 
 
@@ -208,17 +237,22 @@ def main(argv: list[str]) -> int:
         return 1
     extracted, problems = 0, 0
     for image in images:
+        disc = None
         try:
-            game_id = read_game_id(image)
+            disc = Disc(image)
+            game_id = read_game_id(disc)
             if game_id is None:
                 print(f"{image.name}: not a GameCube/Triforce disc image, skipped")
                 problems += named
                 continue
-            dol = read_dol(image)
+            dol = read_dol(disc)
         except (OSError, BadImage, struct.error) as e:
             print(f"{image.name}: cannot be read ({e}), skipped")
             problems += 1
             continue
+        finally:
+            if disc:
+                disc.close()
         actual = hashlib.sha1(dol).hexdigest()
         name, expected = GAMES.get(game_id, (None, None))
         if name is None:

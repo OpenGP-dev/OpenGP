@@ -28,6 +28,7 @@ add_library(opengp_machine STATIC
   audio/wav.cpp
   camera/jpeg.cpp
   camera/namcam.cpp
+  disc/chd.cpp
   disc/disc.cpp
   disc/sha1.cpp
   dsp/accelerator.cpp
@@ -79,9 +80,10 @@ foreach(font western japanese)
   target_sources(opengp_machine PRIVATE ${out})
 endforeach()
 find_package(Threads REQUIRED)
+include(${PROJECT_SOURCE_DIR}/cmake/chd.cmake)
 target_link_libraries(opengp_machine
   PUBLIC ppc_runtime opengp_utf8 Threads::Threads
-  PRIVATE opengp_warnings)
+  PRIVATE opengp_chd opengp_warnings)
 if(WIN32)
   target_link_libraries(opengp_machine PRIVATE winmm dbghelp ws2_32 iphlpapi)
 else()

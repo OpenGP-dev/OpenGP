@@ -292,7 +292,12 @@ std::string why_not_supported(const Package& package, const std::string& image) 
   if (ext == ".rvz" || ext == ".gcz" || ext == ".wia" || ext == ".ciso" || ext == ".wbfs")
     return "a compressed image; convert it to .iso with Dolphin (see ISO/README.txt)";
   disc::Image img;
-  if (!img.open(image, nullptr)) return "not a GameCube or Triforce disc image; skipped";
+  std::string err;
+  if (!img.open(image, &err)) {
+    // A CHD says what is wrong with it: a CD's, or one that needs its parent.
+    if (ext == ".chd" && err.rfind(image + ": ", 0) == 0) return err.substr(image.size() + 2) + "; skipped";
+    return "not a GameCube or Triforce disc image; skipped";
+  }
   std::string supported;
   for (const GameInfo& g : package.games) supported += (supported.empty() ? "" : " or ") + g.id;
   return "its game is " + img.game_id() + ", not a supported release (OpenGP needs " + supported +
@@ -337,7 +342,7 @@ std::vector<std::pair<const GameInfo*, std::string>> find_images(const Package& 
       const std::string image = utf8(it->path());
       const std::string name = utf8(it->path().filename());
       const bool compressed = ext == ".rvz" || ext == ".gcz" || ext == ".wia" || ext == ".ciso" || ext == ".wbfs";
-      if (ext != ".iso" && ext != ".gcm" && !compressed) continue;
+      if (ext != ".iso" && ext != ".gcm" && ext != ".chd" && !compressed) continue;
       if (const GameInfo* g = identify_image(package, image)) {
         if (!have(g)) found.emplace_back(g, image);
       } else {

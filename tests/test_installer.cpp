@@ -37,6 +37,8 @@
 #endif
 
 #include "installer/installer.h"
+#include "disc/disc.h"
+#include "test_chd.h"
 #include "test_temp.h"
 
 namespace fs = std::filesystem;
@@ -239,3 +241,26 @@ TEST_CASE("a new package in a folder the player cannot write to says so") {
   CHECK(error.find(std::generic_category().message(ENOENT)) == std::string::npos);
 }
 #endif
+
+TEST_CASE("an image that isn't one of the games says why") {
+  const auto dir = opengp_test::temp_dir("images");
+  installer::Package package;
+  // A disc of another game, as an .iso and as a CHD.
+  std::vector<gekko::u8> image(0x8000, 0);
+  const char id[] = "GTST01";
+  std::copy(id, id + 6, image.begin());
+  image[0x1C] = 0xC2, image[0x1D] = 0x33, image[0x1E] = 0x9F, image[0x1F] = 0x3D;
+  REQUIRE(opengp_test::write_file(dir / "other.iso", image));
+  REQUIRE(opengp_test::write_file(dir / "other.chd", opengp_test::make_chd(image, 4096, "DVD ")));
+  for (const char* name : {"other.iso", "other.chd"}) {
+    const std::string why = installer::why_not_supported(package, (dir / name).string());
+    CHECK_MESSAGE(why.rfind("its game is GTST01, not a supported release", 0) == 0, why);
+    CHECK(installer::identify_image(package, (dir / name).string()) == nullptr);
+  }
+  // A CD's CHD, and an image of no disc at all.
+  REQUIRE(opengp_test::write_file(dir / "cd.chd", opengp_test::make_chd(image, 4096, "CHT2")));
+  CHECK(installer::why_not_supported(package, (dir / "cd.chd").string()).rfind("a CD's CHD (made with chdman createcd)", 0) == 0);
+  REQUIRE(opengp_test::write_file(dir / "zeros.iso", std::vector<gekko::u8>(0x100, 0)));
+  CHECK(installer::why_not_supported(package, (dir / "zeros.iso").string()) == "not a GameCube or Triforce disc image; skipped");
+  CHECK(installer::why_not_supported(package, (dir / "compressed.rvz").string()) == "no such file; skipped");
+}

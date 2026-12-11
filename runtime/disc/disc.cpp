@@ -13,6 +13,7 @@
 #include <new>
 #include <string_view>
 
+#include "disc/chd.h"
 #include "disc/sha1.h"
 #include "os/utf8.h"
 
@@ -40,6 +41,8 @@ u64 tell64(std::FILE* f) {
 
 }  // namespace
 
+Image::Image() = default;
+
 Image::~Image() {
   stop_ = true;
   if (preload_thread_.joinable()) preload_thread_.join();
@@ -47,7 +50,7 @@ Image::~Image() {
 }
 
 void Image::preload() {
-  if (!file_ || memory_) return;
+  if (!is_open() || memory_) return;
   memory_.reset(new (std::nothrow) u8[size_]);
   if (!memory_) return;  // not enough memory: everything stays on the file
   preload_thread_ = std::thread([this] {
@@ -55,10 +58,22 @@ void Image::preload() {
     // Low CPU and I/O priority: the game's own reads go first.
     SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN);
 #endif
-    std::FILE* f = open_utf8(path_);
-    if (!f) return;
     constexpr u64 kChunk = 4 << 20;
     u64 pos = 0;
+    if (chd_) {
+      // A reader of its own: the game's reads use the other one meanwhile.
+      ChdReader chd;
+      if (!chd.open(path_, nullptr) || chd.size() != size_) return;
+      while (pos < size_ && !stop_) {
+        const u64 n = std::min(kChunk, size_ - pos);
+        if (!chd.read(pos, memory_.get() + pos, n)) break;  // a damaged hunk: the rest stays on the file
+        pos += n;
+        loaded_.store(pos, std::memory_order_release);
+      }
+      return;
+    }
+    std::FILE* f = open_utf8(path_);
+    if (!f) return;
     while (pos < size_ && !stop_) {
       const u64 n = std::min(kChunk, size_ - pos);
       if (std::fread(memory_.get() + pos, 1, n, f) != n) break;  // the rest stays on the file
@@ -74,6 +89,7 @@ bool Image::open(const std::string& path, std::string* error) {
     if (error) *error = path + ": " + msg;
     if (file_) std::fclose(file_);
     file_ = nullptr;
+    chd_.reset();
     return false;
   };
   file_ = open_utf8(path);
@@ -81,6 +97,15 @@ bool Image::open(const std::string& path, std::string* error) {
   if (std::fseek(file_, 0, SEEK_END) != 0) return fail("cannot seek");
   size_ = tell64(file_);
   path_ = path;
+  u8 start[8] = {};
+  if (seek64(file_, 0) == 0 && std::fread(start, 1, sizeof start, file_) == sizeof start && disc::is_chd(start, sizeof start)) {
+    std::fclose(file_);
+    file_ = nullptr;
+    chd_ = std::make_unique<ChdReader>();
+    std::string why;
+    if (!chd_->open(path, &why)) return fail(why);
+    size_ = chd_->size();
+  }
   u8 header[0x20];
   if (!read(0, header, sizeof(header))) return fail("too small for a disc header");
   const u32 magic = (u32{header[0x1C]} << 24) | (u32{header[0x1D]} << 16) | (u32{header[0x1E]} << 8) | header[0x1F];
@@ -90,7 +115,7 @@ bool Image::open(const std::string& path, std::string* error) {
 }
 
 bool Image::read(u64 offset, void* dst, u64 size) const {
-  if (!file_ || offset >= size_) {
+  if (!is_open() || offset >= size_) {
     std::memset(dst, 0, size);
     return false;
   }
@@ -100,6 +125,9 @@ bool Image::read(u64 offset, void* dst, u64 size) const {
   bool ok = true;
   if (offset + n <= loaded_.load(std::memory_order_acquire)) {
     std::memcpy(dst, memory_.get() + offset, n);
+  } else if (chd_) {
+    std::lock_guard lock(mutex_);
+    ok = chd_->read(offset, dst, n);
   } else {
     std::lock_guard lock(mutex_);
     ok = seek64(file_, offset) == 0 && std::fread(dst, 1, n, file_) == n;

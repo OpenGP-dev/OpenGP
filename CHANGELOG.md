@@ -1,5 +1,6 @@
 ## Unreleased
 
+- CHD images: OpenGP reads a CHD made from your disc image with `chdman createdvd`, about half the size of the .iso, as it is: add it in the launcher, put it in the `ISO` folder or give it to `opengp-cli`. A CHD made with `chdman createcd` is refused, saying so. ([#8](https://github.com/OpenGP-dev/OpenGP/issues/8))
 - Steering wheels: a **Steering range** setting (Controls, under wheels and other controllers) turns the game's wheel to full lock in less of yours, so a 900-degree wheel can steer like an arcade cabinet's, which turns about 270 degrees. **Wheel rotation** says how far yours turns. ([#52](https://github.com/OpenGP-dev/OpenGP/issues/52))
 - Settings' sliders no longer change a value from the settings file that falls between their steps until you move them
 

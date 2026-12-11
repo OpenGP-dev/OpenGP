@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //
-// Read access to a GameCube-format disc image (.iso / .gcm). Triforce games
-// ship as such images; the media board serves reads from them.
+// Read access to a GameCube-format disc image (.iso / .gcm, or a CHD made
+// from one with chdman createdvd: see chd.h). Triforce games ship as such
+// images; the media board serves reads from them.
 #pragma once
 
 #include <atomic>
@@ -20,16 +21,20 @@ using namespace gekko;
 
 inline constexpr u32 GC_MAGIC = 0xC2339F3D;  // at offset 0x1C of the disc header
 
+class ChdReader;
+
 class Image {
  public:
-  Image() = default;
+  Image();
   ~Image();
   Image(const Image&) = delete;
   Image& operator=(const Image&) = delete;
 
-  // Opens an image (`path` in UTF-8) and checks the GameCube magic word.
+  // Opens an image (`path` in UTF-8), a plain one or a CHD, and checks the
+  // GameCube magic word.
   bool open(const std::string& path, std::string* error);
-  bool is_open() const { return file_ != nullptr; }
+  bool is_open() const { return file_ != nullptr || chd_ != nullptr; }
+  bool is_chd() const { return chd_ != nullptr; }
 
   // Reads `size` bytes at `offset`. Thread-safe. Bytes past the end of the
   // image read as zero (and the call returns false).
@@ -40,7 +45,8 @@ class Image {
   // media board holds it in its DIMM memory. Reads of the part loaded so far
   // come from memory, the rest from the file. The games read the disc while
   // they run (GP 2 streams its music during races), and a read the system's
-  // file cache doesn't have takes milliseconds, once more than a second.
+  // file cache doesn't have takes milliseconds, once more than a second. A
+  // CHD is decompressed as it is loaded.
   void preload();
   u64 preloaded() const { return loaded_.load(std::memory_order_acquire); }  // bytes in memory so far
 
@@ -58,12 +64,13 @@ class Image {
   // converted dumps say "RELSAB") around the right executable.
   void set_game_id(const std::string& id);
 
-  u64 size() const { return size_; }
+  u64 size() const { return size_; }  // the disc's (a CHD's, uncompressed)
   const std::string& game_id() const { return game_id_; }  // e.g. "GGPE02"
   const std::string& path() const { return path_; }
 
  private:
-  std::FILE* file_ = nullptr;
+  std::FILE* file_ = nullptr;          // a plain image
+  std::unique_ptr<ChdReader> chd_;     // or a CHD
   u64 size_ = 0;
   std::string game_id_;
   bool id_override_ = false;

@@ -12,9 +12,17 @@ them stays on your machine.
 
 ## Preparing an image
 
-OpenGP reads plain disc images, `.iso` or `.gcm`, the kind Dolphin runs.
+OpenGP reads plain disc images, `.iso` or `.gcm`, the kind Dolphin runs, and CHDs made from them.
 
-- A compressed image (`.rvz`, `.gcz`, `.wia`, `.ciso`) must be converted first: in Dolphin,
+- A CHD (MAME's compressed format) made from the `.iso` with `chdman createdvd` is read as it is,
+  and takes about half the space (GP 1's 336 MiB image is 191 MiB as a CHD; GP 2's 480 MiB is 330
+  MiB). Any of chdman's compressions work. As the game starts, OpenGP loads the image into memory
+  in the background, as it does a plain one, and decompresses it on the way: about 10 seconds of
+  one CPU core with chdman's usual compression, about 1 second for a CHD made with
+  `chdman createdvd -c zstd` (a little bigger). The game doesn't wait for it. A CHD made with `chdman createcd`
+  lays out a CD's sectors and isn't read, nor is one that needs a parent CHD: OpenGP says so. To
+  get the `.iso` back, `chdman extractdvd -i game.chd -o game.iso`.
+- Another compressed image (`.rvz`, `.gcz`, `.wia`, `.ciso`) must be converted first: in Dolphin,
   right-click the game, choose **Convert File** and pick the ISO format.
 - Raw NAND dumps must be converted first with
   [triforce-nand-iso-extract](https://github.com/FIX94/triforce-nand-iso-extract).
@@ -29,7 +37,8 @@ source builds.
 
 ## Setting up a source build
 
-1. Put your images in `ISO/` or `private/` at the repository root. Both folders are gitignored.
+1. Put your images (`.iso`, `.gcm` or `.chd`) in `ISO/` or `private/` at the repository root.
+   Both folders are gitignored.
 2. Run:
    ```sh
    python tools/setup.py

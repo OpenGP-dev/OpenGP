@@ -422,7 +422,7 @@ std::string find_image(const Game& game, const fs::path& user_dir) {
          !ec && it != end; it.increment(ec)) {
       std::string ext = os::utf8(it->path().extension());
       std::transform(ext.begin(), ext.end(), ext.begin(), [](unsigned char c) { return std::tolower(c); });
-      if (ext != ".iso" && ext != ".gcm") continue;
+      if (ext != ".iso" && ext != ".gcm" && ext != ".chd") continue;
       const std::string path = os::utf8(it->path());
       disc::Image img;
       if (!img.open(path, nullptr)) continue;
