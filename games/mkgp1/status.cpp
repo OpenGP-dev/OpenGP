@@ -31,6 +31,7 @@ constexpr RaceGlobals kRace = {
     .position = 0x805B8B50,
     .lap = 0x805B8B54,
     .laps = 0x805B8B58,
+    .engines = {"50cc", "150cc", nullptr},  // GP 1 has two classes
 };
 
 }  // namespace
