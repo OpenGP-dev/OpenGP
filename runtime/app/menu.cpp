@@ -824,6 +824,17 @@ void Menu::page_controls(MenuModel& m) {
     float deadzone = in.deadzone(kind) * 100.0f;
     if (w::row_slider({"Dead zone", "How far a stick or wheel moves before the game reads the input."}, &deadzone, 0, 50, 1, "%.0f%%"))
       in.set_deadzone(kind, deadzone / 100.0f);
+    if (kind == Kind::Joystick) {
+      // Most wheels turn 900 degrees; the file takes more, for direct-drive ones.
+      float rotation = in.wheel_rotation();
+      if (w::row_slider({"Wheel rotation", "How far your wheel turns from lock to lock, as its driver sets it. Most turn 900°."},
+                        &rotation, std::min(180.0f, rotation), std::max(1080.0f, rotation), 10, "%.0f°"))
+        in.set_wheel_rotation(rotation);
+      float range = in.wheel_range();
+      if (w::row_slider({"Steering range", "How far you turn your wheel for full lock. Arcade wheels turn about 270°."},
+                        &range, 90, in.wheel_rotation(), 10, "%.0f°"))
+        in.set_wheel_range(range);
+    }
     float strength = in.force_feedback() * 100.0f;
     if (w::row_slider({"Force feedback", "Adjusts rumble intensity."}, &strength, 0, 200, 5, "%.0f%%"))
       in.set_force_feedback(strength / 100.0f);

@@ -111,6 +111,15 @@ deadzone = 0.0
 # Keys and buttons turn the wheel gradually: full turns per second.
 speed = 4.0
 
+[wheel]
+# Steering wheels ([joystick]): how far yours turns from lock to lock, in
+# degrees, as its driver sets it (900 for most), and how far to turn it for
+# full lock in the game. Arcade wheels turn much less, about 200 to 270
+# degrees: a range of 270 steers like one. The same as the rotation turns the
+# game's wheel as far as yours.
+rotation = 900
+range = 900
+
 [force_feedback]
 # 0 turns it off, 1 is the game's full strength.
 strength = 1.0
@@ -174,9 +183,14 @@ struct Bindings {
   float deadzone = 0.0f;
 };
 
+// A wheel's rotation and range, in degrees.
+constexpr float kMinWheelDegrees = 90.0f, kMaxWheelDegrees = 3600.0f;
+
 struct Config {
   Bindings keyboard, gamepad, joystick;
   float steer_speed = 4.0f;
+  float wheel_rotation = 900.0f;  // the wheel's own, lock to lock
+  float wheel_range = 900.0f;     // turned for full lock in the game: no more than wheel_rotation
   float ffb_strength = 1.0f;
   bool rumble = true;
   bool background = false;  // read the controls while the window is in the background
@@ -354,6 +368,11 @@ bool parse_config(std::string_view text, Config* config, std::string* error) {
   // nan and inf are TOML numbers too: they would pass the clamps.
   if (const double v = root["steering"]["speed"].value_or(double{c.steer_speed}); std::isfinite(v))
     c.steer_speed = std::max(0.1f, static_cast<float>(v));
+  if (const double v = root["wheel"]["rotation"].value_or(double{c.wheel_rotation}); std::isfinite(v))
+    c.wheel_rotation = std::clamp(static_cast<float>(v), kMinWheelDegrees, kMaxWheelDegrees);
+  if (const double v = root["wheel"]["range"].value_or(double{c.wheel_range}); std::isfinite(v))
+    c.wheel_range = std::clamp(static_cast<float>(v), kMinWheelDegrees, kMaxWheelDegrees);
+  c.wheel_range = std::min(c.wheel_range, c.wheel_rotation);
   if (const double v = root["force_feedback"]["strength"].value_or(double{c.ffb_strength}); std::isfinite(v))
     c.ffb_strength = std::clamp(static_cast<float>(v), 0.0f, 2.0f);
   c.rumble = root["force_feedback"]["rumble"].value_or(c.rumble);
@@ -445,8 +464,17 @@ std::string config_text(const Config& c) {
   section("keyboard", c.keyboard, false, false);
   section("gamepad", c.gamepad, true, true);
   section("joystick", c.joystick, true, true);
+  // The [wheel] section's comment, from the default file.
+  const std::size_t wheel = defaults.find("[wheel]\n");
+  const std::string_view wheel_comment =
+      defaults.substr(wheel + 8, defaults.find("rotation =", wheel) - (wheel + 8));
+  auto degrees = [&](float v) {
+    std::snprintf(number, sizeof(number), "%.0f", static_cast<double>(v));
+    return std::string(number);
+  };
   out += "[steering]\n# Keys and buttons turn the wheel gradually: full turns per second.\nspeed = " + real(c.steer_speed) +
-         "\n\n[force_feedback]\n# 0 turns it off, 1 is the game's full strength.\nstrength = " + real(c.ffb_strength) +
+         "\n\n[wheel]\n" + std::string(wheel_comment) + "rotation = " + degrees(c.wheel_rotation) +
+         "\nrange = " + degrees(c.wheel_range) + "\n\n[force_feedback]\n# 0 turns it off, 1 is the game's full strength.\nstrength = " + real(c.ffb_strength) +
          "\n# Gamepads rumble on bumps and hits.\nrumble = " + (c.rumble ? "true" : "false") +
          "\n\n[background]\n# Read the controls while the window is in the background too (to drive several\n"
          "# copies of OpenGP at once): gamepads, and the keyboard on Windows.\ninput = " +
@@ -885,7 +913,9 @@ triforce::Controls HostInput::poll() {
         if (c == kSteer) {
           if (!Impl::is_axis(s)) continue;
           if (s.device.empty() && d && !d->gamepad && have_wheel && !d->wheel) continue;
-          const float v = Impl::axis_value(s, d, b.deadzone);
+          float v = Impl::axis_value(s, d, b.deadzone);
+          // Wheels and other controllers: the wheel's range (gamepads' sticks have none).
+          if (d && !d->gamepad) v = wheel_steering(v, m.config.wheel_rotation, m.config.wheel_range);
           if (std::fabs(v) > std::fabs(steer_axis)) steer_axis = v;
         } else {
           if (s.device.empty() && Impl::rests_centred(s, d)) {
@@ -1164,6 +1194,35 @@ void HostInput::set_steer_speed(float speed) {
   speed = std::max(0.1f, speed);
   if (speed == impl_->config.steer_speed) return;
   impl_->config.steer_speed = speed;
+  impl_->dirty = true;
+}
+
+float HostInput::wheel_steering(float axis, float rotation, float range) {
+  if (!(range > 0.0f) || !(range < rotation)) return axis;
+  return std::clamp(axis * (rotation / range), -1.0f, 1.0f);
+}
+
+float HostInput::wheel_rotation() const { return impl_->config.wheel_rotation; }
+void HostInput::set_wheel_rotation(float degrees) {
+  if (!std::isfinite(degrees)) return;
+  degrees = std::clamp(degrees, kMinWheelDegrees, kMaxWheelDegrees);
+  Config& c = impl_->config;
+  if (degrees == c.wheel_rotation) return;
+  // A range as far as the whole rotation stays so (the game's wheel turns as
+  // far as this one); another stays as it is, within the new rotation.
+  const bool whole = c.wheel_range >= c.wheel_rotation;
+  c.wheel_rotation = degrees;
+  c.wheel_range = whole ? degrees : std::min(c.wheel_range, degrees);
+  impl_->dirty = true;
+}
+
+float HostInput::wheel_range() const { return impl_->config.wheel_range; }
+void HostInput::set_wheel_range(float degrees) {
+  if (!std::isfinite(degrees)) return;
+  Config& c = impl_->config;
+  degrees = std::clamp(degrees, kMinWheelDegrees, c.wheel_rotation);
+  if (degrees == c.wheel_range) return;
+  c.wheel_range = degrees;
   impl_->dirty = true;
 }
 

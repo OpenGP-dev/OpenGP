@@ -50,7 +50,7 @@ ask first.
 | Game | The Mario Card you hold; the Time Attack ghost; the Internet Ranking; pausing; brake goes back; Discord; free play |
 | Video | Full screen, window size, aspect ratio, internal resolution, VSync, even frame pacing, graphics API (Windows) |
 | Sound | Volume |
-| Controls | The keys, buttons and axes for each control; steering speed, dead zones, force feedback |
+| Controls | The keys, buttons and axes for each control; steering speed, dead zones, a wheel's rotation and steering range, force feedback |
 | Camera | The webcam (or the test pattern) the game takes your photo with |
 | Linked cabinets | This cabinet's number and the link over the local network |
 | Performance | Live frame times, drops, CPU and GPU usage, audio queue; optional F7 overlay |
@@ -379,6 +379,14 @@ pedals there (their axis numbers differ between wheels). Wheels with force feedb
 cabinet's effects: a centering spring, friction, and pushes from bumps and crashes. Gamepads
 rumble on bumps and crashes. `[force_feedback]` in `controls.toml` sets the strength (0 turns it
 off).
+
+Most wheels turn 900 degrees from lock to lock; an arcade cabinet's turns much less, about 200 to
+270. On the Controls page, under wheels and other controllers, **Wheel rotation** is how far yours
+turns, as its driver sets it, and **Steering range** is how far you turn it for full lock in the
+game. With a 900-degree wheel and a range of 270, turning it 135 degrees either way is full lock,
+as on a cabinet; the rest of the wheel's turn does nothing more. A range as far as the rotation
+(the default) steers with the whole wheel. In `controls.toml` they are `[wheel] rotation` and
+`range`, in degrees (90 to 3600). Gamepads' sticks aren't affected.
 
 A wheel's effects play until the game ends, and OpenGP checks once a second that they still do:
 one that a wheel's driver (or another program using the wheel) stopped is started again, and the
