@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //
 // Unit tests for gekkorecomp's inputs: decomp-toolkit symbol files, the TOML
-// config, DOL parsing and identifier sanitising.
+// config, DOL parsing, identifier sanitising and the address header.
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <doctest.h>
 
@@ -9,6 +9,7 @@
 #include <fstream>
 
 #include "analysis.h"
+#include "codegen.h"
 #include "config.h"
 #include "dol.h"
 #include "symbols.h"
@@ -138,6 +139,62 @@ TEST_CASE("identifier sanitising") {
   CHECK(sanitize_identifier("main", 0x80001000) == "main_80001000");
   CHECK(sanitize_identifier("__ct__Q23foo3BarFv", 0x80002000) == "f_ct_Q23foo3BarFv_80002000");
   CHECK(sanitize_identifier("_Unwind", 0x80002000) == "f_Unwind_80002000");
+  CHECK(sanitize_identifier("errno", 0x80002000) == "errno_80002000");  // a macro
+}
+
+TEST_CASE("address header") {
+  DolBuilder b;
+  const std::vector<u8> blr = {0x4E, 0x80, 0x00, 0x20};
+  std::vector<u8> text;
+  for (int i = 0; i < 3; ++i) text.insert(text.end(), blr.begin(), blr.end());
+  b.add_text(0x80003100, text);
+  b.add_data(0x80200000, std::vector<u8>(0x80));
+  b.set_entry(0x80003100);
+  Dol dol;
+  std::string err;
+  REQUIRE_MESSAGE(dol.parse(b.build(), &err), err);
+
+  SymbolFile symbols;
+  REQUIRE_MESSAGE(symbols.parse(
+                      "OSReport = .text:0x80003100; // type:function size:0x4\n"
+                      "Update__5clFooFv = .text:0x80003104; // type:function size:0x4\n"
+                      "g_dup = .text:0x80003108; // type:function size:0x4\n"
+                      "g_playerData = .data:0x80200000; // type:object size:0x10\n"
+                      "lbl_80200010 = .data:0x80200010; // type:object size:0x4\n"
+                      "lbl_80200014 = .data:0x80200018; // type:object size:0x4\n"
+                      "jumptable_80200020 = .data:0x80200020; // type:object size:0x8\n"
+                      "@123 = .data:0x80200028; // type:object size:0x4 scope:local\n"
+                      "@etb_80200030 = .data:0x80200030; // type:object size:0x8 hidden\n"
+                      "errno = .data:0x80200040; // type:object size:0x4\n"
+                      "g_dup = .data:0x80200050; // type:object size:0x4\n"
+                      "__vt__5clFoo = .data:0x80200060; // type:object size:0xC\n"
+                      "gLabel = .data:0x80200070; // type:label\n",
+                      &err),
+                  err);
+  Config config;
+  Program program;
+  REQUIRE_MESSAGE(program.build(dol, &symbols, config, &err), err);
+  const std::string h = addresses_header(program);
+  auto has = [&](const std::string& name, const std::string& value) {
+    return h.find("constexpr std::uint32_t " + name + " = " + value + ";\n") != std::string::npos;
+  };
+  CHECK(h.find("namespace guest::addr {") != std::string::npos);
+  // Functions, named as in the generated code.
+  CHECK(has("OSReport", "0x80003100u"));
+  CHECK(has("Update_5clFooFv_80003104", "0x80003104u"));
+  CHECK(has("g_dup", "0x80003108u"));
+  // Data with names of its own.
+  CHECK(has("g_playerData", "0x80200000u"));
+  CHECK(has("lbl_80200014", "0x80200018u"));  // not at the address it names
+  CHECK(has("errno_80200040", "0x80200040u"));
+  CHECK(has("g_dup_80200050", "0x80200050u"));  // a function has the name
+  CHECK(has("f_vt_5clFoo_80200060", "0x80200060u"));
+  // Placeholders and labels are left out.
+  CHECK(h.find("lbl_80200010") == std::string::npos);
+  CHECK(h.find("jumptable_") == std::string::npos);
+  CHECK(h.find("_123") == std::string::npos);
+  CHECK(h.find("etb") == std::string::npos);
+  CHECK(h.find("gLabel") == std::string::npos);
 }
 
 TEST_CASE("address classification") {
