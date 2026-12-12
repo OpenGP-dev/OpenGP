@@ -1,12 +1,13 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //
-// The Internet Ranking: the Ranking Password a game shows after a Time Attack
-// run (GP 2: "Internet ranking password", 25 characters, only with a Mario
-// Card in the reader, since it carries the card's name), handed to the
-// launcher, which sends it to the online services (runtime/online/client.h).
+// The Internet Ranking: the Ranking Password a game makes after a Time Attack
+// run with a Mario Card in the reader, since it carries the card's name (GP 2
+// shows its 25 characters as "Internet ranking password"; GP 1 prints its 24
+// on the card), handed to the launcher, which sends it to the online services
+// (runtime/online/client.h).
 //
 // The game's hook (patches.cpp) calls on_password() when the result screen
-// has made a password. GP 1's isn't hooked yet: its board is "".
+// has made a password.
 #pragma once
 
 #include <functional>
@@ -16,8 +17,8 @@
 
 namespace ranking {
 
-// The game's rankings on the server ("gp2"), or "" if OpenGP doesn't hear its
-// passwords.
+// The game's rankings on the server ("gp2", "gp1"), or "" if OpenGP doesn't
+// hear its passwords.
 const char* board();
 
 // A course's name from its number on the server, (cup - 1) * 2 + which of the

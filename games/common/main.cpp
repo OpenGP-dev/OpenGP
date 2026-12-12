@@ -37,6 +37,7 @@ int main(int argc, char** argv) {
   game.ranking_board = ranking::board();
   game.ranking_course_name = ranking::course_name;
   game.set_ranking_password = ranking::set;
-  if (std::strcmp(OPENGP_GAME_ID, "GGPE02") == 0) game.set_ghosts = ghosts::set;  // GP 2's Time Attack
+  game.set_ghosts = ghosts::set;  // Time Attack's ghosts
+  game.ghost_engine = std::strcmp(OPENGP_GAME_ID, "GGPE01") == 0 ? ghosts::kGp1.engine_name : ghosts::kGp2.engine_name;
   return app::run(game, argc, argv);
 }

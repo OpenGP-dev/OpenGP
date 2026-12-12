@@ -2,8 +2,9 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Prepare the game files OpenGP builds from.
 
-For each disc image (default: every *.iso / *.gcm in ISO/ and private/), this
-reads the game ID, extracts sys/main.dol into orig/<ID>/sys/main.dol, and
+For each disc image (default: every *.iso / *.gcm / *.chd in ISO/ and
+private/; a CHD made with chdman createdvd), this reads the game ID, extracts
+sys/main.dol into orig/<ID>/sys/main.dol, and
 checks its SHA-1 against the supported revisions. An image whose header has a
 placeholder ID (some converted dumps say "RELSAB") is identified by its
 main.dol. Only a main.dol of a supported revision is written. Then it
@@ -30,6 +31,9 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import chd  # noqa: E402  (tools/chd.py)
+
 ROOT = Path(__file__).resolve().parent.parent
 DTK_VERSION = "v1.8.4"
 # SHA-256 of each decomp-toolkit DTK_VERSION release asset (from the release's digests).
@@ -47,6 +51,13 @@ GAMES = {
     "GGPE01": ("Mario Kart Arcade GP (USA)", "0e84df7cac27eab7d6dbb1892933ae3bf762f742"),
     "GGPE02": ("Mario Kart Arcade GP 2 (USA)", "2969c177219dda71ad36b41575bede7ad4637f96"),
 }
+# Each release's main.dol names it in text starting with a tag: game ID ->
+# (tag, the supported release, the day it was built). As in games/*/game.toml.
+RELEASES = {
+    "GGPE01": (b"MKA3", "MKA3B8", "2006-02-08"),
+    "GGPE02": (b"MK2100-4-NA-", "MK2100-4-NA-MPR0-A36", "2007-02-06"),
+}
+MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
 
 GC_MAGIC = 0xC2339F3D
 MAX_DOL = 16 << 20  # the games' main.dol is a few MiB; the GameCube has 24 MiB of RAM
@@ -139,38 +150,110 @@ def ensure_dtk() -> bool:
         return False
 
 
-def read_game_id(image: Path) -> str | None:
-    with image.open("rb") as f:
-        header = f.read(0x20)
+class Disc:
+    """A disc image, plain or a CHD, read by offset."""
+
+    def __init__(self, image: Path) -> None:
+        if chd.is_chd(image):
+            try:
+                self.chd: chd.Chd | None = chd.Chd(image)
+            except chd.ChdError as e:
+                raise BadImage(str(e)) from None
+            self.size = self.chd.size
+        else:
+            self.chd = None
+            self.file = image.open("rb")
+            self.size = image.stat().st_size
+
+    def read(self, offset: int, size: int) -> bytes:
+        if self.chd:
+            try:
+                return self.chd.read(offset, size)
+            except chd.ChdError as e:
+                raise BadImage(str(e)) from None
+        self.file.seek(offset)
+        return self.file.read(size)
+
+    def close(self) -> None:
+        if self.chd:
+            self.chd.close()
+        else:
+            self.file.close()
+
+
+def read_game_id(disc: Disc) -> str | None:
+    header = disc.read(0, 0x20)
     if len(header) < 0x20 or struct.unpack(">I", header[0x1C:0x20])[0] != GC_MAGIC:
         return None
     return header[:6].decode("ascii", errors="replace")
 
 
-def read_dol(image: Path) -> bytes:
+def read_dol(disc: Disc) -> bytes:
     """The executable (sys/main.dol): its offset is in the disc header, its size
     follows from its section table. Checked against the image's size."""
-    size = image.stat().st_size
-    with image.open("rb") as f:
-        f.seek(0x420)
-        raw = f.read(4)
-        if len(raw) < 4:
-            raise BadImage("truncated: no disc header")
-        dol = struct.unpack(">I", raw)[0]
-        if dol + 0x100 > size:
-            raise BadImage("damaged: the executable's offset is past the end of the image")
-        f.seek(dol)
-        header = f.read(0x100)
-        offsets = struct.unpack(">18I", header[0:72])
-        sizes = struct.unpack(">18I", header[144:216])
-        end = max([0x100] + [o + s for o, s in zip(offsets, sizes) if s])
-        if end > MAX_DOL or dol + end > size:
-            raise BadImage("truncated or damaged: the executable's sections run past the end of the image")
-        f.seek(dol)
-        data = f.read(end)
+    raw = disc.read(0x420, 4)
+    if len(raw) < 4:
+        raise BadImage("truncated: no disc header")
+    dol = struct.unpack(">I", raw)[0]
+    if dol + 0x100 > disc.size:
+        raise BadImage("damaged: the executable's offset is past the end of the image")
+    header = disc.read(dol, 0x100)
+    offsets = struct.unpack(">18I", header[0:72])
+    sizes = struct.unpack(">18I", header[144:216])
+    end = max([0x100] + [o + s for o, s in zip(offsets, sizes) if s])
+    if end > MAX_DOL or dol + end > disc.size:
+        raise BadImage("truncated or damaged: the executable's sections run past the end of the image")
+    data = disc.read(dol, end)
     if len(data) != end:
         raise BadImage("truncated: the executable is cut short")
     return data
+
+
+def text_at(dol: bytes, start: bytes) -> str:
+    """The printable text in the executable that starts with `start` ("" if none)."""
+    at = dol.find(start)
+    if at < 0:
+        return ""
+    end = at
+    while end < len(dol) and end - at < 64 and 0x20 <= dol[end] < 0x7F:
+        end += 1
+    return dol[at:end].decode("ascii")
+
+
+def identify_release(dol: bytes) -> tuple[str | None, str, str]:
+    """The game an executable is a release of (by its release tag; None if
+    neither), the release's name, and the day it was built ("YYYY-MM-DD", from
+    its "BUILD Feb  6 2007 : 08:25:20"; "" if it doesn't say)."""
+    for game_id, (tag, _, _) in RELEASES.items():
+        name = text_at(dol, tag)
+        if name:
+            break
+    else:
+        return None, "", ""
+    built = ""
+    words = text_at(dol, b"BUILD ").split()
+    if len(words) >= 4 and words[1] in MONTHS and words[2].isdigit() and words[3].isdigit():
+        built = f"{words[3]}-{MONTHS.index(words[1]) + 1:02d}-{int(words[2]):02d}"
+    return game_id, name, built
+
+
+def describe_release(game_id: str, dol: bytes) -> str:
+    """Which release of the game an executable that isn't the supported one is,
+    when it was built, the release OpenGP supports, and the SHA-1s."""
+    _, name, built = identify_release(dol)
+    supported_name, supported_built = RELEASES[game_id][1:]
+    title, expected = GAMES[game_id]
+    what = title.removesuffix(" (USA)")
+    if name:
+        what += f" release {name}"
+    if built:
+        what += f" (built {built})"
+    if name and name == supported_name and built == supported_built:
+        what += ", but its main.dol has been changed or is damaged: its SHA-1"
+    else:
+        what += f"{',' if name else ', but'} not the release OpenGP supports ({supported_name}, built {supported_built})"
+        what += ": its main.dol's SHA-1"
+    return f"{what} is {hashlib.sha1(dol).hexdigest()}, not {expected}"
 
 
 def find_images() -> list[Path]:
@@ -178,7 +261,7 @@ def find_images() -> list[Path]:
     for folder in ("ISO", "private"):
         d = ROOT / folder
         if d.is_dir():
-            images += sorted(p for p in d.rglob("*") if p.suffix.lower() in (".iso", ".gcm"))
+            images += sorted(p for p in d.rglob("*") if p.suffix.lower() in (".iso", ".gcm", ".chd"))
     return images
 
 
@@ -208,25 +291,37 @@ def main(argv: list[str]) -> int:
         return 1
     extracted, problems = 0, 0
     for image in images:
+        disc = None
         try:
-            game_id = read_game_id(image)
+            disc = Disc(image)
+            game_id = read_game_id(disc)
             if game_id is None:
                 print(f"{image.name}: not a GameCube/Triforce disc image, skipped")
                 problems += named
                 continue
-            dol = read_dol(image)
+            dol = read_dol(disc)
         except (OSError, BadImage, struct.error) as e:
             print(f"{image.name}: cannot be read ({e}), skipped")
             problems += 1
             continue
+        finally:
+            if disc:
+                disc.close()
         actual = hashlib.sha1(dol).hexdigest()
         name, expected = GAMES.get(game_id, (None, None))
         if name is None:
             # Some converted dumps have a placeholder header ("RELSAB"): go by
-            # the executable instead.
+            # the executable instead, and name another release of a game.
             found = [gid for gid, (_, sha) in GAMES.items() if sha == actual]
+            release_of = identify_release(dol)[0]
+            if not found and release_of:
+                print(f"{image.name}: {describe_release(release_of, dol)}. This release is not supported "
+                      f"yet; skipped")
+                problems += 1
+                continue
             if not found:
-                print(f"{image.name}: {game_id} is not a supported game, skipped")
+                print(f"{image.name}: {game_id} is not a supported game (its main.dol's SHA-1 is {actual}), "
+                      f"skipped")
                 problems += named
                 continue
             print(f"{image.name}: its header says {game_id}, but it holds {found[0]}'s main.dol")
@@ -234,8 +329,8 @@ def main(argv: list[str]) -> int:
             name, expected = GAMES[game_id]
         if actual != expected:
             problems += 1
-            print(f"{name} [{game_id}]: main.dol SHA-1 {actual} does not match the supported revision "
-                  f"({expected}). This revision is not supported yet; orig/{game_id}/ is left as it is.")
+            print(f"{image.name}: {describe_release(game_id, dol)}. This release is not supported yet; "
+                  f"orig/{game_id}/ is left as it is.")
             continue
         try:
             how = write_dol(game_id, dol)

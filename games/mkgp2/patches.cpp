@@ -187,6 +187,7 @@ PPC_FUNC(fn_8018AD04) {
 // (PlayStats_IncTaBestRecord, returning to 800A30F0).
 namespace {
 constexpr ghosts::Layout kGhosts{
+    .game = ghosts::kGp2,
     .cup = 0x806CED68u,
     .long_layout = 0x806D0EC8u,
     .reverse = 0x806D0ED0u,

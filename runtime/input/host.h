@@ -98,6 +98,19 @@ class HostInput {
   void set_steer_speed(float speed);
   float deadzone(DeviceKind kind) const;
   void set_deadzone(DeviceKind kind, float deadzone);
+  // Steering wheels (the joystick bindings' steering): the wheel's rotation
+  // from lock to lock, in degrees, as its driver sets it, and how far it is
+  // turned for full lock in the game (no more than its rotation). A range of
+  // 270 on a 900-degree wheel steers like an arcade cabinet's.
+  float wheel_rotation() const;
+  // A range as far as the whole rotation stays so; another stays as it is,
+  // within the new rotation.
+  void set_wheel_rotation(float degrees);
+  float wheel_range() const;
+  void set_wheel_range(float degrees);
+  // A wheel's steering axis (-1..1 over its whole rotation) as the game gets
+  // it: full lock once the wheel has turned `range` of its `rotation`.
+  static float wheel_steering(float axis, float rotation, float range);
   // Reads the controls while the window is in the background too, so that
   // several OpenGPs on one computer can be driven at once: gamepads
   // everywhere, the keyboard on Windows.

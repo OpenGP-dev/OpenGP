@@ -3,10 +3,12 @@
 #include "installer.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
-#include <chrono>
+#include <iterator>
+#include <string_view>
 #include <thread>
 
 #if defined(__linux__) && __has_include(<gnu/libc-version.h>)
@@ -200,7 +202,54 @@ std::string system_tool(const char* name) {
 std::string system_tool(const char* name) { return name; }
 #endif
 
+// The text in `dol` that starts with `start` and runs to the next byte that
+// isn't printable ASCII (at most 64 characters); "" if there is none.
+std::string text_at(const std::vector<std::uint8_t>& dol, std::string_view start) {
+  if (start.empty()) return {};
+  const auto at = std::search(dol.begin(), dol.end(), start.begin(), start.end());
+  std::string text;
+  for (auto it = at; it != dol.end() && *it >= 0x20 && *it < 0x7F && text.size() < 64; ++it)
+    text += static_cast<char>(*it);
+  return text;
+}
+
+// The day the executable was built, "YYYY-MM-DD", from the text the games
+// carry for it: "BUILD Feb  6 2007 : 08:25:20" (the compiler's __DATE__).
+std::string build_date(const std::vector<std::uint8_t>& dol) {
+  const std::string text = text_at(dol, "BUILD ");
+  static const char* const months[] = {"Jan", "Feb", "Mar", "Apr", "May", "Jun",
+                                       "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"};
+  // "BUILD Mmm dd yyyy": the day is padded with a space.
+  if (text.size() < 17) return {};
+  const std::string month = text.substr(6, 3);
+  const auto m = std::find_if(std::begin(months), std::end(months), [&](const char* n) { return month == n; });
+  const char d1 = text[10] == ' ' ? '0' : text[10], d2 = text[11];
+  const std::string year = text.substr(13, 4);
+  auto digit = [](char c) { return c >= '0' && c <= '9'; };
+  if (m == std::end(months) || text[9] != ' ' || !digit(d1) || !digit(d2) || text[12] != ' ' ||
+      !std::all_of(year.begin(), year.end(), digit))
+    return {};
+  const int month_number = static_cast<int>(m - std::begin(months)) + 1;
+  return year + "-" + (month_number < 10 ? "0" : "") + std::to_string(month_number) + "-" + d1 + d2;
+}
+
 }  // namespace
+
+bool read_game(const fs::path& dir, GameInfo* game, std::string* error) {
+  toml::table m;
+  if (!parse_file(dir / "game.toml", &m, error)) return false;
+  GameInfo g;
+  g.dir = dir;
+  g.id = m["id"].value_or(std::string());
+  g.title = m["title"].value_or(std::string());
+  g.dol_sha1 = m["dol_sha1"].value_or(std::string());
+  g.executable = m["executable"].value_or(std::string());
+  g.release_tag = m["release_tag"].value_or(std::string());
+  g.release = m["release"].value_or(std::string());
+  g.built = m["built"].value_or(std::string());
+  *game = std::move(g);
+  return true;
+}
 
 bool load_package(const fs::path& home, Package* package, std::string* error) {
   Package p;
@@ -240,13 +289,7 @@ bool load_package(const fs::path& home, Package* package, std::string* error) {
   }
   for (const std::string& dir : strings(t["games"].node())) {
     GameInfo g;
-    g.dir = p.sdk / "games" / dir;
-    toml::table m;
-    if (!parse_file(g.dir / "game.toml", &m, error)) return false;
-    g.id = m["id"].value_or(std::string());
-    g.title = m["title"].value_or(std::string());
-    g.dol_sha1 = m["dol_sha1"].value_or(std::string());
-    g.executable = m["executable"].value_or(std::string());
+    if (!read_game(p.sdk / "games" / dir, &g, error)) return false;
     p.games.push_back(std::move(g));
   }
   if (p.games.empty()) {
@@ -452,6 +495,48 @@ std::string not_a_package_message(const std::string& error) {
          "Windows, right-click the zip and choose Extract All), then run OpenGP from the folder it makes.";
 }
 
+Release identify_release(const Package& package, const std::vector<std::uint8_t>& dol) {
+  Release r;
+  for (const GameInfo& g : package.games) {
+    std::string name = text_at(dol, g.release_tag);
+    if (name.empty()) continue;
+    r.game = &g;
+    r.name = std::move(name);
+    r.built = build_date(dol);
+    break;
+  }
+  return r;
+}
+
+std::string other_release(const Package& package, const std::string& game_id, const std::vector<std::uint8_t>& dol) {
+  const std::string sha1 = dol.empty() ? std::string() : disc::to_hex(disc::sha1(dol.data(), dol.size()));
+  const Release r = identify_release(package, dol);
+  const GameInfo* g = r.game;
+  if (!g)
+    for (const GameInfo& candidate : package.games)
+      if (candidate.id == game_id) g = &candidate;
+  if (!g) {
+    // Another game, or a placeholder header ("RELSAB") around another game's executable.
+    std::string why = "its game is " + game_id + ", not one OpenGP supports";
+    for (std::size_t i = 0; i < package.games.size(); ++i)
+      why += (i == 0 ? " (" : i + 1 < package.games.size() ? ", " : " or ") + package.games[i].title + ", " +
+             package.games[i].id + (i + 1 == package.games.size() ? ")" : "");
+    if (!sha1.empty()) why += "; its main.dol's SHA-1 is " + sha1;
+    return why;
+  }
+  std::string why = g->title;
+  if (!r.name.empty()) why += " release " + r.name;
+  if (!r.built.empty()) why += " (built " + r.built + ")";
+  if (sha1.empty()) return why + ", but its main.dol cannot be read";
+  const std::string supported =
+      g->release + (g->built.empty() ? "" : (g->release.empty() ? "built " : ", built ") + g->built);
+  if (!r.name.empty() && r.name == g->release && r.built == g->built)  // the release, with another SHA-1
+    return why + ", but its main.dol has been changed or is damaged: its SHA-1 is " + sha1 + ", not " + g->dol_sha1;
+  return why + (r.name.empty() ? ", but" : ",") + " not the release OpenGP supports" +
+         (supported.empty() ? "" : " (" + supported + ")") + ": its main.dol's SHA-1 is " + sha1 + ", not " +
+         g->dol_sha1;
+}
+
 std::string why_not_supported(const Package& package, const std::string& image) {
   std::error_code ec;
   const fs::path path = os::utf8_path(image);
@@ -461,11 +546,15 @@ std::string why_not_supported(const Package& package, const std::string& image) 
   if (ext == ".rvz" || ext == ".gcz" || ext == ".wia" || ext == ".ciso" || ext == ".wbfs")
     return "a compressed image; convert it to .iso with Dolphin (see ISO/README.txt)";
   disc::Image img;
-  if (!img.open(image, nullptr)) return "not a GameCube or Triforce disc image; skipped";
-  std::string supported;
-  for (const GameInfo& g : package.games) supported += (supported.empty() ? "" : " or ") + g.id;
-  return "its game is " + img.game_id() + ", not a supported release (OpenGP needs " + supported +
-         ", the USA releases); skipped";
+  std::string err;
+  if (!img.open(image, &err)) {
+    // A CHD says what is wrong with it: a CD's, or one that needs its parent.
+    if (ext == ".chd" && err.rfind(image + ": ", 0) == 0) return err.substr(image.size() + 2) + "; skipped";
+    return "not a GameCube or Triforce disc image; skipped";
+  }
+  std::vector<std::uint8_t> dol;
+  if (!img.read_dol(&dol)) dol.clear();
+  return other_release(package, img.game_id(), dol) + "; skipped";
 }
 
 std::vector<std::pair<const GameInfo*, std::string>> find_images(const Package& package,
@@ -506,7 +595,7 @@ std::vector<std::pair<const GameInfo*, std::string>> find_images(const Package& 
       const std::string image = utf8(it->path());
       const std::string name = utf8(it->path().filename());
       const bool compressed = ext == ".rvz" || ext == ".gcz" || ext == ".wia" || ext == ".ciso" || ext == ".wbfs";
-      if (ext != ".iso" && ext != ".gcm" && !compressed) continue;
+      if (ext != ".iso" && ext != ".gcm" && ext != ".chd" && !compressed) continue;
       if (const GameInfo* g = identify_image(package, image)) {
         if (!have(g)) found.emplace_back(g, image);
       } else {
@@ -547,9 +636,7 @@ bool install_game(const Package& package, const GameInfo& game, const std::strin
   std::vector<gekko::u8> dol;
   if (!img.read_dol(&dol)) return fail(image + ": cannot read its main.dol");
   const std::string sha1 = disc::to_hex(disc::sha1(dol.data(), dol.size()));
-  if (sha1 != game.dol_sha1)
-    return fail(image + ": its main.dol (SHA-1 " + sha1 + ") is not the supported release of " + game.title +
-                " (SHA-1 " + game.dol_sha1 + ")");
+  if (sha1 != game.dol_sha1) return fail(image + ": " + other_release(package, img.game_id(), dol));
   if (img.game_id() != game.id)
     report.line("Its header says " + img.game_id() + ", but it holds " + game.id + "'s executable: fine.");
   const fs::path dol_path = work / "main.dol";

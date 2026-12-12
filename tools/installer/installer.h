@@ -22,6 +22,7 @@
 #pragma once
 
 #include <atomic>
+#include <cstdint>
 #include <filesystem>
 #include <functional>
 #include <string>
@@ -34,7 +35,14 @@ namespace fs = std::filesystem;
 struct GameInfo {
   fs::path dir;  // sdk/games/<game>
   std::string id, title, dol_sha1, executable;
+  // Each release's main.dol names it in text that starts with release_tag
+  // ("MK2100-4-NA-"); the supported release is `release` ("MK2100-4-NA-MPR0-A36"),
+  // built on `built` ("2007-02-06"). Empty in a package from before 1.1.1.
+  std::string release_tag, release, built;
 };
+
+// A game's game.toml, from its folder `dir`.
+bool read_game(const fs::path& dir, GameInfo* game, std::string* error);
 
 struct Package {
   fs::path home;  // the package's folder
@@ -96,9 +104,29 @@ std::vector<std::pair<const GameInfo*, std::string>> find_images(const Package& 
                                                                    const Reporter& report);
 
 // Why `image` is not one of the package's games, for the player: no such
-// file, a compressed image (with how to convert it), not a disc image, or
-// another game or region (naming the IDs needed).
+// file, a compressed image (with how to convert it), not a disc image, another
+// release of a game (see other_release), or another game or region (naming the
+// games needed). Ends "; skipped".
 std::string why_not_supported(const Package& package, const std::string& image);
+
+// What a main.dol says it is: the package's game it is a release of (by the
+// game's release_tag; null if none), the release's name and the day it was
+// built ("YYYY-MM-DD"), each "" where it doesn't say.
+struct Release {
+  const GameInfo* game = nullptr;
+  std::string name, built;
+};
+Release identify_release(const Package& package, const std::vector<std::uint8_t>& dol);
+
+// Why an image with this header ID and main.dol (empty if it can't be read)
+// can't be built, for the player, when it isn't the supported release of a
+// game: which game and release it holds and when it was built, the release
+// OpenGP supports, and the SHA-1s. For example "Mario Kart Arcade GP 2 release
+// MK2100-4-NA-MPR0-B00 (built 2007-08-20), not the release OpenGP supports
+// (MK2100-4-NA-MPR0-A36, built 2007-02-06): its main.dol's SHA-1 is 5c5b...,
+// not 2969...". Another game: "its game is GTST01, not one OpenGP supports
+// (...)".
+std::string other_release(const Package& package, const std::string& game_id, const std::vector<std::uint8_t>& dol);
 
 // Whether the package folder `home` can be written to (the games, their
 // compiler, the build and the saves all go there): false with the message to

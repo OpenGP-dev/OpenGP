@@ -452,23 +452,27 @@ bool row_slider(const Row& row, float* value, float min, float max, float step, 
     const ImRect hit(track.Min - ImVec2(handle, px(12)), track.Max + ImVec2(handle, px(12)));
     const float before = *value;
     // Dragging: a press that began over the track.
-    if (f.held && hit.Contains(g.IO.MouseClickedPos[0])) {
+    const bool dragged = f.held && hit.Contains(g.IO.MouseClickedPos[0]);
+    if (dragged) {
       const float t = std::clamp((g.IO.MousePos.x - track.Min.x) / track_w, 0.0f, 1.0f);
       *value = min + t * (max - min);
     }
     if (f.keys.left) *value -= step;
     if (f.keys.right) *value += step;
-    if (step > 0) *value = std::round(*value / step) * step;
-    *value = std::clamp(*value, min, max);
+    // Only a value the player moves snaps to a step and the ends: one from the
+    // file between steps (a wheel's 905 degrees) stays as it is until then.
+    if (dragged || f.keys.left || f.keys.right) {
+      if (step > 0) *value = std::round(*value / step) * step;
+      *value = std::clamp(*value, min, max);
+    }
     changed = *value != before;
 
     ImDrawList* dl = ImGui::GetWindowDrawList();
-    const float t = (max > min) ? (*value - min) / (max - min) : 0.0f;
+    const float t = (max > min) ? std::clamp((*value - min) / (max - min), 0.0f, 1.0f) : 0.0f;
     dl->AddRectFilled(track.Min, track.Max, col(theme::kLine), px(2));
     dl->AddRectFilled(track.Min, ImVec2(track.Min.x + t * track_w, track.Max.y), col(theme::kBlue), px(2));
     const ImVec2 c(std::round(track.Min.x + t * track_w), track.GetCenter().y);
-    const bool dragging = f.held && hit.Contains(g.IO.MouseClickedPos[0]);
-    dl->AddCircleFilled(c, handle, col(dragging ? theme::kChalk : theme::kHandle));
+    dl->AddCircleFilled(c, handle, col(dragged ? theme::kChalk : theme::kHandle));
     if (f.focus) dl->AddCircle(c, handle + px(1), col(theme::kBlue), 0, px(2));
     char buf[32];
     std::snprintf(buf, sizeof(buf), format, static_cast<double>(*value));

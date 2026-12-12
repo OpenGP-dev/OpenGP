@@ -28,10 +28,9 @@ using gekko::u32;
 //   18 course  19 flags (1: reverse)  20 engine  21 character  22 kart  23 0
 //   24 time in ms (u32)  28 frames (u32)
 constexpr char kMagic[8] = {'O', 'G', 'P', 'G', 'H', 'O', 'S', 'T'};
-constexpr char kGame[6] = {'G', 'G', 'P', 'E', '0', '2'};
 constexpr u16 kVersion = 1;
 constexpr std::size_t kHeaderSize = 32;
-constexpr int kCourses = 16, kCharacters = 13;
+constexpr std::size_t kIdSize = 6;
 
 void put16(u8* p, u16 v) {
   p[0] = static_cast<u8>(v);
@@ -62,7 +61,8 @@ constexpr const char* kKindNames[] = {"none", "staff", "your best"};
 // This Time Attack.
 struct State {
   app::GhostSetup setup;
-  bool active = false;  // a 150cc Time Attack
+  GameInfo game = kGp2;
+  bool active = false;  // a Time Attack at the class with staff ghosts
   int course = 0;
   bool reverse = false;
   u32 index = 0;  // the course's index on the card: (cup - 1) * 4 + reverse * 2 + long
@@ -87,15 +87,15 @@ State g;
 
 bool load_for_course(const std::filesystem::path& dir, Run* run) {
   if (dir.empty()) return false;
-  const std::filesystem::path path = dir / file_name(g.course, g.reverse, k150cc);
+  const std::filesystem::path path = dir / file_name(g.game, g.course, g.reverse);
   std::error_code ec;
   if (!std::filesystem::exists(path, ec)) return false;
   std::string error;
-  if (!read(path, run, &error)) {
+  if (!read(g.game, path, run, &error)) {
     std::fprintf(stderr, "[opengp] ghost %s: %s\n", os::utf8(path).c_str(), error.c_str());
     return false;
   }
-  if (run->course != g.course || run->reverse != g.reverse || run->engine != k150cc) {
+  if (run->course != g.course || run->reverse != g.reverse || run->engine != g.game.engine) {
     std::fprintf(stderr, "[opengp] ghost %s: for another course\n", os::utf8(path).c_str());
     return false;
   }
@@ -113,18 +113,18 @@ void keep_if_best() {
   Run run;
   run.course = g.course;
   run.reverse = g.reverse;
-  run.engine = k150cc;
+  run.engine = g.game.engine;
   run.character = g.character;
   run.kart = g.kart;
   run.time_ms = g.time_ms;
   run.frames = std::move(g.frames);
   g.frames.clear();
-  const std::filesystem::path path = g.setup.own / file_name(run.course, run.reverse, run.engine);
+  const std::filesystem::path path = g.setup.own / file_name(g.game, run.course, run.reverse);
   Run best;
   std::error_code ec;
-  if (std::filesystem::exists(path, ec) && read(path, &best, nullptr) && best.time_ms <= run.time_ms) return;
+  if (std::filesystem::exists(path, ec) && read(g.game, path, &best, nullptr) && best.time_ms <= run.time_ms) return;
   std::string error;
-  if (!write(path, run, &error)) {
+  if (!write(g.game, path, run, &error)) {
     notify("Couldn't save your ghost: " + error);
     return;
   }
@@ -133,15 +133,15 @@ void keep_if_best() {
 
 }  // namespace
 
-std::string file_name(int course, bool reverse, int engine) {
-  if (course < 0 || course >= kCourses || engine < 1 || engine > 2) return {};
+std::string file_name(const GameInfo& game, int course, bool reverse) {
+  if (course < 0 || course >= game.courses) return {};
   std::string name = game_status::kCupNames[static_cast<std::size_t>(course / 2)].courses[course % 2].image;
   if (name.rfind("course_", 0) == 0) name.erase(0, 7);
   if (reverse) name += "_reverse";
-  return name + (engine == 2 ? "_150cc.ghost" : "_100cc.ghost");
+  return name + "_" + game.engine_name + ".ghost";
 }
 
-bool read(const std::filesystem::path& path, Run* run, std::string* error) {
+bool read(const GameInfo& game, const std::filesystem::path& path, Run* run, std::string* error) {
   auto fail = [&](const char* why) {
     if (error) *error = why;
     return false;
@@ -157,7 +157,7 @@ bool read(const std::filesystem::path& path, Run* run, std::string* error) {
   if (data.size() < kHeaderSize || std::memcmp(data.data(), kMagic, sizeof kMagic) != 0) return fail("not a ghost");
   const u8* h = data.data();
   if (get16(h + 8) != kVersion || get16(h + 10) != kHeaderSize) return fail("from another version of OpenGP");
-  if (std::memcmp(h + 12, kGame, sizeof kGame) != 0) return fail("for another game");
+  if (std::memcmp(h + 12, game.id, kIdSize) != 0) return fail("for another game");
   Run r;
   r.course = h[18];
   r.reverse = (h[19] & 1) != 0;
@@ -166,7 +166,7 @@ bool read(const std::filesystem::path& path, Run* run, std::string* error) {
   r.kart = h[22];
   r.time_ms = get32(h + 24);
   const u32 count = get32(h + 28);
-  if (r.course >= kCourses || r.engine < 1 || r.engine > 2 || r.character >= kCharacters || r.kart > 3 ||
+  if (r.course >= game.courses || r.engine > 2 || r.character >= game.characters || r.kart > 3 ||
       r.time_ms == 0 || count == 0 || count > kMaxFrames)
     return fail("damaged");
   if (data.size() != kHeaderSize + std::size_t{count} * kFrameSize) return fail("cut short");
@@ -175,13 +175,13 @@ bool read(const std::filesystem::path& path, Run* run, std::string* error) {
   return true;
 }
 
-bool write(const std::filesystem::path& path, const Run& run, std::string* error) {
+bool write(const GameInfo& game, const std::filesystem::path& path, const Run& run, std::string* error) {
   std::vector<u8> data(kHeaderSize + run.frames.size());
   u8* h = data.data();
   std::memcpy(h, kMagic, sizeof kMagic);
   put16(h + 8, kVersion);
   put16(h + 10, kHeaderSize);
-  std::memcpy(h + 12, kGame, sizeof kGame);
+  std::memcpy(h + 12, game.id, kIdSize);
   h[18] = static_cast<u8>(run.course);
   h[19] = run.reverse ? 1 : 0;
   h[20] = static_cast<u8>(run.engine);
@@ -208,8 +208,10 @@ void before_init(u8* base, const Layout& l) {
   g.ghost = {};
   g.coins = 0;
   g.time_ms = 0;
+  g.game = l.game;
   const u32 cup = word(base, l.cup);
-  if (word(base, l.engine) != static_cast<u32>(k150cc) || cup < 1 || cup > game_status::kCupNames.size()) return;
+  if (word(base, l.engine) != static_cast<u32>(l.game.engine) || cup < 1 || cup > static_cast<u32>(l.game.courses / 2))
+    return;
   const u32 second = word(base, l.long_layout) ? 1 : 0;
   g.reverse = word(base, l.reverse) != 0;
   g.course = static_cast<int>((cup - 1) * 2 + second);

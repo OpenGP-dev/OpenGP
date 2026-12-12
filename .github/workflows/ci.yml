@@ -22,9 +22,10 @@ concurrency:
 # turned off because ccache can't cache what uses them.
 #
 # ccache-action downloads ccache from its GitHub release without retrying, and
-# that download sometimes gets an error page instead of the archive. So each job
-# runs the action a second time, 15 seconds later, if the first try fails. The
-# YAML anchor gives both tries the same inputs. A second failure fails the job.
+# that download sometimes gets an error page instead of the archive. So the
+# Linux and macOS jobs run the action a second time, 15 seconds later, if the
+# first try fails. The YAML anchor gives both tries the same inputs. A second
+# failure fails the job. Windows installs ccache itself (see its job).
 env:
   CMAKE_C_COMPILER_LAUNCHER: ccache
   CMAKE_CXX_COMPILER_LAUNCHER: ccache
@@ -126,18 +127,27 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
-      - id: ccache
-        uses: hendrikmuhs/ccache-action@e91f31892a1d1b8c44424b1a94c0b7f52d337168  # v1.2.26
-        continue-on-error: true
-        with: &ccache-windows
+      # ccache-action unpacks ccache on Windows with unzip, and Git for Windows
+      # no longer ships it (hendrikmuhs/ccache-action#487). So this job
+      # downloads ccache itself, retrying, checks the archive's SHA-256 from
+      # ccache's release page, and runs the action only for the cache.
+      - name: Install ccache
+        shell: pwsh
+        run: |
+          $version = '4.13.6'
+          $sha256 = '3d7cebb05850ad704e197b3f1d3f0f924ab6c9fdfc561578e146184fe9d89380'
+          $name = "ccache-$version-windows-x86_64"
+          $zip = "$env:RUNNER_TEMP\$name.zip"
+          Invoke-WebRequest "https://github.com/ccache/ccache/releases/download/v$version/$name.zip" `
+            -OutFile $zip -MaximumRetryCount 3 -RetryIntervalSec 15
+          if ((Get-FileHash $zip -Algorithm SHA256).Hash -ne $sha256) { throw "$name.zip isn't the expected file" }
+          Expand-Archive $zip $env:RUNNER_TEMP
+          "$env:RUNNER_TEMP\$name" >> $env:GITHUB_PATH
+      - uses: hendrikmuhs/ccache-action@e91f31892a1d1b8c44424b1a94c0b7f52d337168  # v1.2.26
+        with:
           key: windows-clang-cl
-          install: binary
+          install: 'no'  # quoted: YAML 1.1 reads a bare no as false
           evict-old-files: job
-      - if: steps.ccache.outcome == 'failure'
-        run: sleep 15  # PowerShell's alias for Start-Sleep
-      - if: steps.ccache.outcome == 'failure'
-        uses: hendrikmuhs/ccache-action@e91f31892a1d1b8c44424b1a94c0b7f52d337168  # v1.2.26
-        with: *ccache-windows
       # tools/devshell.ps1 is the same environment setup used for local builds:
       # the Visual Studio x64 environment plus LLVM's clang-cl (preinstalled on
       # the runner). Each step is a new shell, so everything runs in one step.

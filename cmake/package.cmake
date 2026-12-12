@@ -26,7 +26,7 @@ set(OPENGP_LINUX_TOOLCHAIN_SHA256 d6eca7f1ea736ef6f868a027a9d0baa875f9513755026a
 
 # The runtime's libraries, in link order.
 set(package_libs opengp_app opengp_settings opengp_discord opengp_online opengp_sha256 opengp_video opengp_input
-                 opengp_audio opengp_webcam imgui opengp_machine ppc_runtime gekko_isa opengp_utf8 SDL3-static)
+                 opengp_audio opengp_webcam imgui opengp_machine opengp_chd ppc_runtime gekko_isa opengp_utf8 SDL3-static)
 install(TARGETS ${package_libs} ARCHIVE DESTINATION sdk/lib)
 install(TARGETS opengp_installer RUNTIME DESTINATION .)
 
@@ -172,6 +172,10 @@ install(FILES ${imgui_SOURCE_DIR}/LICENSE.txt DESTINATION licenses RENAME imgui-
 install(FILES ${sdl3_SOURCE_DIR}/LICENSE.txt DESTINATION licenses RENAME SDL3-LICENSE.txt)
 install(FILES ${sdl3_SOURCE_DIR}/src/hidapi/LICENSE-bsd.txt DESTINATION licenses RENAME SDL3-hidapi-LICENSE.txt)
 install(FILES ${sdl3_SOURCE_DIR}/src/video/yuv2rgb/LICENSE DESTINATION licenses RENAME SDL3-yuv2rgb-LICENSE.txt)
+# libchdr (CHD images) and what it holds: LZMA SDK (public domain), miniz,
+# Zstandard and dr_flac, whose licences are in THIRD-PARTY-NOTICES.md.
+FetchContent_GetProperties(libchdr)
+install(FILES ${libchdr_SOURCE_DIR}/LICENSE.txt DESTINATION licenses RENAME libchdr-LICENSE.txt)
 install(FILES ${PROJECT_SOURCE_DIR}/thirdparty/tomlplusplus/LICENSE DESTINATION licenses RENAME tomlplusplus-LICENSE.txt)
 install(FILES ${PROJECT_SOURCE_DIR}/thirdparty/gc-fonts/LICENSE DESTINATION licenses RENAME gc-fonts-LICENSE.txt)
 install(FILES ${PROJECT_SOURCE_DIR}/thirdparty/gc-fonts/README.md DESTINATION licenses RENAME gc-fonts-README.md)
