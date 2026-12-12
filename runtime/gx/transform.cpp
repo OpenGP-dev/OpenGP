@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 
 namespace gx {
 
@@ -26,23 +27,23 @@ struct Vec3 {
   bool is_zero() const { return x == 0.0f && y == 0.0f && z == 0.0f; }
 };
 
-Vec3 vec(const float* v) { return {v[0], v[1], v[2]}; }
+GX_INLINE Vec3 vec(const float* v) { return {v[0], v[1], v[2]}; }
 
 // 3x4 (or 2x4) matrix rows times (x, y, z, 1).
-Vec3 mul34(const float* m, const Vec3& v, bool rows3) {
+GX_INLINE Vec3 mul34(const float* m, const Vec3& v, bool rows3) {
   return {m[0] * v.x + m[1] * v.y + m[2] * v.z + m[3], m[4] * v.x + m[5] * v.y + m[6] * v.z + m[7],
           rows3 ? m[8] * v.x + m[9] * v.y + m[10] * v.z + m[11] : 1.0f};
 }
 
-Vec3 mul33(const float* m, const Vec3& v) {
+GX_INLINE Vec3 mul33(const float* m, const Vec3& v) {
   return {m[0] * v.x + m[1] * v.y + m[2] * v.z, m[3] * v.x + m[4] * v.y + m[5] * v.z,
           m[6] * v.x + m[7] * v.y + m[8] * v.z};
 }
 
-float safe_divide(float n, float d) { return d == 0.0f ? (n > 0.0f ? 1.0f : 0.0f) : n / d; }
+GX_INLINE float safe_divide(float n, float d) { return d == 0.0f ? (n > 0.0f ? 1.0f : 0.0f) : n / d; }
 
 // Material times light, with the hardware's rounding.
-u8 modulate(u8 material, float light) {
+GX_INLINE u8 modulate(u8 material, float light) {
   const int l = std::clamp(static_cast<int>(light), 0, 255);
   return static_cast<u8>((material * (l + (l >> 7))) >> 8);
 }
@@ -98,13 +99,85 @@ void XfUnit::prepare() {
   num_texgens_ = std::min<u32>(mem_[XF_NUM_TEXGENS] & 0xF, 8);
   dual_tex_ = mem_[XF_DUAL_TEX] & 1;
   normals_ = lighting_;
+  need_tangent_binormal_ = false;
+  active_colors_ = std::min(num_colors_, 2u);
   for (u32 i = 0; i < num_texgens_; ++i) {
     const u32 v = mem_[XF_TEXGEN + i], post = mem_[XF_POST_TEXGEN + i];
     TexGen& t = texgens_[i];
     t = {static_cast<bool>(bits(v, 1, 1)), static_cast<bool>(bits(v, 2, 1)), bits(v, 4, 3), bits(v, 7, 5),
          bits(v, 12, 3), bits(v, 15, 3), bits(post, 0, 6), static_cast<bool>(bits(post, 8, 1))};
-    if (t.type == 1 || (t.type == 0 && (t.source == 1 || t.source == 3 || t.source == 4))) normals_ = true;
+    if (t.type == 1) {
+      normals_ = true;
+      need_tangent_binormal_ = true;
+    } else if (t.type == 0) {
+      if (t.source == 1) normals_ = true;
+      else if (t.source == 3 || t.source == 4) normals_ = true, need_tangent_binormal_ = true;
+    } else {
+      active_colors_ = std::max(active_colors_, (t.type & 1) + 1);
+    }
   }
+  simple_unlit_tex0_ = !lighting_ && !normals_ && perspective_ && num_colors_ <= 1 && active_colors_ <= 1 &&
+                       num_texgens_ == 1 && texgens_[0].type == 0 && texgens_[0].source == 5;
+  fast_gpu_eligible_ = !lighting_ && !normals_ && perspective_ && num_colors_ <= 1 && active_colors_ <= 1 &&
+                       (num_texgens_ == 0 || (num_texgens_ == 1 && texgens_[0].type == 0 &&
+                                              (texgens_[0].source == 0 || texgens_[0].source == 5)));
+  bool tex_sources_in_range = true;
+  for (u32 i = 0; i < num_texgens_; ++i) {
+    const TexGen& t = texgens_[i];
+    if (t.type == 0 && t.source >= 5 && t.source > 8) tex_sources_in_range = false;
+  }
+  full_gpu_eligible_ = perspective_ && num_texgens_ <= 4 && !need_tangent_binormal_ && tex_sources_in_range;
+}
+
+void XfUnit::fill_lit_uniforms(LitVertUniforms& out, const float* vp0, const float* vp1) const {
+  out.proj0[0] = proj_[0], out.proj0[1] = proj_[1], out.proj0[2] = proj_[2], out.proj0[3] = proj_[3];
+  out.proj1[0] = proj_[4], out.proj1[1] = proj_[5], out.proj1[2] = 1.0f - 1e-7f, out.proj1[3] = 0.0f;
+  std::memcpy(out.vp0, vp0, 16);
+  std::memcpy(out.vp1, vp1, 16);
+  out.counts[0] = num_colors_, out.counts[1] = num_texgens_, out.counts[2] = dual_tex_ ? 1u : 0u,
+  out.counts[3] = active_colors_;
+  out.chan_ctrl[0] = mem_[XF_COLOR0_CTRL];
+  out.chan_ctrl[1] = mem_[XF_COLOR0_CTRL + 1];
+  out.chan_ctrl[2] = mem_[XF_ALPHA0_CTRL];
+  out.chan_ctrl[3] = mem_[XF_ALPHA0_CTRL + 1];
+  for (u32 c = 0; c < 2; ++c) {
+    for (u32 k = 0; k < 4; ++k) {
+      out.material[c][k] = static_cast<float>(material_[c][k]);
+      out.ambient[c][k] = static_cast<float>(ambient_[c][k]);
+    }
+  }
+  for (u32 i = 0; i < 4; ++i) {
+    out.texgen[i][0] = i < num_texgens_ ? mem_[XF_TEXGEN + i] : 0u;
+    out.texgen[i][1] = i < num_texgens_ ? mem_[XF_POST_TEXGEN + i] : 0u;
+    out.texgen[i][2] = out.texgen[i][3] = 0u;
+  }
+  for (u32 i = 0; i < 8; ++i) {
+    const Light& src = lights_[i];
+    GpuLight& dst = out.lights[i];
+    for (u32 k = 0; k < 4; ++k) dst.color[k] = src.color[k];
+    for (u32 k = 0; k < 3; ++k) {
+      dst.cosatt[k] = src.cosatt[k];
+      dst.distatt[k] = src.distatt[k];
+      dst.pos[k] = src.pos[k];
+      dst.dir[k] = src.dir[k];
+    }
+    dst.cosatt[3] = dst.distatt[3] = dst.pos[3] = dst.dir[3] = 0.0f;
+  }
+}
+
+void XfUnit::fill_matrix_palette(MatrixPalette& out) const {
+  std::memcpy(out.pos_mtx, &fmem_[XF_POS_MATRICES], 64 * 4 * sizeof(float));
+  std::memset(&out.pos_mtx[64], 0, 4 * 4 * sizeof(float));
+  for (u32 r = 0; r < 32; ++r) {
+    const float* src = &fmem_[XF_NORMAL_MATRICES + r * 3];
+    out.norm_mtx[r][0] = src[0];
+    out.norm_mtx[r][1] = src[1];
+    out.norm_mtx[r][2] = src[2];
+    out.norm_mtx[r][3] = 0.0f;
+  }
+  std::memset(&out.norm_mtx[32], 0, 4 * 4 * sizeof(float));
+  std::memcpy(out.post_mtx, &fmem_[XF_POST_MATRICES], 64 * 4 * sizeof(float));
+  std::memset(&out.post_mtx[64], 0, 4 * 4 * sizeof(float));
 }
 
 void XfUnit::transform_lit(const InputVertex& in, TransformedVertex& out) const {
@@ -129,13 +202,16 @@ void XfUnit::transform_lit(const InputVertex& in, TransformedVertex& out) const 
   if (normals_) {
     const float* nm = &fmem_[XF_NORMAL_MATRICES + (in.posmtx & 31) * 3];
     normal[0] = mul33(nm, vec(in.normal[0])).normalized();
-    normal[1] = mul33(nm, vec(in.normal[1]));
-    normal[2] = mul33(nm, vec(in.normal[2]));
+    if (need_tangent_binormal_) {
+      normal[1] = mul33(nm, vec(in.normal[1]));
+      normal[2] = mul33(nm, vec(in.normal[2]));
+    }
   }
 
   // ---- Colour channels ----
-  // Attenuation of one light; updates `ldir` to the normalised light direction.
-  auto attenuation = [&](const Light& l, Vec3& ldir, const Channel& ch) {
+  // Scale applied to a light's colour for this vertex (attenuation + diffuse).
+  auto light_scale = [&](const Light& l, const Channel& ch) -> float {
+    Vec3 ldir = vec(l.pos) - view;
     float attn = 1.0f;
     switch (ch.attenuation) {
       case 0:  // none
@@ -163,12 +239,6 @@ void XfUnit::transform_lit(const InputVertex& in, TransformedVertex& out) const 
         break;
       }
     }
-    return attn;
-  };
-  // Scale applied to a light's colour for this vertex (diffuse term included).
-  auto light_scale = [&](const Light& l, const Channel& ch) {
-    Vec3 ldir = vec(l.pos) - view;
-    const float attn = attenuation(l, ldir, ch);
     const float dif = ldir.dot(normal[0]);
     switch (ch.diffuse) {
       case 0: return attn;
@@ -178,7 +248,7 @@ void XfUnit::transform_lit(const InputVertex& in, TransformedVertex& out) const 
   };
 
   u8 colors[2][4];
-  for (u32 c = 0; c < 2; ++c) {
+  for (u32 c = 0; c < active_colors_; ++c) {
     u8* result = colors[c];
     const Channel& color = color_[c];
     const u8* mat = color.material_from_vertex ? in.color[c].data() : material_[c];

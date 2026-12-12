@@ -71,22 +71,28 @@ class Decoder {
   Decoder(Sink& sink, DisplayListReader read_dl, void* context) : sink_(sink), read_dl_(read_dl), context_(context) {}
 
   // Decodes the complete commands at the start of `data`; returns how many
-  // bytes they used. The rest is an incomplete command (call again with more).
-  std::size_t run(std::span<const u8> data) { return run(data, false); }
+  // bytes they used. The rest is an incomplete command (call again with more);
+  // if `needed` is given, it receives the minimum remaining bytes required for
+  // the next incomplete command (0 if all bytes were consumed).
+  std::size_t run(std::span<const u8> data, std::size_t* needed = nullptr) {
+    return run(data, false, needed);
+  }
 
   u32 cp(u8 reg) const { return cp_[reg]; }
   const u32* cp_regs() const { return cp_.data(); }
+  u32 cp_generation() const { return cp_generation_; }
   u32 vertex_size(u8 vat) const;
   u64 commands() const { return commands_; }
   u64 unknown_opcodes() const { return unknown_; }
 
  private:
-  std::size_t run(std::span<const u8> data, bool in_display_list);
+  std::size_t run(std::span<const u8> data, bool in_display_list, std::size_t* needed);
 
   Sink& sink_;
   DisplayListReader read_dl_;
   void* context_;
   std::array<u32, 256> cp_{};
+  u32 cp_generation_ = 1;
   // vertex_size() per attribute table (0: not worked out since the last CP
   // register write). Every primitive needs it.
   mutable std::array<u32, 8> vertex_sizes_{};

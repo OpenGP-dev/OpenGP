@@ -16,16 +16,23 @@ constexpr std::array<u8, 4> kWhite{0xFF, 0xFF, 0xFF, 0xFF};
 
 }  // namespace
 
-void VertexLoader::setup(const u32* cp, u8 vat, const u8* ram, u32 ram_size) {
+void VertexLoader::setup(const u32* cp, u8 vat, const u8* ram, u32 ram_size, u32 cp_generation) {
+  if (cp_generation != 0 && keyed_ && cp_generation == key_gen_ && vat == key_vat_ && ram == key_ram_ &&
+      ram_size == key_ram_size_)
+    return;
   // The words the setup depends on: the vertex descriptor, this attribute
   // table and the arrays.
   u32 key[5 + 32];
   key[0] = cp[0x50], key[1] = cp[0x60];
   key[2] = cp[0x70 + vat], key[3] = cp[0x80 + vat], key[4] = cp[0x90 + vat];
   std::memcpy(key + 5, cp + 0xA0, 32 * sizeof(u32));
-  if (keyed_ && ram == key_ram_ && ram_size == key_ram_size_ && std::memcmp(key, key_, sizeof(key)) == 0) return;
+  if (keyed_ && ram == key_ram_ && ram_size == key_ram_size_ && std::memcmp(key, key_, sizeof(key)) == 0) {
+    key_gen_ = cp_generation;
+    key_vat_ = vat;
+    return;
+  }
   std::memcpy(key_, key, sizeof(key));
-  key_ram_ = ram, key_ram_size_ = ram_size, keyed_ = true;
+  key_ram_ = ram, key_ram_size_ = ram_size, key_gen_ = cp_generation, key_vat_ = vat, keyed_ = true;
 
   ram_ = ram;
   ram_size_ = ram_size;
@@ -86,21 +93,50 @@ void VertexLoader::setup(const u32* cp, u8 vat, const u8* ram, u32 ram_size) {
           normal_.type == NOT_PRESENT && color_[1].type == NOT_PRESENT &&
           (color_[0].type == NOT_PRESENT || color_[0].format >= 5) &&
           (num_tex_slots_ == 0 || (num_tex_slots_ == 1 && tex_slots_[0] == 0 && tex_[0].format >= 4 && tex_[0].count == 2));
+  fast_idx16_ = fast_ && pos_.type == INDEX16 && color_[0].type == INDEX16 && num_tex_slots_ == 1 &&
+                tex_[0].type == INDEX16;
+  lit_idx16_ = (matrix_flags_ & ~1u) == 0 && pos_.type == INDEX16 && pos_.format >= 4 && pos_.count == 3 &&
+               normal_.type == INDEX16 && normal_.count == 3 && (normal_.format >= 4 || normal_.format == 3) &&
+               color_[1].type == NOT_PRESENT &&
+               (color_[0].type == NOT_PRESENT || (color_[0].type == INDEX16 && color_[0].format >= 5)) &&
+               num_tex_slots_ <= 2 &&
+               (num_tex_slots_ < 1 ||
+                (tex_slots_[0] == 0 && tex_[0].type == INDEX16 && tex_[0].format >= 4 && tex_[0].count == 2)) &&
+               (num_tex_slots_ < 2 ||
+                (tex_slots_[1] == 1 && tex_[1].type == INDEX16 && tex_[1].format >= 4 && tex_[1].count == 2));
 }
 
-void VertexLoader::begin(u32 matrix_index_a, u32 matrix_index_b, InputVertex& v) const {
+void VertexLoader::begin(u32 matrix_index_a, u32 matrix_index_b, InputVertex& v, u32 num_texgens) const {
+  if (fast_ && num_texgens <= 1) {
+    default_posmtx_ = static_cast<u8>(bits(matrix_index_a, 0, 6));
+    default_texmtx_[0] = static_cast<u8>(bits(matrix_index_a, 6, 6));
+    v.posmtx = default_posmtx_;
+    v.texmtx[0] = default_texmtx_[0];
+    if (num_tex_slots_ == 0) v.tex[0][0] = v.tex[0][1] = 0.0f;
+    if (v.extra_tex_dirty) {
+      std::memset(v.tex[1], 0, sizeof(v.tex) - sizeof(v.tex[0]));
+      v.extra_tex_dirty = false;
+    }
+    if (!colors_present_) v.color[0] = v.color[1] = kWhite;
+    return;
+  }
   default_posmtx_ = static_cast<u8>(bits(matrix_index_a, 0, 6));
-  const u32 tex[8] = {bits(matrix_index_a, 6, 6),  bits(matrix_index_a, 12, 6), bits(matrix_index_a, 18, 6),
-                      bits(matrix_index_a, 24, 6), bits(matrix_index_b, 0, 6),  bits(matrix_index_b, 6, 6),
-                      bits(matrix_index_b, 12, 6), bits(matrix_index_b, 18, 6)};
-  for (u32 i = 0; i < 8; ++i) default_texmtx_[i] = static_cast<u8>(tex[i]);
+  default_texmtx_[0] = static_cast<u8>(bits(matrix_index_a, 6, 6));
+  default_texmtx_[1] = static_cast<u8>(bits(matrix_index_a, 12, 6));
+  default_texmtx_[2] = static_cast<u8>(bits(matrix_index_a, 18, 6));
+  default_texmtx_[3] = static_cast<u8>(bits(matrix_index_a, 24, 6));
+  default_texmtx_[4] = static_cast<u8>(bits(matrix_index_b, 0, 6));
+  default_texmtx_[5] = static_cast<u8>(bits(matrix_index_b, 6, 6));
+  default_texmtx_[6] = static_cast<u8>(bits(matrix_index_b, 12, 6));
+  default_texmtx_[7] = static_cast<u8>(bits(matrix_index_b, 18, 6));
   if (!matrix_flags_) {  // the same for every vertex: load() leaves them alone
     v.posmtx = default_posmtx_;
-    for (u32 i = 0; i < 8; ++i) v.texmtx[i] = default_texmtx_[i];
+    std::memcpy(v.texmtx, default_texmtx_, sizeof(v.texmtx));
   }
   // Attributes the vertices lack, which load() doesn't touch.
   for (u32 i = 0; i < 8; ++i)
     if (tex_[i].type == NOT_PRESENT) v.tex[i][0] = v.tex[i][1] = 0.0f;
+  if (num_tex_slots_ == 0 || (num_tex_slots_ == 1 && tex_slots_[0] == 0)) v.extra_tex_dirty = false;
   if (!colors_present_) v.color[0] = v.color[1] = kWhite;
 }
 

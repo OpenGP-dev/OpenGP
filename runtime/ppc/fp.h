@@ -18,6 +18,7 @@
 #include <limits>
 
 #include "ppc/context.h"
+#include "ppc/memory.h"
 
 namespace ppc::fp {
 
@@ -87,174 +88,148 @@ inline float keep_single(float x) {
 }
 
 // Rounds to single precision as the Gekko does, honouring FPSCR[NI].
-inline float force_single(u32 fpscr, double value) {
+// Note: when FPSCR[NI] is set and |value| >= smallest_normal_single (2^-126),
+// rounding to float can never produce a subnormal single, so a single pre-check
+// suffices without a second flush_to_zero() after conversion.
+PPC_INLINE float force_single(u32 fpscr, double value) {
   if (fpscr & FPSCR_NI) {
-    // If the value before rounding is a subnormal single it is flushed to zero,
-    // even if rounding would have made it normal.
-    constexpr u64 smallest_normal_single = 0x3810000000000000;
-    const u64 without_sign = std::bit_cast<u64>(value) & (DOUBLE_EXP | DOUBLE_FRAC);
-    if (without_sign < smallest_normal_single) {
-      const u32 flushed = static_cast<u32>((std::bit_cast<u64>(value) & DOUBLE_SIGN) >> 32);
-      return std::bit_cast<float>(flushed);
+    constexpr u64 smallest_normal_single = 0x3810000000000000ULL;
+    const u64 bits = std::bit_cast<u64>(value);
+    if ((bits & (DOUBLE_EXP | DOUBLE_FRAC)) < smallest_normal_single) [[unlikely]] {
+      return std::bit_cast<float>(static_cast<u32>((bits & DOUBLE_SIGN) >> 32));
     }
   }
-  float x = keep_single(static_cast<float>(value));
-  if (fpscr & FPSCR_NI) x = flush_to_zero(x);
-  return x;
+  return keep_single(static_cast<float>(value));
 }
 
-inline double force_double(u32 fpscr, double d) {
-  if (fpscr & FPSCR_NI) d = flush_to_zero(d);
+PPC_INLINE double force_double(u32 fpscr, double d) {
+  if (fpscr & FPSCR_NI) [[unlikely]] d = flush_to_zero(d);
   return d;
 }
 
+// Cold out-of-line slow paths (fp.cpp) to keep inlined instruction helpers tiny.
+PPC_COLD double force_25bit_subnormal(u64 integral);
+PPC_COLD double ni_nan2(double a, double b);
+PPC_COLD double ni_madd_msub_slow(double a, double c, double b, bool sub, bool single);
+PPC_COLD u32 convert_to_single_subnormal(u64 x);
+PPC_COLD u64 convert_to_double_special(u32 value);
+
 // Single-precision multiplies round frC to a 25-bit mantissa first.
-inline double force_25bit(double d) {
+PPC_INLINE double force_25bit(double d) {
   u64 integral = std::bit_cast<u64>(d);
-  const u64 exponent = integral & DOUBLE_EXP;
-  const u64 fraction = integral & DOUBLE_FRAC;
-  if (exponent == 0 && fraction != 0) {
-    // Subnormals are "normalized" before rounding, which moves the rounding bit.
-    s64 keep_mask = static_cast<s64>(0xFFFFFFFFF8000000ULL);
-    u64 round = 0x8000000;
-    const u32 shift = static_cast<u32>(std::countl_zero(fraction)) - (63 - 52);
-    keep_mask >>= shift;
-    round >>= shift;
-    integral = (integral & static_cast<u64>(keep_mask)) + (integral & round);
-  } else {
-    integral = (integral & 0xFFFFFFFFF8000000ULL) + (integral & 0x8000000);
-  }
+  // True iff exp == 0 && frac != 0 (double subnormal).
+  if (((integral & ~DOUBLE_SIGN) - 1ULL) < DOUBLE_FRAC) [[unlikely]]
+    return force_25bit_subnormal(integral);
+  integral = (integral & 0xFFFFFFFFF8000000ULL) + (integral & 0x8000000ULL);
   return std::bit_cast<double>(integral);
 }
 
 // Arithmetic with PowerPC NaN semantics: operands are checked for NaN in the
 // order frA, frB, frC; an invalid operation produces the default QNaN.
-inline double ni_add(double a, double b) {
+PPC_INLINE double ni_add(double a, double b) {
   const double r = a + b;
-  if (std::isnan(r)) [[unlikely]] {
-    if (std::isnan(a)) return make_quiet(a);
-    if (std::isnan(b)) return make_quiet(b);
-    return PPC_NAN;
-  }
+  if (std::isnan(r)) [[unlikely]] return ni_nan2(a, b);
   return r;
 }
 
-inline double ni_sub(double a, double b) {
+PPC_INLINE double ni_sub(double a, double b) {
   const double r = a - b;
-  if (std::isnan(r)) [[unlikely]] {
-    if (std::isnan(a)) return make_quiet(a);
-    if (std::isnan(b)) return make_quiet(b);
-    return PPC_NAN;
-  }
+  if (std::isnan(r)) [[unlikely]] return ni_nan2(a, b);
   return r;
 }
 
-inline double ni_mul(double a, double b) {
+PPC_INLINE double ni_mul(double a, double b) {
   const double r = a * b;
-  if (std::isnan(r)) [[unlikely]] {
-    if (std::isnan(a)) return make_quiet(a);
-    if (std::isnan(b)) return make_quiet(b);
-    return PPC_NAN;
-  }
+  if (std::isnan(r)) [[unlikely]] return ni_nan2(a, b);
   return r;
 }
 
-inline double ni_div(double a, double b) {
+PPC_INLINE double ni_div(double a, double b) {
   const double r = a / b;
-  if (std::isnan(r)) [[unlikely]] {
-    if (std::isnan(a)) return make_quiet(a);
-    if (std::isnan(b)) return make_quiet(b);
-    return PPC_NAN;
-  }
+  if (std::isnan(r)) [[unlikely]] return ni_nan2(a, b);
   return r;
 }
 
 // (a * c) +/- b. For single precision, frC is rounded to 25 bits and the
 // result is corrected so that it rounds to single only once (see Dolphin's
 // NI_madd_msub for the full derivation).
+//
+// Fast path: when a and c_round have at most 28 and 25 significant mantissa
+// bits respectively (always true for single-precision inputs!) and finite
+// exponents well away from double overflow/underflow, the IEEE double product
+// a * c_round has at most 53 bits and is 100% exact (zero rounding error).
+// Therefore (a * c_round) + b_sign is bit-for-bit identical to std::fma() on
+// every CPU without needing hardware FMA or calling libm fma().
+template <bool sub>
+PPC_INLINE double ni_madd_msub_single_c25(double a, double c_round, double b, double orig_c) {
+  const double b_sign = sub ? -b : b;
+  const u64 ba = std::bit_cast<u64>(a);
+  const u64 bc = std::bit_cast<u64>(c_round);
+  const u64 ua = ba & ~DOUBLE_SIGN;
+  const u64 uc = bc & ~DOUBLE_SIGN;
+  // Power-of-2 exponent window [768, 1279] covers all single floats [874, 1150]
+  // with margin; product exponent stays in [-510, +512], and 28 + 25 = 53 bits
+  // guarantees a * c_round is exact. Combined into one branch with +/-0.0.
+  constexpr u64 kLo = 768ULL << 52;
+  constexpr u64 kTopMask = ~((512ULL << 52) - 1ULL);
+  const u64 a_bad = ua ? (((ua - kLo) & kTopMask) | (ba & 0x01FFFFFFULL)) : 0ULL;
+  const u64 c_bad = uc ? ((uc - kLo) & kTopMask) : 0ULL;
+  if ((a_bad | c_bad) == 0ULL) [[likely]] {
+    const double result = (a * c_round) + b_sign;
+    const u64 rbits = std::bit_cast<u64>(result);
+    if ((rbits & 0x1FFFFFFFULL) == 0x10000000ULL || (rbits & ~DOUBLE_SIGN) > DOUBLE_EXP) [[unlikely]]
+      return ni_madd_msub_slow(a, orig_c, b, sub, true);
+    return result;
+  }
+  return ni_madd_msub_slow(a, orig_c, b, sub, true);
+}
+
 template <bool sub, bool single>
-inline double ni_madd_msub(double a, double c, double b) {
-  double result;
-  if constexpr (!single) {
-    result = std::fma(a, c, sub ? -b : b);
+PPC_INLINE double ni_madd_msub(double a, double c, double b) {
+  if constexpr (single) {
+    return ni_madd_msub_single_c25<sub>(a, force_25bit(c), b, c);
   } else {
-    const double c_round = force_25bit(c);
     const double b_sign = sub ? -b : b;
-    result = std::fma(a, c_round, b_sign);
-
-    const u64 result_bits = std::bit_cast<u64>(result);
-    constexpr u64 D_MASK = 0x000000001fffffff;
-    constexpr u64 EVEN_TIE = 0x0000000010000000;
-    if ((result_bits & D_MASK) == EVEN_TIE) {
-      // Exactly halfway between two singles: use the FMA's rounding error
-      // (2Sum) to decide the direction a single rounding would have taken.
-      const double a_prime = b_sign - result;
-      const double b_prime = result + a_prime;
-      const double delta_a = std::fma(a, c_round, a_prime);
-      const double delta_b = b_sign - b_prime;
-      const double error = delta_a + delta_b;
-      if (error != 0.0) {
-        if ((error > 0.0) == (result > 0.0))
-          result = std::bit_cast<double>(result_bits + 1);
-        else
-          result = std::bit_cast<double>(result_bits - 1);
-      }
+    const u64 ba = std::bit_cast<u64>(a);
+    const u64 bc = std::bit_cast<u64>(c);
+    const u64 ua = ba & ~DOUBLE_SIGN;
+    const u64 uc = bc & ~DOUBLE_SIGN;
+    // 26 + 27 = 53 bits: exact double product when both inputs have <= 26/27 mantissa bits.
+    constexpr u64 kLo = 768ULL << 52;
+    constexpr u64 kTopMask = ~((512ULL << 52) - 1ULL);
+    const u64 a_bad = ua ? (((ua - kLo) & kTopMask) | (ba & 0x03FFFFFFULL)) : 0ULL;
+    const u64 c_bad = uc ? (((uc - kLo) & kTopMask) | (bc & 0x07FFFFFFULL)) : 0ULL;
+    if ((a_bad | c_bad) == 0ULL) [[likely]] {
+      const double result = (a * c) + b_sign;
+      if ((std::bit_cast<u64>(result) & ~DOUBLE_SIGN) > DOUBLE_EXP) [[unlikely]]
+        return ni_madd_msub_slow(a, c, b, sub, false);
+      return result;
     }
+    return ni_madd_msub_slow(a, c, b, sub, false);
   }
-
-  if (std::isnan(result)) [[unlikely]] {
-    if (std::isnan(a)) return make_quiet(a);
-    if (std::isnan(b)) return make_quiet(b);
-    if (std::isnan(c)) return make_quiet(c);
-    return PPC_NAN;
-  }
-  return result;
 }
 
 // Load/store conversions (PowerPC Programming Environments Manual; bit-exact).
-inline u32 convert_to_single(u64 x) {
+PPC_INLINE u32 convert_to_single(u64 x) {
   const u32 exp = static_cast<u32>((x >> 52) & 0x7ff);
-  if (exp > 896 || (x & ~DOUBLE_SIGN) == 0) {
-    return static_cast<u32>(((x >> 32) & 0xc0000000) | ((x >> 29) & 0x3fffffff));
-  } else if (exp >= 874) {
-    u32 t = static_cast<u32>(0x80000000 | ((x & DOUBLE_FRAC) >> 21));
-    t = t >> (905 - exp);
-    t |= static_cast<u32>((x >> 32) & 0x80000000);
-    return t;
-  } else {
-    // Undefined by the manual; this matches hardware tests.
-    return static_cast<u32>(((x >> 32) & 0xc0000000) | ((x >> 29) & 0x3fffffff));
-  }
+  if (exp - 874u <= 22u) [[unlikely]] return convert_to_single_subnormal(x);
+  return static_cast<u32>(((x >> 32) & 0xc0000000) | ((x >> 29) & 0x3fffffff));
 }
 
 // Used by psq_st: denormal singles flush to zero.
-inline u32 convert_to_single_ftz(u64 x) {
+PPC_INLINE u32 convert_to_single_ftz(u64 x) {
   const u32 exp = static_cast<u32>((x >> 52) & 0x7ff);
-  if (exp > 896 || (x & ~DOUBLE_SIGN) == 0)
+  if (exp > 896 || (x & ~DOUBLE_SIGN) == 0) [[likely]]
     return static_cast<u32>(((x >> 32) & 0xc0000000) | ((x >> 29) & 0x3fffffff));
   return static_cast<u32>((x >> 32) & 0x80000000);
 }
 
-inline u64 convert_to_double(u32 value) {
-  const u64 x = value;
-  u64 exp = (x >> 23) & 0xff;
-  u64 frac = x & 0x007fffff;
-  if (exp > 0 && exp < 255) {
-    const u64 y = !(exp >> 7);
-    const u64 z = y << 61 | y << 60 | y << 59;
-    return ((x & 0xc0000000) << 32) | z | ((x & 0x3fffffff) << 29);
-  } else if (exp == 0 && frac != 0) {
-    exp = 1023 - 126;
-    do {
-      frac <<= 1;
-      exp -= 1;
-    } while ((frac & 0x00800000) == 0);
-    return ((x & 0x80000000) << 32) | (exp << 52) | ((frac & 0x007fffff) << 29);
-  } else {
-    const u64 y = exp >> 7;
-    const u64 z = y << 61 | y << 60 | y << 59;
-    return ((x & 0xc0000000) << 32) | z | ((x & 0x3fffffff) << 29);
-  }
+// Bit-exact single -> double conversion. For all non-NaN/Inf values (normal,
+// zero and subnormal floats), IEEE cvtss2sd produces identical bits; only
+// exp == 255 (which preserves SNaN quiet bit on Gekko) takes the cold path.
+PPC_INLINE u64 convert_to_double(u32 value) {
+  if ((value & FLOAT_EXP) == FLOAT_EXP) [[unlikely]] return convert_to_double_special(value);
+  return std::bit_cast<u64>(static_cast<double>(std::bit_cast<float>(value)));
 }
 
 // Hardware-exact estimates used by fres/ps_res and frsqrte/ps_rsqrte (fp.cpp).

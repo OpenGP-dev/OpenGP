@@ -52,8 +52,14 @@ void default_fatal(const char* message) { std::fprintf(stderr, "[ppc] fatal: %s\
 Hooks g_hooks;
 std::atomic<bool> g_interrupt_pending{false};
 std::vector<u8> g_default_gather_pipe;
+u8* g_gather_buf = nullptr;
+u32* g_gather_pos = nullptr;
+void (*g_gather_flush)() = nullptr;
 
 void reset_hooks() {
+  g_gather_buf = nullptr;
+  g_gather_pos = nullptr;
+  g_gather_flush = nullptr;
   g_hooks = Hooks{
       .mmio_read = default_mmio_read,
       .mmio_write = default_mmio_write,
