@@ -1,13 +1,17 @@
-## Unreleased
+## 1.1.1 (12/12/2026)
 
-- CHD images: OpenGP reads a CHD made from your disc image with `chdman createdvd`, about half the size of the .iso, as it is: add it in the launcher, put it in the `ISO` folder or give it to `opengp-cli`. A CHD made with `chdman createcd` is refused, saying so. ([#8](https://github.com/OpenGP-dev/OpenGP/issues/8))
-- Steering wheels: a **Steering range** setting (Controls, under wheels and other controllers) turns the game's wheel to full lock in less of yours, so a 900-degree wheel can steer like an arcade cabinet's, which turns about 270 degrees. **Wheel rotation** says how far yours turns. ([#52](https://github.com/OpenGP-dev/OpenGP/issues/52))
-- An image of another release of a game, which OpenGP doesn't support yet, is refused naming that release (as its main.dol does: GP 2's is MK2100-4-NA-MPR0-A36, GP 1's MKA3B8), the day it was built and its main.dol's SHA-1, even behind a placeholder header (`RELSAB`) ([#48](https://github.com/OpenGP-dev/OpenGP/issues/48))
-- GP 1: Time Attack ghosts, as in GP 2. Its staff ghosts race at 50cc once you beat a course's target time with a Mario Card, and OpenGP keeps your best 50cc run on each course in `user/ghosts/GGPE01/` to race with **Your best**
-- GP 1: the Internet Ranking. The Ranking Password GP 1 prints on your Mario Card after a Time Attack run is sent to GP 1's own boards, as GP 2's is ([#46](https://github.com/OpenGP-dev/OpenGP/issues/46))
-- Settings' sliders no longer change a value from the settings file that falls between their steps until you move them
-- SteamOS (and other Linux systems whose compiler can't build, such as one missing the C library's headers): OpenGP now downloads its own compiler, once, about 160 MB, and builds the games with it. It used to stop with `features.h: No such file or directory`. Nothing is installed on the system: the compiler goes in the package's `toolchain/` folder
-- Linux: OpenGP now works from a drive formatted exFAT or FAT, such as a Steam Deck's microSD card. The launcher used to stop there, missing its Qt libraries, as the package's symbolic links can't be made on such a drive. The package has none now, and the compiler OpenGP downloads goes in `~/.local/share/OpenGP/toolchain/` when the package is on such a drive
+GP 1's Time Attack gets ghosts and the Internet Ranking, like GP 2's did in 1.1.0. OpenGP also runs on SteamOS, reads CHD disc images, and lets a 900-degree wheel steer like a cabinet's.
+
+- GP 1: Time Attack ghosts. Staff ghosts race at 50cc once you beat a course's target time with a Mario Card, and your best 50cc run on each course is kept to race with **Your best**
+- GP 1: the Internet Ranking. The Ranking Password on your Mario Card after a Time Attack run is now sent to GP 1's boards ([#46](https://github.com/OpenGP-dev/OpenGP/issues/46))
+- The launcher's **Rankings** tab and the website's Rankings page show GP 1's boards too, at 50cc and 150cc, without a kart column ([opengp-launcher#4](https://github.com/OpenGP-dev/opengp-launcher/pull/4))
+- On SteamOS and other Linux systems that can't build the games, OpenGP now downloads its own compiler once (about 160 MB) instead of stopping with an error ([#26](https://github.com/OpenGP-dev/OpenGP/issues/26))
+- Linux: OpenGP now works from an exFAT or FAT drive, such as a Steam Deck's microSD card
+- CHD images: add a CHD made with `chdman createdvd` in the launcher, put it in the `ISO` folder or give it to `opengp-cli`. CHDs made with `chdman createcd` are refused ([#8](https://github.com/OpenGP-dev/OpenGP/issues/8))
+- Steering wheels: the new **Steering range** setting in Controls lets a 900-degree wheel steer like an arcade cabinet's. **Wheel rotation** shows how far your wheel turns ([#52](https://github.com/OpenGP-dev/OpenGP/issues/52))
+- A disc image of an unsupported release is now refused with the release's name ([#48](https://github.com/OpenGP-dev/OpenGP/issues/48))
+- Discord Rich Presence now shows GP 1's 150cc class correctly instead of 100cc
+- Settings sliders no longer change a value from the settings file until you move them
 
 ## 1.1.0 (06/12/2026)
 
