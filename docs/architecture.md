@@ -538,7 +538,7 @@ only once the player signs in; the menu's Game tab signs in and out.
 
 The games already race ghosts: GP 2's `TaMode_Init` makes a see-through kart at 150cc when the
 Mario Card's byte for the course says its staff ghost is unlocked, and loads the course's file from
-the disc (`ta_<course>.bin`). GP 1 has the same code (`fn_801F8DA0`, `fn_801F7DF4`), at 50cc, and
+the disc (`ta_<course>.bin`). GP 1 has the same code, with the same names, at 50cc, and
 the same frames; `games/mkgp1/patches.cpp` maps its functions and globals to GP 2's. A ghost is a run's inputs, not positions: 16 bytes a frame (steering, gas and
 brake as big-endian floats, then whether the countdown is over, an item used, and the coins picked
 up), which `TaMode_FrameUpdate` feeds through the game's own physics. So the replay is exact.

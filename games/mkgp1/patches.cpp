@@ -104,39 +104,37 @@ PPC_FUNC(Frustum_Build) {
   __imp__Frustum_Build(ctx, base);
 }
 
-// The Ranking Password's encoder (GP 2's TaPassword_Build, simpler): packs a
-// Time Attack run (the card's name, character, class, course, time) into 24
-// characters, kept in g_taPasswordText with a flag (g_taPasswordValid) saying
-// they're there.
-// GP 1 prints them on the Mario Card rather than showing them. Time Attack's
-// result (fn_801860CC) calls it, returning to 80186308, whether or not a card
-// is in play (g_cardInReader, which the result keeps at +0x28, as GP 2's keeps
-// Sci2Card_IsCardInReader); the card's printout (fn_801ED6B8) calls it too,
-// for the time kept on the card.
-PPC_FUNC(fn_8020416C) {
+// The Ranking Password's encoder (simpler than GP 2's): packs a Time Attack run
+// (the card's name, character, class, course, time) into 24 characters, kept in
+// g_taPasswordText with a flag (g_taPasswordValid) saying they're there. GP 1
+// prints them on the Mario Card rather than showing them. Time Attack's result
+// (fn_801860CC, which has no name yet) calls it, returning to 80186308, whether
+// or not a card is in play (g_cardInReader, which the result keeps at +0x28, as
+// GP 2's keeps Sci2Card_IsCardInReader); the card's printout
+// (Sci2Card_BuildScoreReceiptLine) calls it too, for the time kept on the card.
+PPC_FUNC(TaPassword_Build) {
   const gekko::u32 from = ctx.lr;
-  __imp__fn_8020416C(ctx, base);
+  __imp__TaPassword_Build(ctx, base);
   if (from == 0x80186308u && base[addr::g_cardInReader] && base[addr::g_taPasswordValid])
     ranking::on_password(base, addr::g_taPasswordText);
 }
 
-// Time Attack ghosts (ghosts.h), in GP 2's code (TaMode_*), here at 50cc
-// (g_ccClass 0). fn_801F8DA0 (TaMode_Init) makes the ghost's kart when the
-// card's byte (g_playerData + 0x84 + the course's index) is 1, copying it to
-// g_taGhostEnabled: fn_800567A8 (CarObject_Init) with the staff ghost's character from
-// the table at 80400FD8, returning to 801F9168 (the player's kart returns to
-// 801F8FB4); then loads the disc's file with DVDFile_LoadSync, returning to
-// 801F91B4, for the frames at 805B8B90 (and 805B8B98, which the mode's
-// destructor frees), their count at 805B8B94. fn_801F7DF4
-// (TaMode_FrameUpdate) gives each frame's inputs to the ghost's kart while
-// the byte is set (fn_80056298, CarObject_ApplyInput), its items
-// (fn_800426F4, RenderObj_UseItem; the player's returns to 801F8038) and its
-// coins (RenderObj + 0x2A8; RenderObj at CarObject + 0x20). At the finish it
-// calls fn_80079994 (TaRecord_InsertResult, returning to 801F8820) with the
-// time; then with the byte set, fn_801E8AE4 (returning to 801F8874) marks the
-// staff ghost beaten (+0x9C) if the player was ahead; without it, a time
-// under the course's target unlocks it (fn_801E8B20) and counts in the
-// statistics (fn_801D35AC, returning to 801F88D0).
+// Time Attack ghosts (ghosts.h), in GP 2's code, here at 50cc (g_ccClass 0).
+// TaMode_Init makes the ghost's kart when the card's byte (g_playerData + 0x84
+// + the course's index) is 1, copying it to g_taGhostEnabled: CarObject_Init
+// with the staff ghost's character from the table at 80400FD8, returning to
+// 801F9168 (the player's kart returns to 801F8FB4); then loads the disc's file
+// with DVDFile_LoadSync, returning to 801F91B4, for the frames at 805B8B90 (and
+// 805B8B98, which the mode's destructor frees), their count at 805B8B94.
+// TaMode_FrameUpdate gives each frame's inputs to the ghost's kart while the
+// byte is set (CarObject_ApplyInput), its items (RenderObj_UseItem; the
+// player's returns to 801F8038) and its coins (RenderObj + 0x2A8; RenderObj at
+// CarObject + 0x20). At the finish it calls TaRecord_InsertResult (returning to
+// 801F8820) with the time; then with the byte set,
+// PlayerProgress_MarkCourseVisited (returning to 801F8874) marks the staff
+// ghost beaten (+0x9C) if the player was ahead; without it, a time under the
+// course's target unlocks it (PlayerProgress_MarkCourseCompleted) and counts in
+// the statistics (PlayStats_IncTaBestRecord, returning to 801F88D0).
 namespace {
 constexpr ghosts::Layout kGhosts{
     .game = ghosts::kGp1,
@@ -156,28 +154,28 @@ constexpr ghosts::Layout kGhosts{
 };
 }  // namespace
 
-PPC_FUNC(fn_801F8DA0) {
+PPC_FUNC(TaMode_Init) {
   ghosts::before_init(base, kGhosts);
-  __imp__fn_801F8DA0(ctx, base);
+  __imp__TaMode_Init(ctx, base);
   ghosts::after_init(base, kGhosts);
 }
 
 // CarObject_Init(car, slot, character, ...): GP 1's karts have no variants.
-PPC_FUNC(fn_800567A8) {
-  if (ctx.lr == 0x801F8FB4u) {
+PPC_FUNC(CarObject_Init) {
+  if (ctx.lr == addr::TaMode_Init + 0x214) {
     ghosts::on_player_kart(static_cast<int>(ctx.gpr[5]), 0);
-  } else if (ctx.lr == 0x801F9168u) {
+  } else if (ctx.lr == addr::TaMode_Init + 0x3C8) {
     int character = static_cast<int>(ctx.gpr[5]), kart = 0;
     ghosts::on_ghost_kart(&character, &kart);
     ctx.gpr[5] = static_cast<gekko::u32>(character);
   }
-  __imp__fn_800567A8(ctx, base);
+  __imp__CarObject_Init(ctx, base);
 }
 
 // The ghost's file: OpenGP's frames in a buffer of their own, from the
-// allocator DVDFile_LoadSync uses (fn_8003E2C4, 32-byte aligned).
+// allocator DVDFile_LoadSync uses (AllocArray, 32-byte aligned).
 PPC_FUNC(DVDFile_LoadSync) {
-  const std::vector<gekko::u8>* frames = ctx.lr == 0x801F91B4u ? ghosts::frames() : nullptr;
+  const std::vector<gekko::u8>* frames = ctx.lr == addr::TaMode_Init + 0x414 ? ghosts::frames() : nullptr;
   if (!frames) {
     __imp__DVDFile_LoadSync(ctx, base);
     return;
@@ -185,7 +183,7 @@ PPC_FUNC(DVDFile_LoadSync) {
   const gekko::u32 from = ctx.lr, name = ctx.gpr[3];
   ctx.gpr[3] = (static_cast<gekko::u32>(frames->size()) + 31u) & ~31u;
   ctx.lr = addr::DVDFile_LoadSync + 0x2C;
-  fn_8003E2C4(ctx, base);
+  AllocArray(ctx, base);
   ctx.lr = from;
   if (const gekko::u32 buffer = ctx.gpr[3]) {
     std::memcpy(base + buffer, frames->data(), frames->size());
@@ -197,40 +195,40 @@ PPC_FUNC(DVDFile_LoadSync) {
   __imp__DVDFile_LoadSync(ctx, base);
 }
 
-PPC_FUNC(fn_801F7DF4) {
+PPC_FUNC(TaMode_FrameUpdate) {
   ghosts::before_frame();
-  __imp__fn_801F7DF4(ctx, base);
+  __imp__TaMode_FrameUpdate(ctx, base);
   ghosts::after_frame(base, kGhosts);
 }
 
-PPC_FUNC(fn_80056298) {
+PPC_FUNC(CarObject_ApplyInput) {
   if (ctx.gpr[3] != 0 && ctx.gpr[3] == ppc::load_be<gekko::u32>(base + kGhosts.player_car))
     ghosts::on_input(static_cast<float>(ctx.fpr[1].d0()), static_cast<float>(ctx.fpr[2].d0()),
                      static_cast<float>(ctx.fpr[3].d0()), (ctx.gpr[4] & 1) != 0);
-  __imp__fn_80056298(ctx, base);
+  __imp__CarObject_ApplyInput(ctx, base);
 }
 
 // The player using an item in Time Attack (returning to 801F8038): true if
 // they did.
-PPC_FUNC(fn_800426F4) {
+PPC_FUNC(RenderObj_UseItem) {
   const gekko::u32 from = ctx.lr;
-  __imp__fn_800426F4(ctx, base);
-  if (from == 0x801F8038u && (ctx.gpr[3] & 0xFF)) ghosts::on_item_used();
+  __imp__RenderObj_UseItem(ctx, base);
+  if (from == addr::TaMode_FrameUpdate + 0x244 && (ctx.gpr[3] & 0xFF)) ghosts::on_item_used();
 }
 
-PPC_FUNC(fn_80079994) {
-  if (ctx.lr == 0x801F8820u) ghosts::on_finish(base, kGhosts, ctx.fpr[1].d0());
-  __imp__fn_80079994(ctx, base);
+PPC_FUNC(TaRecord_InsertResult) {
+  if (ctx.lr == addr::TaMode_FrameUpdate + 0xA2C) ghosts::on_finish(base, kGhosts, ctx.fpr[1].d0());
+  __imp__TaRecord_InsertResult(ctx, base);
 }
 
-PPC_FUNC(fn_801E8AE4) {
-  if (ctx.lr == 0x801F8874u && !ghosts::counts_as_staff()) return;
-  __imp__fn_801E8AE4(ctx, base);
+PPC_FUNC(PlayerProgress_MarkCourseVisited) {
+  if (ctx.lr == addr::TaMode_FrameUpdate + 0xA80 && !ghosts::counts_as_staff()) return;
+  __imp__PlayerProgress_MarkCourseVisited(ctx, base);
 }
 
-PPC_FUNC(fn_801D35AC) {
-  if (ctx.lr == 0x801F88D0u && !ghosts::counts_target_time()) return;
-  __imp__fn_801D35AC(ctx, base);
+PPC_FUNC(PlayStats_IncTaBestRecord) {
+  if (ctx.lr == addr::TaMode_FrameUpdate + 0xADC && !ghosts::counts_target_time()) return;
+  __imp__PlayStats_IncTaBestRecord(ctx, base);
 }
 
 }  // namespace guest
