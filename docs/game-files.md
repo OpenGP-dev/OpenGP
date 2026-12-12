@@ -5,16 +5,29 @@ them stays on your machine.
 
 ## Supported releases
 
-| Game | ID | `main.dol` SHA-1 |
-|------|----|------------------|
-| Mario Kart Arcade GP (USA) | `GGPE01` | `0e84df7cac27eab7d6dbb1892933ae3bf762f742` |
-| Mario Kart Arcade GP 2 (USA) | `GGPE02` | `2969c177219dda71ad36b41575bede7ad4637f96` |
+| Game | ID | Release | `main.dol` SHA-1 |
+|------|----|---------|------------------|
+| Mario Kart Arcade GP (USA) | `GGPE01` | MKA3B8, built 2006-02-08 | `0e84df7cac27eab7d6dbb1892933ae3bf762f742` |
+| Mario Kart Arcade GP 2 (USA) | `GGPE02` | MK2100-4-NA-MPR0-A36, built 2007-02-06 | `2969c177219dda71ad36b41575bede7ad4637f96` |
+
+OpenGP is built around these releases' executables: each address it patches and each function it
+knows by name is one of theirs, so other releases (an earlier or later revision of the same game)
+aren't supported yet. An image of another release is refused with the release its `main.dol`
+names, the day it was built and its SHA-1, whatever its header says.
 
 ## Preparing an image
 
-OpenGP reads plain disc images, `.iso` or `.gcm`, the kind Dolphin runs.
+OpenGP reads plain disc images, `.iso` or `.gcm`, the kind Dolphin runs, and CHDs made from them.
 
-- A compressed image (`.rvz`, `.gcz`, `.wia`, `.ciso`) must be converted first: in Dolphin,
+- A CHD (MAME's compressed format) made from the `.iso` with `chdman createdvd` is read as it is,
+  and takes about half the space (GP 1's 336 MiB image is 191 MiB as a CHD; GP 2's 480 MiB is 330
+  MiB). Any of chdman's compressions work. As the game starts, OpenGP loads the image into memory
+  in the background, as it does a plain one, and decompresses it on the way: about 10 seconds of
+  one CPU core with chdman's usual compression, about 1 second for a CHD made with
+  `chdman createdvd -c zstd` (a little bigger). The game doesn't wait for it. A CHD made with `chdman createcd`
+  lays out a CD's sectors and isn't read, nor is one that needs a parent CHD: OpenGP says so. To
+  get the `.iso` back, `chdman extractdvd -i game.chd -o game.iso`.
+- Another compressed image (`.rvz`, `.gcz`, `.wia`, `.ciso`) must be converted first: in Dolphin,
   right-click the game, choose **Convert File** and pick the ISO format.
 - Raw NAND dumps must be converted first with
   [triforce-nand-iso-extract](https://github.com/FIX94/triforce-nand-iso-extract).
@@ -29,7 +42,8 @@ source builds.
 
 ## Setting up a source build
 
-1. Put your images in `ISO/` or `private/` at the repository root. Both folders are gitignored.
+1. Put your images (`.iso`, `.gcm` or `.chd`) in `ISO/` or `private/` at the repository root.
+   Both folders are gitignored.
 2. Run:
    ```sh
    python tools/setup.py

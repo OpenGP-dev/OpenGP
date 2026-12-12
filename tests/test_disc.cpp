@@ -17,6 +17,7 @@
 
 #include "disc/disc.h"
 #include "disc/sha1.h"
+#include "test_chd.h"
 #include "test_temp.h"
 
 namespace {
@@ -168,4 +169,78 @@ TEST_CASE("a preloaded image reads the same from memory") {
     img.preload();
   }
   std::filesystem::remove(path);
+}
+
+TEST_CASE("a CHD reads as the image it was made from") {
+  // An image of 2.5 MiB plus a bit, not a whole number of hunks, with a
+  // stretch of zeros (a hunk the map leaves out), the DOL of the first test.
+  std::vector<gekko::u8> image((5 << 19) + 300);
+  for (std::size_t i = 0; i < image.size(); ++i) image[i] = static_cast<gekko::u8>(i * 13 + (i >> 12));
+  std::fill(image.begin() + 0x10000, image.begin() + 0x14000, 0);
+  image[0] = 'G', image[1] = 'T', image[2] = 'S', image[3] = 'T', image[4] = '0', image[5] = '1';
+  put_be32(image, 0x1C, disc::GC_MAGIC);
+  put_be32(image, 0x420, 0x2000);
+  for (int i = 0; i < 18; ++i) put_be32(image, 0x2000 + 4 * i, 0), put_be32(image, 0x2090 + 4 * i, 0);
+  put_be32(image, 0x2000, 0x100);
+  put_be32(image, 0x2090, 0x1F00);  // one section, across two 4 KiB hunks
+
+  const auto dir = opengp_test::temp_dir("chd");
+  const auto iso = dir / "opengp_test.iso", chd = dir / "opengp_test.chd";
+  REQUIRE(opengp_test::write_file(iso, image));
+  REQUIRE(opengp_test::write_file(chd, opengp_test::make_chd(image, 4096, "DVD ")));
+  {
+    disc::Image plain, img;
+    REQUIRE(plain.open(iso.string(), nullptr));
+    std::string error;
+    REQUIRE_MESSAGE(img.open(chd.string(), &error), error);
+    CHECK(img.is_chd());
+    CHECK_FALSE(plain.is_chd());
+    CHECK(img.size() == image.size());
+    CHECK(img.game_id() == "GTST01");
+    CHECK(disc::dol_sha1(img) == disc::dol_sha1(plain));
+    CHECK_FALSE(disc::dol_sha1(img).empty());
+    std::vector<gekko::u8> buf(300000);
+    // Within a hunk, across hunks, the zeros, the end.
+    for (gekko::u64 offset : {gekko::u64{5}, gekko::u64{4090}, gekko::u64{0xFFF0}, gekko::u64{image.size() - 299999}}) {
+      REQUIRE(img.read(offset, buf.data(), 299999));
+      CHECK(std::equal(buf.begin(), buf.begin() + 299999, image.begin() + static_cast<std::ptrdiff_t>(offset)));
+    }
+    gekko::u8 tail[8];
+    CHECK_FALSE(img.read(image.size() - 3, tail, sizeof(tail)));
+    CHECK(std::equal(tail, tail + 3, image.end() - 3));
+    CHECK(tail[3] == 0);
+
+    // Preloaded, it reads the same from memory.
+    img.preload();
+    for (int i = 0; i < 500 && img.preloaded() < img.size(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    REQUIRE(img.preloaded() == img.size());
+    REQUIRE(img.read(4000, buf.data(), buf.size()));
+    CHECK(std::equal(buf.begin(), buf.end(), image.begin() + 4000));
+  }
+
+  // A CD's CHD, one that needs its parent, and a damaged one are refused, saying why.
+  REQUIRE(opengp_test::write_file(chd, opengp_test::make_chd(image, 2048 * 8, "CHT2")));
+  std::string error;
+  {
+    disc::Image img;
+    CHECK_FALSE(img.open(chd.string(), &error));
+    CHECK(error.find("a CD's CHD") != std::string::npos);
+    CHECK_FALSE(img.is_open());
+  }
+  REQUIRE(opengp_test::write_file(chd, opengp_test::make_chd(image, 4096, "DVD ", true)));
+  {
+    disc::Image img;
+    CHECK_FALSE(img.open(chd.string(), &error));
+    CHECK(error.find("needs its parent") != std::string::npos);
+  }
+  std::vector<gekko::u8> cut = opengp_test::make_chd(image, 4096, "DVD ");
+  cut.resize(60);
+  REQUIRE(opengp_test::write_file(chd, cut));
+  {
+    disc::Image img;
+    CHECK_FALSE(img.open(chd.string(), &error));
+    CHECK(error.find("damaged CHD") != std::string::npos);
+  }
+  std::filesystem::remove(iso);
+  std::filesystem::remove(chd);
 }

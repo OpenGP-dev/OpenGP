@@ -85,12 +85,13 @@ struct RaceGlobals {
   gekko::u32 long_layout;  // g_longRoundFlag: the cup's second course
   gekko::u32 reverse;      // g_reverseRoundFlag
   gekko::u32 round;        // g_roundIndex, from 0 (4-7: the cup's second set of rounds)
-  gekko::u32 engine;       // g_ccClass: 0-2 for 50, 100, 150cc
+  gekko::u32 engine;       // g_ccClass: see engines
   gekko::u32 started;      // g_raceStarted (a byte): the countdown is over
   gekko::u32 ended;        // g_raceEnded (a byte): the player crossed the finish line (not when time ran out)
   gekko::u32 position;     // the player's place now, from 0 (GP 2's g_finalRacePosition)
   gekko::u32 lap;          // from 1
   gekko::u32 laps;         // g_totalLaps
+  std::array<const char*, 3> engines{"50cc", "100cc", "150cc"};  // the classes, by g_ccClass
 };
 
 inline gekko::u32 word(const gekko::u8* base, gekko::u32 address) { return ppc::load_be<gekko::u32>(base + address); }
@@ -109,8 +110,8 @@ inline void read_race(const gekko::u8* base, const RaceGlobals& g, bool on_track
 
   const gekko::u32 mode = word(base, g.game_mode);
   s->mode = mode == 0 ? "Grand Prix" : mode == 1 ? "Time Trial" : "Versus";
-  if (const gekko::u32 engine = word(base, g.engine); engine < 3)
-    s->engine = std::array{"50cc", "100cc", "150cc"}[engine];
+  if (const gekko::u32 engine = word(base, g.engine); engine < g.engines.size() && g.engines[engine])
+    s->engine = g.engines[engine];
   if (const gekko::u32 cup = word(base, g.cup); cup >= 1 && cup <= g.cups) {
     const CupName& c = kCupNames[cup - 1];
     const CourseName& course = c.courses[word(base, g.long_layout) ? 1 : 0];

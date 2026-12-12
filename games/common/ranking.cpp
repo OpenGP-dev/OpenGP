@@ -15,7 +15,11 @@ std::function<void(const std::string&)> g_on_password;
 
 }  // namespace
 
-const char* board() { return std::strcmp(OPENGP_GAME_ID, "GGPE02") == 0 ? "gp2" : ""; }
+const char* board() {
+  if (std::strcmp(OPENGP_GAME_ID, "GGPE02") == 0) return "gp2";
+  if (std::strcmp(OPENGP_GAME_ID, "GGPE01") == 0) return "gp1";
+  return "";
+}
 
 std::string course_name(int course) {
   const int cup = course / 2 + 1;

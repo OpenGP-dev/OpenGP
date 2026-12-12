@@ -8,7 +8,9 @@
 #include <SDL3/SDL.h>
 
 #include <filesystem>
+#include <cstdlib>
 #include <fstream>
+#include <iterator>
 #include <limits>
 #include <string>
 #include <vector>
@@ -135,6 +137,66 @@ TEST_CASE("changed bindings survive saving") {
   std::string first;
   std::getline(f, first);
   CHECK(first.rfind("# OpenGP controls", 0) == 0);
+}
+
+TEST_CASE("a wheel's range: full lock in less of its rotation") {
+  // Untouched: a range as far as the rotation, or no range at all.
+  CHECK(HostInput::wheel_steering(0.5f, 900, 900) == doctest::Approx(0.5f));
+  CHECK(HostInput::wheel_steering(-1.0f, 900, 900) == doctest::Approx(-1.0f));
+  CHECK(HostInput::wheel_steering(0.25f, 900, 0) == doctest::Approx(0.25f));
+  // 270 of 900 degrees: 45 degrees right is a third of the way, 135 is full lock.
+  CHECK(HostInput::wheel_steering(0.1f, 900, 270) == doctest::Approx(1.0f / 3.0f));
+  CHECK(HostInput::wheel_steering(-0.3f, 900, 270) == doctest::Approx(-1.0f));
+  CHECK(HostInput::wheel_steering(0.8f, 900, 270) == doctest::Approx(1.0f));  // past it: still full lock
+  CHECK(HostInput::wheel_steering(0.0f, 900, 270) == doctest::Approx(0.0f));
+
+  const fs::path path = temp_file("wheel.toml");
+  HostInput in;
+  std::string error;
+  REQUIRE_MESSAGE(in.load(path.string(), &error), error);
+  CHECK(in.wheel_rotation() == doctest::Approx(900.0f));
+  CHECK(in.wheel_range() == doctest::Approx(900.0f));
+  // A range as far as the rotation follows it; another stays as it is.
+  in.set_wheel_rotation(1080);
+  CHECK(in.wheel_range() == doctest::Approx(1080.0f));
+  in.set_wheel_range(270);
+  in.set_wheel_rotation(900);
+  CHECK(in.wheel_range() == doctest::Approx(270.0f));
+  in.set_wheel_rotation(200);  // the range is no more than the rotation
+  CHECK(in.wheel_range() == doctest::Approx(200.0f));
+  in.set_wheel_rotation(900);
+  in.set_wheel_range(2000);
+  CHECK(in.wheel_range() == doctest::Approx(900.0f));
+  in.set_wheel_range(10);
+  CHECK(in.wheel_range() == doctest::Approx(90.0f));
+  in.set_wheel_range(std::numeric_limits<float>::quiet_NaN());
+  CHECK(in.wheel_range() == doctest::Approx(90.0f));
+  in.set_wheel_range(270);
+  REQUIRE_MESSAGE(in.save(&error), error);
+
+  {
+    std::ifstream f(path);
+    const std::string text((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+    CHECK(text.find("\n[wheel]\n# Steering wheels ([joystick]): how far yours turns") != std::string::npos);
+    CHECK(text.find("\nrotation = 900\nrange = 270\n\n[force_feedback]") != std::string::npos);
+    if (std::getenv("OPENGP_PRINT_CONTROLS")) MESSAGE(text);
+  }
+  HostInput again;
+  REQUIRE_MESSAGE(again.load(path.string(), &error), error);
+  CHECK(again.wheel_rotation() == doctest::Approx(900.0f));
+  CHECK(again.wheel_range() == doctest::Approx(270.0f));
+
+  // By hand: a range past the rotation is the rotation; nan and out of bounds are left out or clamped.
+  std::ofstream(path) << "[wheel]\nrotation = 540\nrange = 720\n";
+  HostInput hand;
+  REQUIRE_MESSAGE(hand.load(path.string(), &error), error);
+  CHECK(hand.wheel_rotation() == doctest::Approx(540.0f));
+  CHECK(hand.wheel_range() == doctest::Approx(540.0f));
+  std::ofstream(path) << "[wheel]\nrotation = nan\nrange = 5\n";
+  HostInput bad;
+  REQUIRE_MESSAGE(bad.load(path.string(), &error), error);
+  CHECK(bad.wheel_rotation() == doctest::Approx(900.0f));
+  CHECK(bad.wheel_range() == doctest::Approx(90.0f));
 }
 
 TEST_CASE("a bad entry costs only itself, and a broken file is kept aside") {

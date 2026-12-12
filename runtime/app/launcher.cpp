@@ -422,7 +422,7 @@ std::string find_image(const Game& game, const fs::path& user_dir) {
          !ec && it != end; it.increment(ec)) {
       std::string ext = os::utf8(it->path().extension());
       std::transform(ext.begin(), ext.end(), ext.begin(), [](unsigned char c) { return std::tolower(c); });
-      if (ext != ".iso" && ext != ".gcm") continue;
+      if (ext != ".iso" && ext != ".gcm" && ext != ".chd") continue;
       const std::string path = os::utf8(it->path());
       disc::Image img;
       if (!img.open(path, nullptr)) continue;
@@ -456,14 +456,21 @@ bool check_image(const Game& game, const std::string& path) {
                    img.game_id().c_str(), game.id, game.id);
     return true;
   }
-  if (img.game_id() != game.id) {
+  if (!game.dol_sha1) {
+    if (img.game_id() == game.id) return true;
     start_failed(path + " is " + img.game_id() + ", not " + game.title + " (" + game.id + ").");
     return false;
   }
-  if (!game.dol_sha1) return true;
-  start_failed(path + ": its main.dol (SHA-1 " + (actual.empty() ? std::string("unreadable") : actual) +
-               ") is not the release of " + game.title + " this build supports (SHA-1 " + game.dol_sha1 +
-               "). See docs/game-files.md.");
+  // Another game, or another release of this one (whose header may say "RELSAB"):
+  // its executable's SHA-1 says which.
+  const std::string sha1 = actual.empty() ? std::string("unreadable") : actual;
+  if (img.game_id() != game.id)
+    start_failed(path + " is " + img.game_id() + ", not " + game.title + " (" + game.id +
+                 "): its main.dol's SHA-1 is " + sha1 + ", and this build needs " + game.dol_sha1 +
+                 ". See docs/game-files.md.");
+  else
+    start_failed(path + ": its main.dol (SHA-1 " + sha1 + ") is not the release of " + game.title +
+                 " this build supports (SHA-1 " + game.dol_sha1 + "). See docs/game-files.md.");
   return false;
 }
 
@@ -1114,7 +1121,7 @@ int run(const Game& game, int argc, char** argv) {
       }
       model.discord = rich_presence && rich_presence->connected();
       model.online = online_client.get();
-      if (game.set_ghosts) model.ghost_dir = ghost_dir;
+      if (game.set_ghosts) model.ghost_dir = ghost_dir, model.ghost_engine = game.ghost_engine;
 #ifdef OPENGP_VIDEO
       // Signing in: Discord's page, in the player's browser.
       if (online_client) {

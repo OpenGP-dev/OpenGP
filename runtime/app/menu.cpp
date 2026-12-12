@@ -601,16 +601,13 @@ void Menu::page_game(MenuModel& m) {
     w::section("Time Attack");
     static const std::vector<std::string> kGhosts = {"Staff ghost", "Your best", "Off"};
     static constexpr GhostChoice kGhostValues[] = {GhostChoice::Staff, GhostChoice::Best, GhostChoice::Off};
-    static constexpr const char* kGhostHelp[] = {
-        "Namco's ghost (150cc only).",
-        "Your fastest time.",
-        "No ghost.",
-    };
+    const std::string only = " (" + m.ghost_engine + " only).";
+    const std::string help[] = {"Namco's ghost" + only, "Your fastest time.", "No ghost."};
     int ghost = 0;
     for (int i = 0; i < 3; ++i)
       if (kGhostValues[i] == s.ghost) ghost = i;
-    if (w::row_choice({"Ghost", kGhostHelp[ghost]}, &ghost, kGhosts)) s.ghost = kGhostValues[ghost];
-    if (w::row_button({"Your ghosts", "Your best run on each course (150cc only)."}, "Open folder"))
+    if (w::row_choice({"Ghost", help[ghost].c_str()}, &ghost, kGhosts)) s.ghost = kGhostValues[ghost];
+    if (w::row_button({"Your ghosts", ("Your best run on each course" + only).c_str()}, "Open folder"))
       open_folder(os::utf8(m.ghost_dir));
   }
 
@@ -824,6 +821,17 @@ void Menu::page_controls(MenuModel& m) {
     float deadzone = in.deadzone(kind) * 100.0f;
     if (w::row_slider({"Dead zone", "How far a stick or wheel moves before the game reads the input."}, &deadzone, 0, 50, 1, "%.0f%%"))
       in.set_deadzone(kind, deadzone / 100.0f);
+    if (kind == Kind::Joystick) {
+      // Most wheels turn 900 degrees; the file takes more, for direct-drive ones.
+      float rotation = in.wheel_rotation();
+      if (w::row_slider({"Wheel rotation", "How far your wheel turns from lock to lock, as its driver sets it. Most turn 900°."},
+                        &rotation, std::min(180.0f, rotation), std::max(1080.0f, rotation), 10, "%.0f°"))
+        in.set_wheel_rotation(rotation);
+      float range = in.wheel_range();
+      if (w::row_slider({"Steering range", "How far you turn your wheel for full lock. Arcade wheels turn about 270°."},
+                        &range, 90, in.wheel_rotation(), 10, "%.0f°"))
+        in.set_wheel_range(range);
+    }
     float strength = in.force_feedback() * 100.0f;
     if (w::row_slider({"Force feedback", "Adjusts rumble intensity."}, &strength, 0, 200, 5, "%.0f%%"))
       in.set_force_feedback(strength / 100.0f);

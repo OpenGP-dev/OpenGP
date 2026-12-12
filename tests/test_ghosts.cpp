@@ -21,6 +21,7 @@ namespace fs = std::filesystem;
 
 // GP 2's Time Attack globals, at small addresses in a test memory.
 constexpr ghosts::Layout kLayout{
+    .game = ghosts::kGp2,
     .cup = 0x00,
     .long_layout = 0x04,
     .reverse = 0x08,
@@ -40,6 +41,7 @@ constexpr u32 kPlayer = 0x400, kRender = 0x800;
 ghosts::Run run_of(int frames, u32 time_ms, int character = 3) {
   ghosts::Run run;
   run.course = 12;  // Yoshi Park 1
+  run.engine = ghosts::kGp2.engine;
   run.character = character;
   run.kart = 2;
   run.time_ms = time_ms;
@@ -60,7 +62,7 @@ struct Game {
     ghosts::set({own, [this] { return choice; }, [this](const std::string& m) { notices.push_back(m); }});
     // A 150cc Time Attack on the Yoshi Cup's first course (cup 7).
     ppc::store_be<u32>(base + kLayout.cup, 7);
-    ppc::store_be<u32>(base + kLayout.engine, ghosts::k150cc);
+    ppc::store_be<u32>(base + kLayout.engine, ghosts::kGp2.engine);
     ppc::store_be<u32>(base + kLayout.player_car, kPlayer);
     ppc::store_be<u32>(base + kPlayer + kLayout.car_object, kRender);
   }
@@ -101,12 +103,12 @@ TEST_CASE("a ghost file round-trips, and damaged ones are refused") {
   const fs::path dir = opengp_test::temp_dir("ghost_file");
   const ghosts::Run run = run_of(100, 83456);
   std::string error;
-  REQUIRE(ghosts::write(dir / "a.ghost", run, &error));
+  REQUIRE(ghosts::write(ghosts::kGp2, dir / "a.ghost", run, &error));
   ghosts::Run back;
-  REQUIRE(ghosts::read(dir / "a.ghost", &back, &error));
+  REQUIRE(ghosts::read(ghosts::kGp2, dir / "a.ghost", &back, &error));
   CHECK(back.course == 12);
   CHECK(!back.reverse);
-  CHECK(back.engine == ghosts::k150cc);
+  CHECK(back.engine == ghosts::kGp2.engine);
   CHECK(back.character == 3);
   CHECK(back.kart == 2);
   CHECK(back.time_ms == 83456u);
@@ -116,7 +118,7 @@ TEST_CASE("a ghost file round-trips, and damaged ones are refused") {
   std::ifstream(dir / "a.ghost", std::ios::binary).read(bytes.data(), static_cast<std::streamsize>(bytes.size()));
   auto refused = [&](std::vector<char> data, const char* why) {
     std::ofstream(dir / "b.ghost", std::ios::binary | std::ios::trunc).write(data.data(), static_cast<std::streamsize>(data.size()));
-    CHECK(!ghosts::read(dir / "b.ghost", &back, &error));
+    CHECK(!ghosts::read(ghosts::kGp2, dir / "b.ghost", &back, &error));
     CHECK(error == why);
   };
   refused(std::vector<char>(bytes.begin(), bytes.end() - 1), "cut short");
@@ -129,14 +131,16 @@ TEST_CASE("a ghost file round-trips, and damaged ones are refused") {
   auto bad_course = bytes;
   bad_course[18] = 16;
   refused(bad_course, "damaged");
-  CHECK(!ghosts::read(dir / "missing.ghost", &back, &error));
+  CHECK(!ghosts::read(ghosts::kGp2, dir / "missing.ghost", &back, &error));
 }
 
 TEST_CASE("ghost files are named after their course") {
-  CHECK(ghosts::file_name(0, false, 2) == "mario_highway_150cc.ghost");
-  CHECK(ghosts::file_name(12, true, 2) == "yoshi_park_1_reverse_150cc.ghost");
-  CHECK(ghosts::file_name(15, false, 1) == "waluigi_stadium_100cc.ghost");
-  CHECK(ghosts::file_name(16, false, 2).empty());
+  CHECK(ghosts::file_name(ghosts::kGp2, 0, false) == "mario_highway_150cc.ghost");
+  CHECK(ghosts::file_name(ghosts::kGp2, 12, true) == "yoshi_park_1_reverse_150cc.ghost");
+  CHECK(ghosts::file_name(ghosts::kGp2, 16, false).empty());
+  // GP 1's six cups, at 50cc.
+  CHECK(ghosts::file_name(ghosts::kGp1, 11, true) == "rainbow_downhill_reverse_50cc.ghost");
+  CHECK(ghosts::file_name(ghosts::kGp1, 12, false).empty());
   CHECK(ghosts::format_time(83456) == "1'23\"456");
   CHECK(ghosts::format_time(5007) == "0'05\"007");
 }
@@ -149,7 +153,7 @@ TEST_CASE("the player's best run is kept") {
   g.finish(75.5);
   ghosts::Run best;
   const fs::path path = g.own / "yoshi_park_1_150cc.ghost";
-  REQUIRE(ghosts::read(path, &best, nullptr));
+  REQUIRE(ghosts::read(ghosts::kGp2, path, &best, nullptr));
   CHECK(best.time_ms == 75500u);
   CHECK(best.course == 12);
   REQUIRE(best.frame_count() == 3);
@@ -166,11 +170,11 @@ TEST_CASE("the player's best run is kept") {
   g.start();
   g.frame(0.0f);
   g.finish(80.0);
-  REQUIRE(ghosts::read(path, &best, nullptr));
+  REQUIRE(ghosts::read(ghosts::kGp2, path, &best, nullptr));
   CHECK(best.time_ms == 75500u);
   g.start();
   g.finish(70.0);
-  REQUIRE(ghosts::read(path, &best, nullptr));
+  REQUIRE(ghosts::read(ghosts::kGp2, path, &best, nullptr));
   CHECK(best.time_ms == 70000u);
   CHECK(best.frame_count() == 1);
 }
@@ -231,7 +235,7 @@ TEST_CASE("your best with none saved yet: the staff ghost") {
 TEST_CASE("your best on a locked course: raced, and the target time still unlocks the staff ghost") {
   Game g("ghost_own");
   g.choice = app::GhostChoice::Best;
-  REQUIRE(ghosts::write(g.own / "yoshi_park_1_150cc.ghost", run_of(20, 90000, 1), nullptr));
+  REQUIRE(ghosts::write(ghosts::kGp2, g.own / "yoshi_park_1_150cc.ghost", run_of(20, 90000, 1), nullptr));
   // The card's byte is 1 while TaMode_Init reads it, and put back after.
   CHECK(g.start() == 1);
   CHECK(g.unlocked() == 0);
@@ -257,4 +261,52 @@ TEST_CASE("off: no ghost even when unlocked, and the card stays as it was") {
   CHECK(g.beaten() == 1);
   CHECK(ghosts::frames() == nullptr);
   CHECK(!ghosts::counts_target_time());  // beating the target time again isn't counted again
+}
+
+TEST_CASE("GP 1: its ghosts race at 50cc, and its files are its own") {
+  // GP 1's Time Attack, laid out as GP 2's in the test memory.
+  ghosts::Layout gp1 = kLayout;
+  gp1.game = ghosts::kGp1;
+  std::vector<u8> memory(0x1000);
+  u8* base = memory.data();
+  const fs::path own = opengp_test::temp_dir("ghost_gp1");
+  std::vector<std::string> notices;
+  ghosts::set({own, [] { return app::GhostChoice::Best; }, [&](const std::string& m) { notices.push_back(m); }});
+  ppc::store_be<u32>(base + gp1.player_car, kPlayer);
+  ppc::store_be<u32>(base + kPlayer + gp1.car_object, kRender);
+  auto run = [&](u32 cup, u32 engine, double seconds) {
+    ppc::store_be<u32>(base + gp1.cup, cup);
+    ppc::store_be<u32>(base + gp1.long_layout, 1);
+    ppc::store_be<u32>(base + gp1.engine, engine);
+    ghosts::before_init(base, gp1);
+    ghosts::after_init(base, gp1);
+    ghosts::before_frame();
+    ghosts::on_input(0.0f, 1.0f, 0.0f, true);
+    ghosts::on_finish(base, gp1, seconds);
+    ghosts::after_frame(base, gp1);
+  };
+  // 150cc (its class 1): no ghosts.
+  run(6, 1, 61.0);
+  CHECK(fs::is_empty(own));
+  // 50cc (class 0) on the Rainbow Cup's second course.
+  run(6, 0, 62.5);
+  ghosts::Run best;
+  std::string error;
+  REQUIRE(ghosts::read(ghosts::kGp1, own / "rainbow_downhill_50cc.ghost", &best, &error));
+  CHECK(best.engine == 0);
+  CHECK(best.course == 11);
+  CHECK(best.time_ms == 62500u);
+  REQUIRE(notices.size() == 1);
+  CHECK(notices[0] == "New best: Rainbow Downhill 1'02\"500");
+  // A seventh cup isn't GP 1's; nor is its file GP 2's.
+  run(7, 0, 50.0);
+  CHECK(notices.size() == 1);
+  CHECK(!ghosts::read(ghosts::kGp2, own / "rainbow_downhill_50cc.ghost", &best, &error));
+  CHECK(error == "for another game");
+  // The next run races it.
+  ppc::store_be<u32>(base + gp1.cup, 6);
+  ghosts::before_init(base, gp1);
+  REQUIRE(ghosts::frames() != nullptr);
+  CHECK(ghosts::frames()->size() == ghosts::kFrameSize);
+  ghosts::set({});
 }

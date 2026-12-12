@@ -1,3 +1,12 @@
+## Unreleased
+
+- CHD images: OpenGP reads a CHD made from your disc image with `chdman createdvd`, about half the size of the .iso, as it is: add it in the launcher, put it in the `ISO` folder or give it to `opengp-cli`. A CHD made with `chdman createcd` is refused, saying so. ([#8](https://github.com/OpenGP-dev/OpenGP/issues/8))
+- Steering wheels: a **Steering range** setting (Controls, under wheels and other controllers) turns the game's wheel to full lock in less of yours, so a 900-degree wheel can steer like an arcade cabinet's, which turns about 270 degrees. **Wheel rotation** says how far yours turns. ([#52](https://github.com/OpenGP-dev/OpenGP/issues/52))
+- An image of another release of a game, which OpenGP doesn't support yet, is refused naming that release (as its main.dol does: GP 2's is MK2100-4-NA-MPR0-A36, GP 1's MKA3B8), the day it was built and its main.dol's SHA-1, even behind a placeholder header (`RELSAB`) ([#48](https://github.com/OpenGP-dev/OpenGP/issues/48))
+- GP 1: Time Attack ghosts, as in GP 2. Its staff ghosts race at 50cc once you beat a course's target time with a Mario Card, and OpenGP keeps your best 50cc run on each course in `user/ghosts/GGPE01/` to race with **Your best**
+- GP 1: the Internet Ranking. The Ranking Password GP 1 prints on your Mario Card after a Time Attack run is sent to GP 1's own boards, as GP 2's is ([#46](https://github.com/OpenGP-dev/OpenGP/issues/46))
+- Settings' sliders no longer change a value from the settings file that falls between their steps until you move them
+
 ## 1.1.0 (06/12/2026)
 
 GP 2's Time Attack gets ghosts and Internet Ranking. OpenGP also gets a new DX12 Backend, Plus a plethora of external controller fixes and cleanup.
@@ -15,10 +24,6 @@ GP 2's Time Attack gets ghosts and Internet Ranking. OpenGP also gets a new DX12
 - Force feedback that stops partway through a race (seen on a Logitech G29) is fixed
 - The games no longer ask to clean the card reader ("Please clean the card R/W").
 - With **Frame pacing** on, the Performance overlay (F7) no longer counts dropped frames that didn't happen
-
-### Known issues
-
-- GP 1's Time Attack has no ghosts and isn't on the Internet Ranking yet
 
 ## 1.0.6 (17/11/2026)
 
