@@ -27,7 +27,8 @@ lbl_XXXXXXXX):
     block), and its pieces cover exactly one of this game's objects, that
     object is split the same way;
   * a name is skipped if another symbol already has it, or if hand-written
-    code (games/, runtime/) defines a function or hook of that name;
+    code (games/, runtime/) overrides, calls or hooks a function of that
+    name (tools/naming.py);
   * an address at the end of a decomp name (Stub_NoOp_80121c34) is the
     other release's: it becomes this release's address when it is a
     symbol's, and is dropped otherwise. An address inside a name
@@ -41,11 +42,15 @@ lbl_XXXXXXXX):
                                 games/mkgp2/config/symbols.txt [--apply]
 
 The decomp's names are its authors' reading of the code. Where a function
-already has a name and the decomp's differs, the name is kept, unless
---rename-differing is given: then the decomp's is taken (except for names
-hand-written code uses). Its code is matched against the original, so its
-names for SDK functions are better than tools/sigmatch.py's signature matches,
-and it renames its own functions as it learns more about them.
+or an object already has a name and the decomp's differs, the name is kept,
+unless --rename-differing is given: then the decomp's is taken (except for
+names hand-written code uses, and for objects of another size than the
+decomp's, such as one half of its 8-byte time). Its code is matched against
+the original, so its names for SDK functions are better than
+tools/sigmatch.py's signature matches, and it renames its own functions and
+data as it learns more about them. Two symbols can swap names this way
+(GetBaseSpeedMin and GetBaseSpeedMax): a name given up by a symbol renamed
+later in the run is taken without an address added.
 """
 
 from __future__ import annotations
@@ -254,6 +259,8 @@ def main() -> int:
             return stem
         return f"{stem}_{address_map[suffix]:08X}" if suffix in address_map else stem
 
+    suffixed: list[tuple[str, str]] = []  # (the decomp's name, with this release's address added)
+
     def new_name(name: str, address: int) -> str | None:
         """The decomp's name for the symbol at `address` here, or None if it cannot be used."""
         name = translate(name)
@@ -263,7 +270,9 @@ def main() -> int:
             # Two decomp symbols can share a name once an address is dropped
             # (DeadCounter_Set_ced48 and _806d0fb8): tell them apart by this
             # release's address.
-            name = f"{name}_{address:08X}"
+            plain, name = name, f"{name}_{address:08X}"
+            if name not in used and name not in reserved:
+                suffixed.append((plain, name))
         if name in used or name in reserved:
             return None
         used.add(name)
@@ -289,15 +298,17 @@ def main() -> int:
                 differ.append((b, a.name))
             elif b.name in (translated, f"{translated}_{b.address:08X}"):
                 counts[kind][1] += 1
-            elif (args.rename_differing and kind == "functions" and b.name not in reserved
-                    and base(b.name) != base(translated)):
-                # Objects are left alone: their names are more often the
-                # decomp's own guesses, and few were named another way.
+            elif (args.rename_differing and b.name not in reserved and base(b.name) != base(translated)
+                    and (kind == "functions" or a.size == b.size)):
+                # An object of another size is a part or a whole of the
+                # decomp's (g_voiceStreamTimeHi, the first half of its
+                # g_voiceStreamTime): its name would say the wrong thing.
                 name = new_name(a.name, b.address)
                 if name is None:
                     skipped.append((b, a.name))
                     return
                 renamed.append((b.name, name))
+                used.discard(b.name)  # free for a symbol the decomp has given it to
                 replacements[b.line] = [f"{name} = {b.section}:0x{b.address:08X};{b.rest}"]
             else:
                 differ.append((b, a.name))
@@ -336,6 +347,20 @@ def main() -> int:
                 name = f"lbl_{address:08X}"
             new_lines.append(f"{name} = {target.section}:0x{address:08X};{attrs}")
         replacements[target.line] = new_lines
+
+    # A name that was another symbol's when it was given out, and that symbol
+    # has since been renamed (two functions that swap names): the address
+    # added to tell them apart is not needed.
+    for plain, name in suffixed:
+        if plain in used or plain in reserved or name not in used:
+            continue
+        for new_lines in replacements.values():
+            for k, text in enumerate(new_lines):
+                if text.startswith(f"{name} = "):
+                    new_lines[k] = plain + text[len(name):]
+        used.discard(name)
+        used.add(plain)
+        renamed = [(old, plain if new == name else new) for old, new in renamed]
 
     print(f"functions: {len(other.functions)} and {len(ours.functions)}; {len(function_pairs)} paired "
           f"({functions.by_position} by position, {functions.by_distance} by address; {functions.dropped} "

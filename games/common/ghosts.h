@@ -117,9 +117,10 @@ void after_frame(gekko::u8* base, const Layout& layout);
 void on_finish(gekko::u8* base, const Layout& layout, double seconds);
 
 // The result's card updates: whether the ghost just beaten counts as the
-// staff ghost (GP 2's fn_801D611C), and whether beating the target time
-// counts in the cabinet's play statistics (PlayStats_IncTaBestRecord: only
-// when it unlocks the staff ghost, as in the arcade).
+// staff ghost (GP 2's PlayerProgress_MarkCourseVisited), and whether beating
+// the target time counts in the cabinet's play statistics
+// (PlayStats_IncTaBestRecord: only when it unlocks the staff ghost, as in the
+// arcade).
 bool counts_as_staff();
 bool counts_target_time();
 

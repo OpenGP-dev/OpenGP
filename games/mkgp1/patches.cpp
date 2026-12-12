@@ -21,8 +21,8 @@ namespace guest {
 // The arcade library's coin set-up (the same code as GP 2's): copies the coin
 // settings from the system backup to 80577740. Its restart into the test menu
 // is at 8024BBC4, and start-up reads the kept memory back at 8024BCBC.
-PPC_FUNC(fn_8024DEDC) {
-  __imp__fn_8024DEDC(ctx, base);
+PPC_FUNC(AmCoin_Init) {
+  __imp__AmCoin_Init(ctx, base);
   arcade::on_coin_setup(base, 0x80577740u);
 }
 
@@ -97,21 +97,21 @@ PPC_FUNC(DVDConvertPathToEntrynum) {
   sdk_hle::convert_path_to_entrynum(ctx, base, kFs, __imp__DVDConvertPathToEntrynum);
 }
 
-// The culling frustum builder (GP 2's fn_80138184, called from the same
+// The culling frustum builder (the same code as GP 2's, called from the same
 // CObj_UpdatePerspParam and Scene3D_SetupProjection): widened in widescreen
 // (widescreen.h).
-PPC_FUNC(fn_8010948C) {
+PPC_FUNC(Frustum_Build) {
   widescreen::widen_frustum(ctx);
-  __imp__fn_8010948C(ctx, base);
+  __imp__Frustum_Build(ctx, base);
 }
 
-// The Ranking Password's encoder (GP 2's fn_8018AD04, simpler): packs a Time
-// Attack run (the card's name, character, class, course, time) into 24
+// The Ranking Password's encoder (GP 2's TaPassword_Build, simpler): packs a
+// Time Attack run (the card's name, character, class, course, time) into 24
 // characters, kept at 80553F38 with a flag at 805B8C40 saying they're there.
 // GP 1 prints them on the Mario Card rather than showing them. Time Attack's
 // result (fn_801860CC) calls it, returning to 80186308, whether or not a card
 // is in play (805B8A54, which the result keeps at +0x28, as GP 2's keeps
-// Sci2Card_GetByteFlag1224); the card's printout (fn_801ED6B8) calls it too,
+// Sci2Card_IsCardInReader); the card's printout (fn_801ED6B8) calls it too,
 // for the time kept on the card.
 PPC_FUNC(fn_8020416C) {
   const gekko::u32 from = ctx.lr;
