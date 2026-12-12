@@ -7,31 +7,33 @@
 #include "status.h"
 
 #include "camera_use.h"
+#include "ppc_addresses.h"
 
 namespace game_status {
 
 namespace {
 
-// The scene the game is in (g_currentSceneState): the game sets it as it
-// goes from scene to scene (SetSyncTarget, 8009B558), and linked cabinets
-// compare it to stay in step.
-constexpr gekko::u32 kScene = 0x806CED74;
+namespace addr = guest::addr;
+
+// The scene the game is in: the game sets it as it goes from scene to scene
+// (SetSyncTarget, 8009B558), and linked cabinets compare it to stay in step.
+constexpr gekko::u32 kScene = addr::g_currentSceneState;
 
 constexpr RaceGlobals kRace = {
     .characters = 13,
     .cups = 8,
-    .game_mode = 0x806D0EF4,
-    .character = 0x806D0EBC,
-    .cup = 0x806CED68,  // cup select's order: Yoshi, Mario, Waluigi, DK, ... (clFlowCup_Update)
-    .long_layout = 0x806D0EC8,
-    .reverse = 0x806D0ED0,
-    .round = 0x806D0EF8,
-    .engine = 0x806D0F2C,
-    .started = 0x806D0EC0,
-    .ended = 0x806D0EE9,
-    .position = 0x806D0FA0,
-    .lap = 0x806D0FA4,
-    .laps = 0x806D0FA8,
+    .game_mode = addr::g_gameMode,
+    .character = addr::g_characterId,
+    .cup = addr::g_cupId,  // cup select's order: Yoshi, Mario, Waluigi, DK, ... (clFlowCup_Update)
+    .long_layout = addr::g_longRoundFlag,
+    .reverse = addr::g_reverseRoundFlag,
+    .round = addr::g_roundIndex,
+    .engine = addr::g_ccClass,
+    .started = addr::g_raceStarted,
+    .ended = addr::g_raceEnded,
+    .position = addr::g_finalRacePosition,
+    .lap = addr::g_currentLap,
+    .laps = addr::g_totalLaps,
 };
 
 }  // namespace
@@ -82,6 +84,6 @@ void read(const gekko::u8* base, app::GameStatus* s) {
   if (chosen) read_race(base, kRace, on_track, s);
 }
 
-bool link_error(const gekko::u8* base) { return base[0x806D0DF1] != 0; }
+bool link_error(const gekko::u8* base) { return base[addr::g_pcbLinkError] != 0; }
 
 }  // namespace game_status

@@ -11,6 +11,7 @@
 #include "calibration.h"
 #include "camera_use.h"
 #include "ghosts.h"
+#include "ppc_addresses.h"
 #include "ppc_recomp_shared.h"
 #include "ranking.h"
 #include "sdk_hle.h"
@@ -19,19 +20,19 @@
 namespace guest {
 
 // The arcade library's coin set-up (the same code as GP 2's): copies the coin
-// settings from the system backup to 80577740. Its restart into the test menu
+// settings from the system backup to its state. Its restart into the test menu
 // is at 8024BBC4, and start-up reads the kept memory back at 8024BCBC.
 PPC_FUNC(AmCoin_Init) {
   __imp__AmCoin_Init(ctx, base);
-  arcade::on_coin_setup(base, 0x80577740u);
+  arcade::on_coin_setup(base, addr::amcoin_state_bss_80577740);
 }
 
-// Start-up (GP 2's GameBoot_Init): reads the settings (804B3B40) from the
+// Start-up (GP 2's GameBoot_Init): reads the settings (g_backupData) from the
 // backup, or sets their defaults (80079048), before the device check.
 PPC_FUNC(fn_8007A5CC) {
   __imp__fn_8007A5CC(ctx, base);
-  camera_use::on_settings_loaded(base, 0x804B3B40u);
-  cabinet::on_settings_loaded(base, 0x804B3B40u);
+  camera_use::on_settings_loaded(base, addr::g_backupData);
+  cabinet::on_settings_loaded(base, addr::g_backupData);
 }
 
 // The wheel and pedal calibration (as in GP 2): always a new backup's
@@ -53,8 +54,8 @@ PPC_FUNC(JvsInput_SetBrakeCalibration) {
 
 // The card reader's weekly cleaning (as in GP 2, which says more): never
 // due, as the cards are files. The time is at +0x18 of the settings block
-// (804B3B40), and the card reader's set-up asks with 168 hours (801C952C,
-// 801C96EC).
+// (g_backupData), and the card reader's set-up asks with 168 hours
+// (801C952C, 801C96EC).
 PPC_FUNC(Backup_GetMinutesSinceBoot) {
   __imp__Backup_GetMinutesSinceBoot(ctx, base);
   if (ctx.gpr[3] & 0xFF)
@@ -62,22 +63,20 @@ PPC_FUNC(Backup_GetMinutesSinceBoot) {
   ctx.gpr[3] = 0;
 }
 
-// The media board's "this cabinet's address" (as in GP 2), with the
-// cabinets' list at 8036B790.
+// The media board's "this cabinet's address" (as in GP 2).
 PPC_FUNC(acModifyMyIPaddr) {
-  cabinet::on_modify_address(base, 0x804B3B40u, 0x8036B790u, &ctx.gpr[3]);
+  cabinet::on_modify_address(base, addr::g_backupData, addr::g_pcbIpTable, &ctx.gpr[3]);
   __imp__acModifyMyIPaddr(ctx, base);
 }
 
-// The LINK screen (as in GP 2), with its
-// timer at 805B8958.
+// The LINK screen (as in GP 2).
 PPC_FUNC(BootPCBCheck_Init) {
   __imp__BootPCBCheck_Init(ctx, base);
-  cabinet::on_link_screen_start(base, 0x805B8958u);
+  cabinet::on_link_screen_start(base, addr::PCBCheckRecv_bss_805B8958);
 }
 
 PPC_FUNC(fn_801B0BD4) {
-  cabinet::on_link_screen_frame(base, 0x805B8958u);
+  cabinet::on_link_screen_frame(base, addr::PCBCheckRecv_bss_805B8958);
   __imp__fn_801B0BD4(ctx, base);
 }
 
@@ -93,7 +92,7 @@ PPC_FUNC(StrPcb_StateTick) {
 // which scans every file's name calling tolower() per character, stalled
 // them for tens of milliseconds.
 PPC_FUNC(DVDConvertPathToEntrynum) {
-  static constexpr sdk_hle::DvdFs kFs{-0x4D38, -0x4D44, -0x4D40, -0x4D34, 0x8040F510u};
+  static constexpr sdk_hle::DvdFs kFs{-0x4D38, -0x4D44, -0x4D40, -0x4D34, addr::tolower_data_8040F510};
   sdk_hle::convert_path_to_entrynum(ctx, base, kFs, __imp__DVDConvertPathToEntrynum);
 }
 
@@ -107,22 +106,24 @@ PPC_FUNC(Frustum_Build) {
 
 // The Ranking Password's encoder (GP 2's TaPassword_Build, simpler): packs a
 // Time Attack run (the card's name, character, class, course, time) into 24
-// characters, kept at 80553F38 with a flag at 805B8C40 saying they're there.
+// characters, kept in g_taPasswordText with a flag (g_taPasswordValid) saying
+// they're there.
 // GP 1 prints them on the Mario Card rather than showing them. Time Attack's
 // result (fn_801860CC) calls it, returning to 80186308, whether or not a card
-// is in play (805B8A54, which the result keeps at +0x28, as GP 2's keeps
+// is in play (g_cardInReader, which the result keeps at +0x28, as GP 2's keeps
 // Sci2Card_IsCardInReader); the card's printout (fn_801ED6B8) calls it too,
 // for the time kept on the card.
 PPC_FUNC(fn_8020416C) {
   const gekko::u32 from = ctx.lr;
   __imp__fn_8020416C(ctx, base);
-  if (from == 0x80186308u && base[0x805B8A54u] && base[0x805B8C40u]) ranking::on_password(base, 0x80553F38u);
+  if (from == 0x80186308u && base[addr::g_cardInReader] && base[addr::g_taPasswordValid])
+    ranking::on_password(base, addr::g_taPasswordText);
 }
 
 // Time Attack ghosts (ghosts.h), in GP 2's code (TaMode_*), here at 50cc
 // (g_ccClass 0). fn_801F8DA0 (TaMode_Init) makes the ghost's kart when the
 // card's byte (g_playerData + 0x84 + the course's index) is 1, copying it to
-// 805B8BA8: fn_800567A8 (CarObject_Init) with the staff ghost's character from
+// g_taGhostEnabled: fn_800567A8 (CarObject_Init) with the staff ghost's character from
 // the table at 80400FD8, returning to 801F9168 (the player's kart returns to
 // 801F8FB4); then loads the disc's file with DVDFile_LoadSync, returning to
 // 801F91B4, for the frames at 805B8B90 (and 805B8B98, which the mode's
@@ -139,17 +140,17 @@ PPC_FUNC(fn_8020416C) {
 namespace {
 constexpr ghosts::Layout kGhosts{
     .game = ghosts::kGp1,
-    .cup = 0x805B7C30u,
-    .long_layout = 0x805B8A90u,
-    .reverse = 0x805B8A98u,
-    .engine = 0x805B8AF0u,
-    .card = 0x80553260u,
+    .cup = addr::g_cupId,
+    .long_layout = addr::g_longRoundFlag,
+    .reverse = addr::g_reverseRoundFlag,
+    .engine = addr::g_ccClass,
+    .card = addr::g_playerData,
     .unlocked = 0x84,
     .beaten = 0x9C,
-    .ghost_on = 0x805B8BA8u,
-    .ghost_car = 0x805B8BA0u,
-    .ghost_count = 0x805B8B94u,
-    .player_car = 0x80553720u,
+    .ghost_on = addr::g_taGhostEnabled,
+    .ghost_car = addr::g_taGhostCar,
+    .ghost_count = addr::TaMode_FrameUpdate_bss_805B8B94,
+    .player_car = addr::g_carObjects,
     .car_object = 0x20,
     .coins = 0x2A8,
 };
@@ -183,7 +184,7 @@ PPC_FUNC(DVDFile_LoadSync) {
   }
   const gekko::u32 from = ctx.lr, name = ctx.gpr[3];
   ctx.gpr[3] = (static_cast<gekko::u32>(frames->size()) + 31u) & ~31u;
-  ctx.lr = 0x80037F10u;
+  ctx.lr = addr::DVDFile_LoadSync + 0x2C;
   fn_8003E2C4(ctx, base);
   ctx.lr = from;
   if (const gekko::u32 buffer = ctx.gpr[3]) {
