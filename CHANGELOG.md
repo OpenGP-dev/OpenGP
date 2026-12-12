@@ -8,6 +8,7 @@
 - The notes no longer say GP 2 may use the ODE physics library: the one function that matched ODE's signature is the game's own
 - `tools/decompnames.py` and `tools/crossmatch.py`: `--rename-differing` renames data objects too (`decompnames.py` only where they are the decomp's size, so the halves of an 8-byte time keep their names), and two functions that swap names each take the other's, without an address added
 - The naming tools leave alone functions that hand-written code overrides through a macro (`MENU_SCREEN_UPDATE`) or calls directly, as renaming them breaks the game's build
+- The recompiler writes `ppc_addresses.h`, with the address of every function and named data object, and both games' patches use it instead of numbers (`addr::g_backupData`). GP 1 gives six more of its data objects GP 2's names for this
 
 ## 1.1.1 (12/12/2026)
 

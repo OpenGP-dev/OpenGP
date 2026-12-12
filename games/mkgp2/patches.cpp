@@ -14,6 +14,7 @@
 #include "ghosts.h"
 #include "link_pace.h"
 #include "menu_back.h"
+#include "ppc_addresses.h"
 #include "ppc_recomp_shared.h"
 #include "ranking.h"
 #include "sdk_hle.h"
@@ -34,20 +35,20 @@ PPC_FUNC(fn_8014EDC0) {
 }
 
 // The arcade library's coin set-up: copies the coin settings from the system
-// backup (SegaBoot's, normally set in its test menu) to 80690AA0. Its restart
+// backup (SegaBoot's, normally set in its test menu) to its state. Its restart
 // into the test menu is at 802878CC, and start-up reads the kept memory back
 // at 802879C4.
 PPC_FUNC(AmCoin_Init) {
   __imp__AmCoin_Init(ctx, base);
-  arcade::on_coin_setup(base, 0x80690AA0u);
+  arcade::on_coin_setup(base, addr::amcoin_state_bss_80690AA0);
 }
 
-// Start-up: reads the settings (805986C0) from the backup, or sets their
+// Start-up: reads the settings (g_backupData) from the backup, or sets their
 // defaults, before the device check.
 PPC_FUNC(GameBoot_Init) {
   __imp__GameBoot_Init(ctx, base);
-  camera_use::on_settings_loaded(base, 0x805986C0u);
-  cabinet::on_settings_loaded(base, 0x805986C0u);
+  camera_use::on_settings_loaded(base, addr::g_backupData);
+  cabinet::on_settings_loaded(base, addr::g_backupData);
 }
 
 // The wheel and pedal calibration: always a new backup's (calibration.h).
@@ -82,21 +83,21 @@ PPC_FUNC(Backup_GetMinutesSinceBoot) {
 }
 
 // The media board's "this cabinet's address" (acModifyMyIPaddr), which
-// start-up calls with its address from the cabinets' list (803FD910).
+// start-up calls with its address from the cabinets' list (g_pcbIpTable).
 PPC_FUNC(acModifyMyIPaddr) {
-  cabinet::on_modify_address(base, 0x805986C0u, 0x803FD910u, &ctx.gpr[3]);
+  cabinet::on_modify_address(base, addr::g_backupData, addr::g_pcbIpTable, &ctx.gpr[3]);
   __imp__acModifyMyIPaddr(ctx, base);
 }
 
 // The LINK screen, where the game looks for the other cabinets as it starts:
-// its timer is at 806D0E1C (see cabinet.h).
+// its timer is PCBCheckRecv_bss_806D0E1C (see cabinet.h).
 PPC_FUNC(BootPCBCheck_Init) {
   __imp__BootPCBCheck_Init(ctx, base);
-  cabinet::on_link_screen_start(base, 0x806D0E1Cu);
+  cabinet::on_link_screen_start(base, addr::PCBCheckRecv_bss_806D0E1C);
 }
 
 PPC_FUNC(BootPCBCheck_Poll) {
-  cabinet::on_link_screen_frame(base, 0x806D0E1Cu);
+  cabinet::on_link_screen_frame(base, addr::PCBCheckRecv_bss_806D0E1C);
   __imp__BootPCBCheck_Poll(ctx, base);
 }
 
@@ -112,7 +113,7 @@ PPC_FUNC(StrPcb_StateTick) {
 // which scans every file's name calling tolower() per character, stalled
 // them for tens of milliseconds.
 PPC_FUNC(DVDConvertPathToEntrynum) {
-  static constexpr sdk_hle::DvdFs kFs{-0x4EB8, -0x4EC4, -0x4EC0, -0x4EB4, 0x804F4738u};
+  static constexpr sdk_hle::DvdFs kFs{-0x4EB8, -0x4EC4, -0x4EC0, -0x4EB4, addr::tolower_data_804F4738};
   sdk_hle::convert_path_to_entrynum(ctx, base, kFs, __imp__DVDConvertPathToEntrynum);
 }
 
@@ -124,13 +125,13 @@ PPC_FUNC(DVDConvertPathToEntrynum) {
 // times: a frozen frame.
 namespace {
 constexpr link_pace::Layout kLinkLayout{
-    .scene = 0x806CED74u,
+    .scene = addr::g_currentSceneState,
     .race_first = 0x25,
     .race_last = 0x2D,
-    .link_active = 0x806D0DF0u,
-    .host_flag = 0x806D0F0Cu,
-    .ring_read = 0x806D0DFCu,
-    .ring_write = 0x806D0E00u,
+    .link_active = addr::g_pcbCommEnabled,
+    .host_flag = addr::g_isCommHost,
+    .ring_read = addr::g_ringReadIdx,
+    .ring_write = addr::g_ringWriteIdx,
     .ring_mask = 63,
 };
 }  // namespace
@@ -139,7 +140,7 @@ PPC_FUNC(PCBComm_Process) {
   const gekko::u32 receive = ctx.gpr[3], send = ctx.gpr[4], from = ctx.lr;
   const auto start = std::chrono::steady_clock::now();
   __imp__PCBComm_Process(ctx, base);
-  if (from == 0x8009DD70u) link_pace::on_freeze();
+  if (from == addr::VSMode_FrameUpdate + 0x2B4) link_pace::on_freeze();
   if (receive == 1 && send == 1) {
     const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start).count();
     link_pace::on_frame(base, kLinkLayout, static_cast<gekko::u64>(ns));
@@ -150,7 +151,7 @@ PPC_FUNC(RingBuffer_GetKartSlot) {
   const int cabinet = static_cast<int>(ctx.gpr[3]);
   const gekko::u32 from = ctx.lr;
   __imp__RingBuffer_GetKartSlot(ctx, base);
-  if (from == 0x8009DD08u && ctx.gpr[3] && base[kLinkLayout.host_flag] == 1)
+  if (from == addr::VSMode_FrameUpdate + 0x24C && ctx.gpr[3] && base[kLinkLayout.host_flag] == 1)
     link_pace::on_queue_check(base, ctx.gpr[3], 0x22, cabinet);
 }
 
@@ -161,21 +162,23 @@ PPC_FUNC(Frustum_Build) {
 }
 
 // The Ranking Password's encoder: packs a Time Attack run (time, course,
-// character, kart, the card's name...) into 25 characters, kept at 80677B64
-// with a flag at 806D12F8 (-0x5688(r13)) saying they're there. Time Attack's
-// result screen (clCSSceneAccoladeTA's Update) calls it, returning to
-// 8021CC00, before it shows "Internet ranking password", which it does only
-// with a Mario Card in the reader; the card's printout
+// character, kart, the card's name...) into 25 characters, kept in
+// g_taPasswordText with a flag (g_taPasswordValid, -0x5688(r13)) saying
+// they're there. Time Attack's result screen (clCSSceneAccoladeTA's Update)
+// calls it, returning to 8021CC00 (a number, as the Update's name is mangled),
+// before it shows "Internet ranking password", which it does only with a
+// Mario Card in the reader; the card's printout
 // (Sci2Card_BuildScoreReceiptLine) calls it too.
 PPC_FUNC(TaPassword_Build) {
   const gekko::u32 from = ctx.lr;
   __imp__TaPassword_Build(ctx, base);
-  if (from == 0x8021CC00u && base[0x806D12F8u]) ranking::on_password(base, 0x80677B64u);
+  if (from == 0x8021CC00u && base[addr::g_taPasswordValid])
+    ranking::on_password(base, addr::g_taPasswordText);
 }
 
 // Time Attack ghosts (ghosts.h). TaMode_Init makes the ghost's kart at 150cc
 // when the card's byte (g_playerData + 0x48 + the course's index) is 1,
-// copying it to 806D1000: CarObject_Init(ghost, 4, character, 2, 3, ...),
+// copying it to g_taGhostEnabled: CarObject_Init(ghost, 4, character, 2, 3, ...),
 // returning to 800A3A00 (the player's kart returns to 800A3818), then loads
 // the disc's file with DVDFile_LoadSync, returning to 800A3A4C, for the frames
 // at 806D0FE8 (and 806D0FF0, which clGameTimeAttack's destructor frees), their
@@ -190,17 +193,17 @@ PPC_FUNC(TaPassword_Build) {
 namespace {
 constexpr ghosts::Layout kGhosts{
     .game = ghosts::kGp2,
-    .cup = 0x806CED68u,
-    .long_layout = 0x806D0EC8u,
-    .reverse = 0x806D0ED0u,
-    .engine = 0x806D0F2Cu,
-    .card = 0x805D21E0u,
+    .cup = addr::g_cupId,
+    .long_layout = addr::g_longRoundFlag,
+    .reverse = addr::g_reverseRoundFlag,
+    .engine = addr::g_ccClass,
+    .card = addr::g_playerData,
     .unlocked = 0x48,
     .beaten = 0x88,
-    .ghost_on = 0x806D1000u,
-    .ghost_car = 0x806D0FF8u,
-    .ghost_count = 0x806D0FECu,
-    .player_car = 0x805D2740u,
+    .ghost_on = addr::g_taGhostEnabled,
+    .ghost_car = addr::g_taGhostCar,
+    .ghost_count = addr::TaMode_FrameUpdate_bss_806D0FEC,
+    .player_car = addr::g_carObjects,
     .car_object = 0x2C,
     .coins = 0x2CC,
 };
@@ -213,9 +216,9 @@ PPC_FUNC(TaMode_Init) {
 }
 
 PPC_FUNC(CarObject_Init) {
-  if (ctx.lr == 0x800A3818u) {
+  if (ctx.lr == addr::TaMode_Init + 0x1F8) {
     ghosts::on_player_kart(static_cast<int>(ctx.gpr[5]), static_cast<int>(ctx.gpr[7]));
-  } else if (ctx.lr == 0x800A3A00u) {
+  } else if (ctx.lr == addr::TaMode_Init + 0x3E0) {
     int character = static_cast<int>(ctx.gpr[5]), kart = static_cast<int>(ctx.gpr[7]);
     ghosts::on_ghost_kart(&character, &kart);
     ctx.gpr[5] = static_cast<gekko::u32>(character);
@@ -227,14 +230,14 @@ PPC_FUNC(CarObject_Init) {
 // The ghost's file: OpenGP's frames in a buffer of their own, from the
 // allocator DVDFile_LoadSync uses (AllocArray, 32-byte aligned).
 PPC_FUNC(DVDFile_LoadSync) {
-  const std::vector<gekko::u8>* frames = ctx.lr == 0x800A3A4Cu ? ghosts::frames() : nullptr;
+  const std::vector<gekko::u8>* frames = ctx.lr == addr::TaMode_Init + 0x42C ? ghosts::frames() : nullptr;
   if (!frames) {
     __imp__DVDFile_LoadSync(ctx, base);
     return;
   }
   const gekko::u32 from = ctx.lr, name = ctx.gpr[3];
   ctx.gpr[3] = (static_cast<gekko::u32>(frames->size()) + 31u) & ~31u;
-  ctx.lr = 0x8003464Cu;
+  ctx.lr = addr::DVDFile_LoadSync + 0x2C;
   AllocArray(ctx, base);
   ctx.lr = from;
   if (const gekko::u32 buffer = ctx.gpr[3]) {
@@ -265,21 +268,21 @@ PPC_FUNC(CarObject_ApplyInput) {
 PPC_FUNC(RenderObj_UseItem) {
   const gekko::u32 from = ctx.lr;
   __imp__RenderObj_UseItem(ctx, base);
-  if (from == 0x800A2884u && (ctx.gpr[3] & 0xFF)) ghosts::on_item_used();
+  if (from == addr::TaMode_FrameUpdate + 0x30C && (ctx.gpr[3] & 0xFF)) ghosts::on_item_used();
 }
 
 PPC_FUNC(TaRecord_InsertResult) {
-  if (ctx.lr == 0x800A3040u) ghosts::on_finish(base, kGhosts, ctx.fpr[1].d0());
+  if (ctx.lr == addr::TaMode_FrameUpdate + 0xAC8) ghosts::on_finish(base, kGhosts, ctx.fpr[1].d0());
   __imp__TaRecord_InsertResult(ctx, base);
 }
 
 PPC_FUNC(PlayerProgress_MarkCourseVisited) {
-  if (ctx.lr == 0x800A3094u && !ghosts::counts_as_staff()) return;
+  if (ctx.lr == addr::TaMode_FrameUpdate + 0xB1C && !ghosts::counts_as_staff()) return;
   __imp__PlayerProgress_MarkCourseVisited(ctx, base);
 }
 
 PPC_FUNC(PlayStats_IncTaBestRecord) {
-  if (ctx.lr == 0x800A30F0u && !ghosts::counts_target_time()) return;
+  if (ctx.lr == addr::TaMode_FrameUpdate + 0xB78 && !ghosts::counts_target_time()) return;
   __imp__PlayStats_IncTaBestRecord(ctx, base);
 }
 
@@ -297,7 +300,7 @@ namespace {
 constexpr gekko::u32 kStarts[] = {0x09};
 constexpr gekko::u32 kStops[] = {0x0B, 0x0D, 0x0F, 0x15, 0x17, 0x19, 0x1B, 0x21, 0x22};
 constexpr gekko::u32 kBack[] = {0x0D, 0x0F, 0x13, 0x15, 0x17, 0x19, 0x1B, 0x21, 0x22};
-constexpr menu_back::Menus kMenus{0x806CED74, kStarts, kStops, kBack};
+constexpr menu_back::Menus kMenus{addr::g_currentSceneState, kStarts, kStops, kBack};
 }  // namespace
 
 #define MENU_SCREEN_UPDATE(name)                                    \

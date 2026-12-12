@@ -8,29 +8,32 @@
 #include "status.h"
 
 #include "camera_use.h"
+#include "ppc_addresses.h"
 
 namespace game_status {
 
 namespace {
 
-// g_currentSceneState, set by fn_801F0F14 (GP 2's SetSyncTarget).
-constexpr gekko::u32 kScene = 0x805B7C3C;
+namespace addr = guest::addr;
+
+// The scene the game is in, set by fn_801F0F14 (GP 2's SetSyncTarget).
+constexpr gekko::u32 kScene = addr::g_currentSceneState;
 
 constexpr RaceGlobals kRace = {
     .characters = 11,
     .cups = 6,
-    .game_mode = 0x805B8AC0,
-    .character = 0x805B8A84,
-    .cup = 0x805B7C30,
-    .long_layout = 0x805B8A90,
-    .reverse = 0x805B8A98,
-    .round = 0x805B8AC4,
-    .engine = 0x805B8AF0,
-    .started = 0x805B8A88,
-    .ended = 0x805B8AB1,
-    .position = 0x805B8B50,
-    .lap = 0x805B8B54,
-    .laps = 0x805B8B58,
+    .game_mode = addr::g_gameMode,
+    .character = addr::g_characterId,
+    .cup = addr::g_cupId,
+    .long_layout = addr::g_longRoundFlag,
+    .reverse = addr::g_reverseRoundFlag,
+    .round = addr::g_roundIndex,
+    .engine = addr::g_ccClass,
+    .started = addr::g_raceStarted,
+    .ended = addr::g_raceEnded,
+    .position = addr::g_finalRacePosition,
+    .lap = addr::g_currentLap,
+    .laps = addr::g_totalLaps,
     .engines = {"50cc", "150cc", nullptr},  // GP 1 has two classes
 };
 
@@ -78,7 +81,7 @@ void read(const gekko::u8* base, app::GameStatus* s) {
   if (chosen) read_race(base, kRace, on_track, s);
 }
 
-// The flag GP 2 keeps at 806D0DF1, read by the same overlay (801B1D90).
-bool link_error(const gekko::u8* base) { return base[0x805B8935] != 0; }
+// As in GP 2, read by the same overlay (801B1D90).
+bool link_error(const gekko::u8* base) { return base[addr::g_pcbLinkError] != 0; }
 
 }  // namespace game_status

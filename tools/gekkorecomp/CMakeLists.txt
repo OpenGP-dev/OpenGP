@@ -20,6 +20,7 @@ function(opengp_recompile target)
   cmake_parse_arguments(ARG "" "CONFIG;FILE_COUNT;OUTPUT_DIR;DOL;SYMBOLS" "DEPENDS" ${ARGN})
   set(outputs
     ${ARG_OUTPUT_DIR}/ppc_recomp_shared.h
+    ${ARG_OUTPUT_DIR}/ppc_addresses.h
     ${ARG_OUTPUT_DIR}/ppc_func_mapping.cpp)
   math(EXPR last "${ARG_FILE_COUNT} - 1")
   foreach(i RANGE 0 ${last})

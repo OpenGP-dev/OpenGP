@@ -124,13 +124,14 @@ decomp's (or GP 2's), which picks up the decomp's own renames and corrects signa
 (its code is matched against the original). `decompnames.py` renames an object only where it is
 the decomp's size: one that is half of the decomp's 8-byte time keeps its own name. Names
 hand-written code uses are kept: overrides (`PPC_FUNC(AmCoin_Init)`, or a macro that makes one,
-such as `MENU_SCREEN_UPDATE`), calls (`AllocArray(ctx, base)`) and `recomp.toml` hooks. Where two
+such as `MENU_SCREEN_UPDATE`), calls (`AllocArray(ctx, base)`), `recomp.toml` hooks and
+addresses (`addr::g_backupData`, from the generated `ppc_addresses.h`). Where two
 functions swap names (`GetBaseSpeedMin` and `GetBaseSpeedMax`), each takes the other's.
 
 A class's methods have the names the decomp's compiler gives them (`Update__11clFlowEntryFv` is
 `clFlowEntry::Update()`). The recompiler makes a C++ name of one by adding its address
 (`Update_11clFlowEntryFv_801B9D90`), so hand-written code that overrides or calls one keeps a
-plain name for it instead (`clFlowClass_Update`).
+plain name for it instead (`clFlowClass_Update`), and a call site inside one stays a number.
 
 Where one release has merged or split objects the other has not (an 8-byte time in two 4-byte
 halves), pairing objects by size can slip, so `decompnames.py` keeps a pair of objects only if

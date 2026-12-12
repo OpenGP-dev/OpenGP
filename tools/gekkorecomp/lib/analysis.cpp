@@ -46,7 +46,11 @@ std::string sanitize_identifier(const std::string& name, u32 address) {
       "return", "short", "signed", "sizeof", "static", "static_assert", "static_cast", "struct",
       "switch", "template", "this", "thread_local", "throw", "true", "try", "typedef", "typeid",
       "typename", "union", "unsigned", "using", "virtual", "void", "volatile", "wchar_t",
-      "while", "xor", "xor_eq", "main", "ctx", "base", "ppc", "guest"};
+      "while", "xor", "xor_eq", "main", "ctx", "base", "ppc", "guest",
+      // Object-like macros from the C library and the platforms' headers (both
+      // games have an errno).
+      "errno", "stdin", "stdout", "stderr", "NULL", "EOF", "unix", "linux", "small", "near",
+      "far", "interface", "TRUE", "FALSE"};
   char fallback[32];
   std::snprintf(fallback, sizeof(fallback), "fn_%08X", address);
   if (name.empty()) return fallback;
@@ -86,11 +90,13 @@ bool Program::build(const Dol& dol, const SymbolFile* symbols, const Config& con
   functions_.clear();
   by_entry_.clear();
   object_sizes_.clear();
+  objects_.clear();
   warnings_.clear();
 
   std::map<u32, Function> fns;
   if (symbols) {
     for (const Symbol& s : symbols->symbols) {
+      if (s.type == Symbol::Type::Object) objects_.push_back(DataObject{s.address, s.name});
       if (s.type == Symbol::Type::Object && s.size) object_sizes_[s.address] = *s.size;
       if (s.type != Symbol::Type::Function) continue;
       if (!s.size || *s.size == 0) continue;

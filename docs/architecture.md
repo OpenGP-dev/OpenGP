@@ -169,6 +169,22 @@ PPC_FUNC(SomeFunction) {
 
 Hooks declared in `recomp.toml` are defined the same way, with `PPC_HOOK(Name) { ... }`.
 
+### Addresses (`ppc_addresses.h`)
+
+The recompiler also writes `ppc_addresses.h`, with a constant in `guest::addr` for each function
+(named as in the generated code) and each data object with a name of its own in `symbols.txt`.
+Placeholders (`lbl_XXXXXXXX`, `jumptable_XXXXXXXX` and the compiler's `@` names) are left out.
+Hand-written code uses these instead of numbers:
+
+```cpp
+cabinet::on_settings_loaded(base, addr::g_backupData);
+if (ctx.lr == addr::TaMode_Init + 0x1F8) { ... }  // called from TaMode_Init
+```
+
+A name missing from `symbols.txt` is then a build error, not a wrong address. Call sites inside
+functions that only have generated names (`fn_XXXXXXXX`), or mangled ones, stay numbers, as the
+naming tools keep every name hand-written code uses (see [game-files.md](game-files.md)).
+
 ## CPU runtime (`runtime/ppc`)
 
 ### Context

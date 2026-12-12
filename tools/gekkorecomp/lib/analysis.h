@@ -25,6 +25,12 @@ struct Function {
   std::string cpp_name;  // C++ identifier used in generated code
 };
 
+// A data object from the symbol file.
+struct DataObject {
+  u32 address = 0;
+  std::string symbol;
+};
+
 // How a load/store's address behaves; mirrors ppc::Mem in the runtime.
 enum class AccessKind { Ram, Mmio, GatherPipe, Checked };
 const char* access_kind_name(AccessKind k);
@@ -55,6 +61,7 @@ class Program {
   const Config& config() const { return *config_; }
   const std::vector<Function>& functions() const { return functions_; }
   const Function* function_at(u32 entry) const;  // function starting exactly at `entry`
+  const std::vector<DataObject>& objects() const { return objects_; }  // in symbol file order
   const std::vector<std::string>& warnings() const { return warnings_; }
 
   // Instruction word at `addr` with patches applied (0 if not in the DOL).
@@ -73,6 +80,7 @@ class Program {
   std::vector<Function> functions_;
   std::map<u32, std::size_t> by_entry_;
   std::map<u32, u32> object_sizes_;
+  std::vector<DataObject> objects_;
   std::vector<std::string> warnings_;
 };
 
