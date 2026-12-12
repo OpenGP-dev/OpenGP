@@ -4,11 +4,17 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdio>
 #include <cstdlib>
 #include <fstream>
 #include <iterator>
 #include <string_view>
 #include <thread>
+
+#if defined(__linux__) && __has_include(<gnu/libc-version.h>)
+#include <gnu/libc-version.h>
+#define OPENGP_HAVE_GLIBC 1
+#endif
 
 #include "analysis.h"
 #include "app/paths.h"
@@ -74,6 +80,115 @@ bool new_enough(const Package& package, const std::string& cxx) {
   std::error_code ec;
   fs::remove(probe, ec);
   return ok;
+}
+
+// Whether `cxx` can build a program with the system's headers and libraries,
+// which a system may leave out while keeping its compiler (SteamOS has no
+// <features.h>, the C library's). Else false, with the compiler's first error
+// in `why`.
+bool can_build(const Package& package, const std::string& cxx, std::string* why) {
+  const fs::path probe = package.home / "build" / "compiler-probe-program.cpp";
+  const fs::path exe = package.home / "build" / ("compiler-probe" + package.executable_suffix);
+  const std::string text =
+      "#include <cstdio>\n#include <string>\n#include <thread>\n"
+      "int main() { std::string s = \"OpenGP\"; std::thread t([&] { s += '!'; }); t.join(); "
+      "std::puts(s.c_str()); }\n";
+  if (!os::write_file_atomically(utf8(probe), text.data(), text.size())) return true;  // cannot tell
+  std::vector<std::string> command = {cxx, "-std=c++20", utf8(probe)};
+  command.insert(command.end(), package.link_flags.begin(), package.link_flags.end());
+  command.insert(command.end(), package.system_libs.begin(), package.system_libs.end());
+  command.insert(command.end(), {"-o", utf8(exe)});
+  const ProcessResult r = run_process(command);
+  std::error_code ec;
+  fs::remove(probe, ec);
+  fs::remove(exe, ec);
+  if (r.exit_code == 0) return true;
+  // The first line that says what is wrong, else the last.
+  std::string line, first, last;
+  for (std::size_t start = 0; start < r.output.size();) {
+    std::size_t end = r.output.find('\n', start);
+    if (end == std::string::npos) end = r.output.size();
+    line = r.output.substr(start, end - start);
+    start = end + 1;
+    if (line.empty()) continue;
+    last = line;
+    if (first.empty() && line.find("error") != std::string::npos) first = line;
+  }
+  if (why) *why = tail(first.empty() ? last : first, 200);
+  return false;
+}
+
+// Whether the package's folder can hold symbolic links, which the Linux
+// toolchain has many of. A drive formatted exFAT or FAT (a microSD card or a
+// USB stick) cannot: tar fails on each one.
+bool holds_symlinks(const fs::path& home) {
+#ifdef _WIN32
+  (void)home;
+  return true;  // Windows' toolchain has none, and making one needs privileges
+#else
+  const fs::path link = home / "build" / "symlink-test";
+  std::error_code ec;
+  fs::create_directories(link.parent_path(), ec);
+  fs::remove(link, ec);
+  fs::create_symlink("symlink-test-target", link, ec);
+  const bool ok = !ec;
+  fs::remove(link, ec);
+  return ok;
+#endif
+}
+
+// Where the toolchain goes when the package's folder cannot hold it: the
+// user's data folder, $XDG_DATA_HOME/OpenGP/toolchain or
+// ~/.local/share/OpenGP/toolchain. Empty where there is none.
+fs::path user_toolchain_dir() {
+#ifdef _WIN32
+  return {};
+#else
+  if (const char* data = std::getenv("XDG_DATA_HOME"); data && data[0] == '/')
+    return fs::path(data) / "OpenGP" / "toolchain";
+  if (const char* home = std::getenv("HOME"); home && home[0] == '/')
+    return fs::path(home) / ".local" / "share" / "OpenGP" / "toolchain";
+  return {};
+#endif
+}
+
+// The package's own compiler: in its toolchain/ folder, or in the user's (see
+// user_toolchain_dir) if it went there. Where it would go in the package if it
+// is in neither yet.
+fs::path toolchain_compiler(const Package& package) {
+  const fs::path in_package = package.home / "toolchain" / package.toolchain_dir / package.toolchain_cxx;
+  std::error_code ec;
+  if (fs::exists(in_package, ec)) return in_package;
+  if (const fs::path user = user_toolchain_dir(); !user.empty()) {
+    const fs::path in_user = user / package.toolchain_dir / package.toolchain_cxx;
+    if (fs::exists(in_user, ec)) return in_user;
+  }
+  return in_package;
+}
+
+// Whether this system's C library is glibc `version` ("2.36") or later, which
+// the programs a toolchain builds may need. True when no version is needed.
+bool has_glibc(const std::string& version) {
+  if (version.empty()) return true;
+#ifdef OPENGP_HAVE_GLIBC
+  auto parse = [](const char* text, int* major, int* minor) {
+    return std::sscanf(text, "%d.%d", major, minor) == 2;
+  };
+  int need_major = 0, need_minor = 0, major = 0, minor = 0;
+  if (!parse(version.c_str(), &need_major, &need_minor)) return true;
+  if (!parse(gnu_get_libc_version(), &major, &minor)) return true;  // cannot tell
+  return major > need_major || (major == need_major && minor >= need_minor);
+#else
+  return false;
+#endif
+}
+
+// The extension of the toolchain's archive, from its URL: tar reads the
+// archive by its contents, but a name that says what it is helps.
+std::string archive_extension(const std::string& url) {
+  for (const char* ext : {".tar.xz", ".tar.bz2", ".tar.gz", ".zip"})
+    if (url.ends_with(ext)) return ext;
+  return ".zip";
 }
 
 #ifdef _WIN32
@@ -148,7 +263,11 @@ bool load_package(const fs::path& home, Package* package, std::string* error) {
   p.toolchain_sha256 = tc["sha256"].value_or(std::string());
   p.toolchain_dir = tc["dir"].value_or(std::string());
   p.toolchain_cxx = tc["cxx"].value_or(std::string());
+  p.toolchain_size = tc["size"].value_or(std::string());
   p.toolchain_exclude = strings(tc["exclude"].node());
+  p.toolchain_fallback = tc["fallback"].value_or(false);
+  p.toolchain_link_flags = strings(tc["link_flags"].node());
+  p.toolchain_glibc = tc["glibc"].value_or(std::string());
   const auto build = t["build"];
   p.cxx_candidates = strings(build["cxx"].node());
   p.cxx_flags = strings(build["cxx_flags"].node());
@@ -181,6 +300,100 @@ bool load_package(const fs::path& home, Package* package, std::string* error) {
   return true;
 }
 
+namespace {
+
+// The package's toolchain, downloaded and unpacked into toolchain/ first if
+// it isn't there yet.
+bool get_toolchain(const Package& package, const Reporter& report, std::string* cxx, std::string* error) {
+  fs::path compiler = toolchain_compiler(package);
+  std::error_code ec;
+  if (!fs::exists(compiler, ec)) {
+    // curl and tar run inside the toolchain folder with relative names:
+    // Windows' tar reads its arguments in the system's code page, so a
+    // package folder named with other characters would not reach it.
+    // A folder it cannot write to (Program Files) would otherwise show up
+    // as a failed download, blamed on the internet connection.
+    if (!check_writable(package.home, error)) return false;
+    fs::path dir = package.home / "toolchain";
+    if (!holds_symlinks(package.home)) {
+      const fs::path user = user_toolchain_dir();
+      if (user.empty()) {
+        if (error)
+          *error = "the drive OpenGP is on cannot hold the compiler's symbolic links (is it formatted exFAT or FAT?), "
+                   "and there is no home folder to put the compiler in instead. Move the OpenGP folder to a drive "
+                   "formatted for Linux, such as your home folder.";
+        return false;
+      }
+      dir = user;
+      report.line("The drive OpenGP is on cannot hold the compiler's symbolic links (exFAT or FAT), so the compiler "
+                  "goes in " + utf8(dir));
+    }
+    compiler = dir / package.toolchain_dir / package.toolchain_cxx;
+    fs::create_directories(dir, ec);
+    // Named after the toolchain, so a download interrupted for one version
+    // is never resumed with another's bytes.
+    const std::string archive_name = package.toolchain_dir + archive_extension(package.toolchain_url);
+    const fs::path archive = dir / archive_name;
+    const std::string size = package.toolchain_size.empty() ? "" : ", " + package.toolchain_size;
+    report.line("Downloading the compiler (once" + size + "): " + package.toolchain_url);
+    // -C - resumes a download that was interrupted.
+    const std::vector<std::string> curl = {system_tool("curl"), "-fL", "--retry", "3", "-C", "-",
+                                           "-o", archive_name, package.toolchain_url};
+    ProcessResult download = run_process(curl, utf8(dir));
+    if (download.exit_code == 33) {
+      // 33: the server, or a proxy on the way, ignored the request to resume
+      // (and would every time): download it again from the beginning.
+      fs::remove(archive, ec);
+      download = run_process(curl, utf8(dir));
+    }
+    if (download.exit_code != 0) {
+      if (error)
+        *error = "cannot download " + package.toolchain_url + " (check the internet connection and run OpenGP again):\n" +
+                 tail(download.output);
+      return false;
+    }
+    report.line("Checking the download");
+    const std::string sha = sha256_file(utf8(archive));
+    if (sha != package.toolchain_sha256) {
+      fs::remove(archive, ec);
+      if (error) *error = "the download's SHA-256 is " + sha + ", expected " + package.toolchain_sha256;
+      return false;
+    }
+    // Unpacked into a folder of its own first, and moved into place only
+    // when complete: an interrupted unpack is never taken for a compiler.
+    report.line("Unpacking the compiler");
+    const fs::path unpacking = dir / "unpacking";
+    fs::remove_all(unpacking, ec);
+    fs::create_directories(unpacking, ec);
+    std::vector<std::string> tar = {system_tool("tar"), "-xf", archive_name, "-C", "unpacking"};
+    for (const std::string& e : package.toolchain_exclude) tar.insert(tar.end(), {"--exclude", e});
+    const ProcessResult r = run_process(tar, utf8(dir));
+    std::string why = r.exit_code != 0 ? tail(r.output) : std::string();
+    if (r.exit_code == 0) {
+      fs::remove_all(dir / package.toolchain_dir, ec);
+      // A virus scanner looking at the new files can hold the folder for a
+      // moment, which makes Windows refuse to move it: try for a while.
+      for (int attempt = 0; attempt < 40; ++attempt) {
+        fs::rename(unpacking / package.toolchain_dir, dir / package.toolchain_dir, ec);
+        if (!ec) break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(250));
+      }
+      if (ec) why = "cannot move it into place: " + ec.message();
+    }
+    fs::remove_all(unpacking, ec);
+    if (!fs::exists(compiler, ec)) {
+      // The download is kept (checked): the next run only unpacks again.
+      if (error) *error = "cannot unpack the compiler into " + utf8(dir) + ":\n" + why;
+      return false;
+    }
+    fs::remove(archive, ec);
+  }
+  *cxx = utf8(compiler);
+  return true;
+}
+
+}  // namespace
+
 bool find_compiler(const Package& package, const std::string& requested, const Reporter& report, std::string* cxx,
                    std::string* error) {
   if (!requested.empty()) {
@@ -191,87 +404,34 @@ bool find_compiler(const Package& package, const std::string& requested, const R
     if (error) *error = "cannot run the compiler " + requested;
     return false;
   }
-  if (!package.toolchain_url.empty()) {
-    const fs::path dir = package.home / "toolchain";
-    const fs::path compiler = dir / package.toolchain_dir / package.toolchain_cxx;
-    std::error_code ec;
-    if (!fs::exists(compiler, ec)) {
-      // curl and tar run inside the toolchain folder with relative names:
-      // Windows' tar reads its arguments in the system's code page, so a
-      // package folder named with other characters would not reach it.
-      // A folder it cannot write to (Program Files) would otherwise show up
-      // as a failed download, blamed on the internet connection.
-      if (!check_writable(package.home, error)) return false;
-      fs::create_directories(dir, ec);
-      // Named after the toolchain, so a download interrupted for one version
-      // is never resumed with another's bytes.
-      const std::string archive_name = package.toolchain_dir + ".zip";
-      const fs::path archive = dir / archive_name;
-      report.line("Downloading the compiler (once, about 190 MB): " + package.toolchain_url);
-      // -C - resumes a download that was interrupted.
-      const std::vector<std::string> curl = {system_tool("curl"), "-fL", "--retry", "3", "-C", "-",
-                                             "-o", archive_name, package.toolchain_url};
-      ProcessResult download = run_process(curl, utf8(dir));
-      if (download.exit_code == 33) {
-        // 33: the server, or a proxy on the way, ignored the request to resume
-        // (and would every time): download it again from the beginning.
-        fs::remove(archive, ec);
-        download = run_process(curl, utf8(dir));
-      }
-      if (download.exit_code != 0) {
-        if (error)
-          *error = "cannot download " + package.toolchain_url + " (check the internet connection and run OpenGP again):\n" +
-                   tail(download.output);
-        return false;
-      }
-      report.line("Checking the download");
-      const std::string sha = sha256_file(utf8(archive));
-      if (sha != package.toolchain_sha256) {
-        fs::remove(archive, ec);
-        if (error) *error = "the download's SHA-256 is " + sha + ", expected " + package.toolchain_sha256;
-        return false;
-      }
-      // Unpacked into a folder of its own first, and moved into place only
-      // when complete: an interrupted unpack is never taken for a compiler.
-      report.line("Unpacking the compiler");
-      const fs::path unpacking = dir / "unpacking";
-      fs::remove_all(unpacking, ec);
-      fs::create_directories(unpacking, ec);
-      std::vector<std::string> tar = {system_tool("tar"), "-xf", archive_name, "-C", "unpacking"};
-      for (const std::string& e : package.toolchain_exclude) tar.insert(tar.end(), {"--exclude", e});
-      const ProcessResult r = run_process(tar, utf8(dir));
-      std::string why = r.exit_code != 0 ? tail(r.output) : std::string();
-      if (r.exit_code == 0) {
-        fs::remove_all(dir / package.toolchain_dir, ec);
-        // A virus scanner looking at the new files can hold the folder for a
-        // moment, which makes Windows refuse to move it: try for a while.
-        for (int attempt = 0; attempt < 40; ++attempt) {
-          fs::rename(unpacking / package.toolchain_dir, dir / package.toolchain_dir, ec);
-          if (!ec) break;
-          std::this_thread::sleep_for(std::chrono::milliseconds(250));
-        }
-        if (ec) why = "cannot move it into place: " + ec.message();
-      }
-      fs::remove_all(unpacking, ec);
-      if (!fs::exists(compiler, ec)) {
-        // The download is kept (checked): the next run only unpacks again.
-        if (error) *error = "cannot unpack the compiler into " + utf8(dir) + ":\n" + why;
-        return false;
-      }
-      fs::remove(archive, ec);
-    }
-    *cxx = utf8(compiler);
-    return true;
-  }
-  std::string too_old;
+  if (!package.toolchain_url.empty() && !package.toolchain_fallback)
+    return get_toolchain(package, report, cxx, error);
+  std::string too_old, cannot_build, why;
   for (const std::string& c : package.cxx_candidates) {
     if (!works(c)) continue;
     if (!new_enough(package, c)) {
       if (too_old.empty()) too_old = c;
       continue;
     }
+    if (!can_build(package, c, cannot_build.empty() ? &why : nullptr)) {
+      if (cannot_build.empty()) cannot_build = c;
+      continue;
+    }
     *cxx = c;
     return true;
+  }
+  const bool toolchain_runs = has_glibc(package.toolchain_glibc);
+  if (!package.toolchain_url.empty() && toolchain_runs) {
+    std::error_code ec;
+    if (!fs::exists(toolchain_compiler(package), ec)) {
+      if (!cannot_build.empty())
+        report.line(cannot_build + " cannot build programs here (" + why + "), so OpenGP downloads its own compiler.");
+      else if (!too_old.empty())
+        report.line(too_old + " is too old, so OpenGP downloads its own compiler.");
+      else
+        report.line("No C++ compiler found, so OpenGP downloads its own.");
+    }
+    return get_toolchain(package, report, cxx, error);
   }
   if (error) {
     *error = "no C++ compiler found (tried";
@@ -283,8 +443,17 @@ bool find_compiler(const Package& package, const std::string& requested, const R
               "newer systems, sudo apt install g++.";
     if (!too_old.empty()) *error += " (" + too_old + " is too old.)";
 #endif
+    if (!cannot_build.empty()) *error += " (" + cannot_build + " cannot build programs: " + why + ")";
+    if (!package.toolchain_url.empty() && !toolchain_runs)
+      *error += " OpenGP's own compiler needs glibc " + package.toolchain_glibc + " or later, which this system lacks.";
   }
   return false;
+}
+
+bool uses_toolchain(const Package& package, const std::string& cxx) {
+  if (package.toolchain_url.empty()) return false;
+  std::error_code ec;
+  return fs::equivalent(os::utf8_path(cxx), toolchain_compiler(package), ec);
 }
 
 const GameInfo* identify_image(const Package& package, const std::string& image) {
@@ -546,6 +715,8 @@ bool install_game(const Package& package, const GameInfo& game, const std::strin
   std::vector<std::string> link = {cxx};
   link.insert(link.end(), objects.begin(), objects.end());
   link.insert(link.end(), package.link_flags.begin(), package.link_flags.end());
+  if (!package.toolchain_link_flags.empty() && uses_toolchain(package, cxx))
+    link.insert(link.end(), package.toolchain_link_flags.begin(), package.toolchain_link_flags.end());
   if (package.link_group) link.push_back("-Wl,--start-group");
   for (const std::string& lib : package.libs) link.push_back(utf8(package.sdk / lib));
   if (package.link_group) link.push_back("-Wl,--end-group");

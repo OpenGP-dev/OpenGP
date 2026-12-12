@@ -6,6 +6,8 @@
 - GP 1: Time Attack ghosts, as in GP 2. Its staff ghosts race at 50cc once you beat a course's target time with a Mario Card, and OpenGP keeps your best 50cc run on each course in `user/ghosts/GGPE01/` to race with **Your best**
 - GP 1: the Internet Ranking. The Ranking Password GP 1 prints on your Mario Card after a Time Attack run is sent to GP 1's own boards, as GP 2's is ([#46](https://github.com/OpenGP-dev/OpenGP/issues/46))
 - Settings' sliders no longer change a value from the settings file that falls between their steps until you move them
+- SteamOS (and other Linux systems whose compiler can't build, such as one missing the C library's headers): OpenGP now downloads its own compiler, once, about 160 MB, and builds the games with it. It used to stop with `features.h: No such file or directory`. Nothing is installed on the system: the compiler goes in the package's `toolchain/` folder
+- Linux: OpenGP now works from a drive formatted exFAT or FAT, such as a Steam Deck's microSD card. The launcher used to stop there, missing its Qt libraries, as the package's symbolic links can't be made on such a drive. The package has none now, and the compiler OpenGP downloads goes in `~/.local/share/OpenGP/toolchain/` when the package is on such a drive
 
 ## 1.1.0 (06/12/2026)
 

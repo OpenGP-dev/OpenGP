@@ -13,7 +13,10 @@
 //   sdk/lib/                the runtime, as static libraries
 //   sdk/games/<game>/       game.toml, recomp.toml, config/symbols.txt, patches.cpp
 //   sdk/games/common/       main.cpp and the code the games share
-//   toolchain/              the compiler, downloaded on first use (Windows)
+//   toolchain/              the compiler, downloaded on first use (Windows; Linux
+//                           when the system has none that can build, and in
+//                           ~/.local/share/OpenGP/toolchain/ instead when the
+//                           package's drive cannot hold symbolic links)
 //   opengp-<game>[.exe]     the games, once built
 //   user/                   settings and saves
 #pragma once
@@ -47,7 +50,17 @@ struct Package {
   std::string version;
   // A compiler to download on first use (Windows), or none.
   std::string toolchain_url, toolchain_sha256, toolchain_dir, toolchain_cxx;
+  std::string toolchain_size;                  // the download's size, for the player ("about 190 MB")
   std::vector<std::string> toolchain_exclude;  // archive paths not extracted
+  // Only when no compiler on PATH can build a program (Linux: SteamOS has a
+  // compiler but not the C library's headers); else always.
+  bool toolchain_fallback = false;
+  // Link flags for games built with the toolchain (Linux: its own C++ runtime,
+  // linked in, as the system's may be older).
+  std::vector<std::string> toolchain_link_flags;
+  // The glibc the games it builds need ("2.36"), if any: a fallback toolchain
+  // is not used on a system with an older one.
+  std::string toolchain_glibc;
   // Compilers to look for on PATH (Linux).
   std::vector<std::string> cxx_candidates;
   std::vector<std::string> cxx_flags, link_flags, libs, system_libs;
@@ -67,9 +80,15 @@ struct Reporter {
 };
 
 // The C++ compiler to build with: `requested` if given, else the package's
-// toolchain (downloaded and unpacked first if needed), else one on PATH.
+// toolchain (downloaded and unpacked first if needed), else one on PATH. A
+// fallback toolchain comes after PATH: it is downloaded only when no compiler
+// there can build a program.
 bool find_compiler(const Package& package, const std::string& requested, const Reporter& report, std::string* cxx,
                    std::string* error);
+
+// Whether `cxx` is the package's downloaded toolchain (whose games link with
+// its link_flags too).
+bool uses_toolchain(const Package& package, const std::string& cxx);
 
 // The game an image holds, if it is one of the package's: by the ID in its
 // header, else (a placeholder header) by its main.dol's SHA-1. Use
