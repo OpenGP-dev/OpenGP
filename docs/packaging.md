@@ -302,18 +302,37 @@ Some settings must change together:
    the launcher's tag exists, give its release branch as `launcher_ref`
    (`-f launcher_ref=<branch>`).
 5. Release the launcher: merge its release branch into its `main`, tag the merge as `LAUNCHER_REF`
-   says, and push the tag. The packages are built from that tag.
+   says, and push the tag. The packages are built from that tag. Its GitHub release is made in
+   step 8, once there are packages to put on it.
 6. Merge the release branch into `main` with `git merge --no-ff`.
 7. Tag the merge `v<version>`, the same version as in `CMakeLists.txt`, and push the tag. The
    workflow builds the packages again and attaches them to a draft release; it fails if the tag
    and the version differ. Check the draft, then publish it.
-8. Put the release on the launcher: `python tools/copy_release_to_launcher.py v<version>`. The
-   launcher updates itself and OpenGP from the latest release of
-   [opengp-launcher](https://github.com/OpenGP-dev/opengp-launcher), whose tag is the launcher's
-   version (`LAUNCHER_REF`) and whose files are OpenGP's packages. The script replaces that
-   release's packages, name and notes with this release's, keeping its tag; until it runs, the
-   launcher does not offer the new version. The launcher release's tag does not change when only
-   OpenGP does, as the launcher's version has not.
+8. Put the release on the launcher. The launcher updates itself and OpenGP from the latest release
+   of [opengp-launcher](https://github.com/OpenGP-dev/opengp-launcher), whose tag is the launcher's
+   version (`LAUNCHER_REF`) and whose files are OpenGP's packages. Until this release's packages
+   are on it, the launcher does not offer the new version.
+   - If step 5 made a new launcher tag, it has no release yet. Create it with this release's
+     packages, name and notes:
+
+     ```sh
+     gh release download v<version> --repo OpenGP-dev/OpenGP --dir out/release \
+       --pattern 'OpenGP-*' --pattern SHA256SUMS
+     gh release view v<version> --repo OpenGP-dev/OpenGP --json body --jq .body \
+       > out/release/notes.md
+     gh release create <LAUNCHER_REF> --repo OpenGP-dev/opengp-launcher --verify-tag --latest \
+       --title "OpenGP <version>" --notes-file out/release/notes.md \
+       out/release/OpenGP-* out/release/SHA256SUMS
+     ```
+
+     `gh` uploads the files before it publishes the release, so the launcher's latest release is
+     never without packages. Don't create it in step 5: it would be the latest release, with
+     nothing on it. Then check it with
+     `python tools/copy_release_to_launcher.py v<version> --dry-run`.
+   - If the launcher's version didn't change, run
+     `python tools/copy_release_to_launcher.py v<version>`. It replaces the launcher release's
+     packages, name and notes with this release's, and keeps its tag. The script needs that
+     release to exist and be published.
 
 An internal release is tagged like any other, but its draft release is left unpublished, or
 deleted.
