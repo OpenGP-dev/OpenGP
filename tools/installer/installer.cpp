@@ -613,7 +613,18 @@ bool is_installed(const Package& package, const GameInfo& game) {
   std::error_code ec;
   if (!fs::exists(exe, ec)) return false;
   const ProcessResult r = run_process({utf8(exe), "--version"});
-  return r.exit_code == 0 && r.output.rfind("OpenGP " + package.version + ":", 0) == 0;
+  if (r.exit_code != 0) return false;
+  // Its version line, which need not come first: the output has what the
+  // system prints too. Started from Steam on Linux, the system's loader warns
+  // first that it can't load Steam's 32-bit overlay into the game.
+  const std::string said = "OpenGP " + package.version + ":";
+  for (std::size_t start = 0; start < r.output.size();) {
+    if (r.output.compare(start, said.size(), said) == 0) return true;
+    const std::size_t end = r.output.find('\n', start);
+    if (end == std::string::npos) break;
+    start = end + 1;
+  }
+  return false;
 }
 
 bool install_game(const Package& package, const GameInfo& game, const std::string& image, const std::string& cxx,

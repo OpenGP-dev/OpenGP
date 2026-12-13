@@ -355,6 +355,28 @@ TEST_CASE("a new package in a folder the player cannot write to says so") {
   CHECK(error.find("(" + std::generic_category().message(EACCES) + ")") != std::string::npos);
   CHECK(error.find(std::generic_category().message(ENOENT)) == std::string::npos);
 }
+
+TEST_CASE("a game built by this version is found so when the system prints first") {
+  // Started from Steam on Linux, LD_PRELOAD has Steam's 32-bit overlay too,
+  // and the loader says so before the game's version line (#60).
+  installer::Package p;
+  std::string error;
+  REQUIRE(installer::load_package(package("version_after_warning", ""), &p, &error));
+  const installer::GameInfo& game = p.games.at(0);
+  const fs::path exe = p.home / (game.executable + p.executable_suffix);
+  auto game_says = [&](const std::string& version) {
+    write(exe,
+          "#!/bin/sh\n"
+          "echo \"ERROR: ld.so: object '/home/deck/.local/share/Steam/ubuntu12_32/gameoverlayrenderer.so' from "
+          "LD_PRELOAD cannot be preloaded (wrong ELF class: ELFCLASS32): ignored.\" >&2\n"
+          "echo 'OpenGP " + version + ": Mario Kart Arcade GP 2 (GGPE02)'\n");
+    fs::permissions(exe, fs::perms::owner_all);
+  };
+  game_says("1.0.0");
+  CHECK(installer::is_installed(p, game));
+  game_says("0.9.0");
+  CHECK_FALSE(installer::is_installed(p, game));
+}
 #endif
 
 TEST_CASE("an image that isn't one of the games says why") {
