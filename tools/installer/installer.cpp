@@ -24,8 +24,8 @@
 #include "disc/sha1.h"
 #include "dol.h"
 #include "os/atomic_file.h"
+#include "os/sha256.h"
 #include "process.h"
-#include "sha256.h"
 #include "symbols.h"
 
 #define TOML_EXCEPTIONS 0
@@ -35,6 +35,9 @@ namespace installer {
 
 namespace {
 
+using os::ProcessResult;
+using os::run_process;
+using os::system_tool;
 using os::utf8;
 
 // The last part of a program's output, for an error message.
@@ -191,17 +194,6 @@ std::string archive_extension(const std::string& url) {
   return ".zip";
 }
 
-#ifdef _WIN32
-// The copies of curl and tar that come with Windows 10 and later (tar is
-// bsdtar, which reads zip files).
-std::string system_tool(const char* name) {
-  const char* root = std::getenv("SystemRoot");
-  return std::string(root ? root : "C:\\Windows") + "\\System32\\" + name + ".exe";
-}
-#else
-std::string system_tool(const char* name) { return name; }
-#endif
-
 // The text in `dol` that starts with `start` and runs to the next byte that
 // isn't printable ASCII (at most 64 characters); "" if there is none.
 std::string text_at(const std::vector<std::uint8_t>& dol, std::string_view start) {
@@ -339,12 +331,14 @@ bool get_toolchain(const Package& package, const Reporter& report, std::string* 
     // -C - resumes a download that was interrupted.
     const std::vector<std::string> curl = {system_tool("curl"), "-fL", "--retry", "3", "-C", "-",
                                            "-o", archive_name, package.toolchain_url};
-    ProcessResult download = run_process(curl, utf8(dir));
+    os::ProcessOptions in_dir;
+    in_dir.cwd = utf8(dir);
+    ProcessResult download = run_process(curl, in_dir);
     if (download.exit_code == 33) {
       // 33: the server, or a proxy on the way, ignored the request to resume
       // (and would every time): download it again from the beginning.
       fs::remove(archive, ec);
-      download = run_process(curl, utf8(dir));
+      download = run_process(curl, in_dir);
     }
     if (download.exit_code != 0) {
       if (error)
@@ -353,7 +347,7 @@ bool get_toolchain(const Package& package, const Reporter& report, std::string* 
       return false;
     }
     report.line("Checking the download");
-    const std::string sha = sha256_file(utf8(archive));
+    const std::string sha = os::sha256_file(utf8(archive));
     if (sha != package.toolchain_sha256) {
       fs::remove(archive, ec);
       if (error) *error = "the download's SHA-256 is " + sha + ", expected " + package.toolchain_sha256;
@@ -367,7 +361,7 @@ bool get_toolchain(const Package& package, const Reporter& report, std::string* 
     fs::create_directories(unpacking, ec);
     std::vector<std::string> tar = {system_tool("tar"), "-xf", archive_name, "-C", "unpacking"};
     for (const std::string& e : package.toolchain_exclude) tar.insert(tar.end(), {"--exclude", e});
-    const ProcessResult r = run_process(tar, utf8(dir));
+    const ProcessResult r = run_process(tar, in_dir);
     std::string why = r.exit_code != 0 ? tail(r.output) : std::string();
     if (r.exit_code == 0) {
       fs::remove_all(dir / package.toolchain_dir, ec);

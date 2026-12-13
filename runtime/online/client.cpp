@@ -9,10 +9,10 @@
 #include <random>
 #include <sstream>
 
-#include "installer/sha256.h"
 #include "online/json.h"
 #include "online/loopback.h"
 #include "os/atomic_file.h"
+#include "os/sha256.h"
 #include "os/utf8.h"
 
 #define TOML_EXCEPTIONS 0
@@ -90,13 +90,8 @@ std::string base64url(const unsigned char* data, std::size_t size) {
 }
 
 std::string pkce_challenge(const std::string& verifier) {
-  installer::Sha256 sha;
-  sha.update(verifier.data(), verifier.size());
-  const std::string hex = sha.hex();
-  unsigned char digest[32];
-  for (std::size_t i = 0; i < 32; ++i)
-    digest[i] = static_cast<unsigned char>(std::stoi(hex.substr(i * 2, 2), nullptr, 16));
-  return base64url(digest, sizeof(digest));
+  const os::Sha256Digest digest = os::sha256(verifier.data(), verifier.size());
+  return base64url(digest.data(), digest.size());
 }
 
 std::string format_time(long long ms) {

@@ -7,6 +7,13 @@ if(WIN32)
   target_link_libraries(opengp_utf8 PRIVATE shell32)
 endif()
 
+# Helpers for the host's side that have no part in the emulated machine, for
+# the installer and the online services: running other programs
+# (os/process.h) and SHA-256 (os/sha256.h).
+add_library(opengp_host STATIC os/process.cpp os/sha256.cpp)
+target_include_directories(opengp_host PUBLIC .)
+target_link_libraries(opengp_host PRIVATE opengp_utf8 opengp_warnings)
+
 # The CPU core: needed by everything that runs guest code (tests included).
 add_library(ppc_runtime STATIC
   ppc/dispatch.cpp
@@ -166,8 +173,8 @@ target_link_libraries(opengp_discord
 add_library(opengp_online STATIC online/client.cpp online/http.cpp online/json.cpp online/loopback.cpp)
 target_include_directories(opengp_online PUBLIC .)
 target_link_libraries(opengp_online
-  PUBLIC Threads::Threads
-  PRIVATE opengp_machine opengp_sha256 tomlplusplus opengp_warnings)
+  PUBLIC opengp_host Threads::Threads
+  PRIVATE opengp_machine tomlplusplus opengp_warnings)
 if(WIN32)
   # online/loopback.cpp: the browser comes back to OpenGP on 127.0.0.1.
   target_link_libraries(opengp_online PRIVATE ws2_32)

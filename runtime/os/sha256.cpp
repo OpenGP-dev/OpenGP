@@ -1,15 +1,15 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-#include "sha256.h"
+#include "os/sha256.h"
 
 #include <algorithm>
 #include <cstring>
 #include <fstream>
 #include <vector>
 
-#include "os/atomic_file.h"
+#include "os/utf8.h"
 
-namespace installer {
+namespace os {
 
 namespace {
 
@@ -25,7 +25,20 @@ constexpr std::uint32_t kK[64] = {
 
 std::uint32_t rotr(std::uint32_t x, int n) { return (x >> n) | (x << (32 - n)); }
 
-}  // namespace
+class Sha256 {
+ public:
+  void update(const void* data, std::size_t size);
+  Sha256Digest digest();  // finishes
+
+ private:
+  void block(const std::uint8_t* p);
+
+  std::uint32_t h_[8] = {0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+                         0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19};
+  std::uint8_t buf_[64] = {};
+  std::size_t buffered_ = 0;
+  std::uint64_t length_ = 0;
+};
 
 void Sha256::block(const std::uint8_t* p) {
   std::uint32_t w[64];
@@ -67,7 +80,7 @@ void Sha256::update(const void* data, std::size_t size) {
   }
 }
 
-std::string Sha256::hex() {
+Sha256Digest Sha256::digest() {
   const std::uint64_t bits = length_ * 8;
   const std::uint8_t pad = 0x80;
   update(&pad, 1);
@@ -76,11 +89,17 @@ std::string Sha256::hex() {
   std::uint8_t len[8];
   for (int i = 0; i < 8; ++i) len[i] = static_cast<std::uint8_t>(bits >> (56 - 8 * i));
   update(len, 8);
-  static constexpr char kHex[] = "0123456789abcdef";
-  std::string out;
-  for (std::uint32_t v : h_)
-    for (int i = 28; i >= 0; i -= 4) out += kHex[(v >> i) & 15];
+  Sha256Digest out;
+  for (std::size_t i = 0; i < out.size(); ++i) out[i] = static_cast<std::uint8_t>(h_[i / 4] >> (24 - 8 * (i % 4)));
   return out;
+}
+
+}  // namespace
+
+Sha256Digest sha256(const void* data, std::size_t size) {
+  Sha256 sha;
+  sha.update(data, size);
+  return sha.digest();
 }
 
 std::string sha256_file(const std::string& path) {
@@ -92,7 +111,13 @@ std::string sha256_file(const std::string& path) {
     f.read(buf.data(), static_cast<std::streamsize>(buf.size()));
     if (f.gcount() > 0) sha.update(buf.data(), static_cast<std::size_t>(f.gcount()));
   }
-  return sha.hex();
+  static constexpr char kHex[] = "0123456789abcdef";
+  std::string hex;
+  for (const std::uint8_t byte : sha.digest()) {
+    hex += kHex[byte >> 4];
+    hex += kHex[byte & 15];
+  }
+  return hex;
 }
 
-}  // namespace installer
+}  // namespace os

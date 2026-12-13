@@ -88,12 +88,6 @@ void restart_process([[maybe_unused]] const std::string& argv0, const std::vecto
   std::fflush(stdout);
   std::fflush(stderr);
 #ifdef _WIN32
-  auto widen = [](const std::string& s) {
-    std::wstring w(static_cast<std::size_t>(MultiByteToWideChar(CP_UTF8, 0, s.c_str(), -1, nullptr, 0)), L'\0');
-    MultiByteToWideChar(CP_UTF8, 0, s.c_str(), -1, w.data(), static_cast<int>(w.size()));
-    w.pop_back();  // the terminator
-    return w;
-  };
   // Quoting as the C runtime parses it: backslashes before a quote are doubled.
   auto quote = [](const std::wstring& arg) {
     std::wstring out = L"\"";
