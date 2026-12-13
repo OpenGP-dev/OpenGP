@@ -1,4 +1,6 @@
-## Unreleased
+## 1.1.2 (13/12/2026)
+
+Signing in is safer: the result only ever goes back to the OpenGP that started it. Games started from Steam on Linux no longer build again each time, and both games use the names from GP 2's finished decompilation.
 
 - Signing in to the Internet Ranking: once you approve in Discord, the browser comes back to OpenGP itself, on `127.0.0.1` (a page says you can close the tab), and OpenGP no longer asks the server for the result every two seconds. A sign-in link someone else started can't sign them in as you any more: the result only ever goes to the OpenGP that started the sign-in
 - Linux: started from Steam, the launcher no longer says the games were built by another version of OpenGP, which made building one start over each time it finished ([#60](https://github.com/OpenGP-dev/OpenGP/issues/60))
