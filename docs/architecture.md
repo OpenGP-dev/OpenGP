@@ -469,7 +469,9 @@ send, recv...). `triforce::Network` numbers the sockets 1-63 as the board does a
 a host socket, or with a `Service` that OpenGP plays itself: a connection to a service's address
 runs in-process, with no host network. Host sockets are non-blocking; the games poll them once a
 frame. Besides services, connections reach other cabinets (below) and routes added for tests;
-others are refused, and binds go to the loopback interface.
+others are refused, and binds go to the loopback interface. What differs between Winsock and BSD
+sockets is in `triforce/host_socket.{h,cpp}`; the link (the beacons' thread, the hello and the
+connections waiting on a link port) is in `triforce/link.{h,cpp}`.
 
 Linked cabinets (M12): `Network::enable_link` makes each OpenGP one cabinet, numbered 1-4 like
 the games' PCB ID (`app::Game::set_cabinet` sets the game's own setting, `games/common/cabinet.cpp`).

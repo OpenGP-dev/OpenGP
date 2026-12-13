@@ -70,6 +70,8 @@ add_library(opengp_machine STATIC
   triforce/mediaboard.cpp
   triforce/magcard.cpp
   triforce/mkgp.cpp
+  triforce/host_socket.cpp
+  triforce/link.cpp
   triforce/network.cpp
 )
 target_include_directories(opengp_machine PUBLIC .)
