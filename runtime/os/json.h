@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //
-// Just enough JSON for the online services' replies (online/client.h): a
-// parser into a tree of values, and string quoting for the few bodies sent.
+// Just enough JSON for the online services' replies (online/client.h) and
+// Discord's (discord/presence.h): a parser into a tree of values, and string
+// quoting for the few bodies sent.
 #pragma once
 
 #include <optional>
@@ -9,7 +10,7 @@
 #include <string_view>
 #include <vector>
 
-namespace online::json {
+namespace os::json {
 
 class Value {
  public:
@@ -46,4 +47,4 @@ std::optional<Value> parse(std::string_view text);
 // A JSON string literal, quotes included.
 std::string quote(std::string_view s);
 
-}  // namespace online::json
+}  // namespace os::json

@@ -9,9 +9,9 @@
 #include <random>
 #include <sstream>
 
-#include "online/json.h"
 #include "online/loopback.h"
 #include "os/atomic_file.h"
+#include "os/json.h"
 #include "os/sha256.h"
 #include "os/utf8.h"
 
@@ -19,6 +19,8 @@
 #include <toml.hpp>
 
 namespace online {
+
+namespace json = os::json;
 
 namespace {
 

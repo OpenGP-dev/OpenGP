@@ -8,9 +8,9 @@ if(WIN32)
 endif()
 
 # Helpers for the host's side that have no part in the emulated machine, for
-# the installer and the online services: running other programs
-# (os/process.h) and SHA-256 (os/sha256.h).
-add_library(opengp_host STATIC os/process.cpp os/sha256.cpp)
+# the installer, the online services and Discord: running other programs
+# (os/process.h), SHA-256 (os/sha256.h) and JSON (os/json.h).
+add_library(opengp_host STATIC os/json.cpp os/process.cpp os/sha256.cpp)
 target_include_directories(opengp_host PUBLIC .)
 target_link_libraries(opengp_host PRIVATE opengp_utf8 opengp_warnings)
 
@@ -166,11 +166,11 @@ add_library(opengp_discord STATIC discord/ipc.cpp discord/presence.cpp app/rich_
 target_include_directories(opengp_discord PUBLIC .)
 target_link_libraries(opengp_discord
   PUBLIC gekko_isa Threads::Threads
-  PRIVATE opengp_warnings)
+  PRIVATE opengp_host opengp_warnings)
 
 # The online services (online/client.h): signing in, and the Internet
 # Ranking. Requests go through the system's curl.
-add_library(opengp_online STATIC online/client.cpp online/http.cpp online/json.cpp online/loopback.cpp)
+add_library(opengp_online STATIC online/client.cpp online/http.cpp online/loopback.cpp)
 target_include_directories(opengp_online PUBLIC .)
 target_link_libraries(opengp_online
   PUBLIC opengp_host Threads::Threads

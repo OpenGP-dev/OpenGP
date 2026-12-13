@@ -35,12 +35,13 @@
 
 #include "online/client.h"
 #include "online/http.h"
-#include "online/json.h"
 #include "online/loopback.h"
+#include "os/json.h"
 #include "test_temp.h"
 
 namespace fs = std::filesystem;
 using namespace online;
+namespace json = os::json;
 
 namespace {
 
