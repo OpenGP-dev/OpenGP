@@ -11,6 +11,7 @@
 - The recompiler writes `ppc_addresses.h`, with the address of every function and named data object, and both games' patches use it instead of numbers (`addr::g_backupData`). GP 1 gives six more of its data objects GP 2's names for this
 - GP 1's Time Attack functions have GP 2's names: `TaMode_Init`, `TaMode_FrameUpdate`, `TaPassword_Build` and the nine others its ghosts and Ranking Password use
 - GP 1's memory allocator has GP 2's name, `Alloc`, in hang reports and backtraces
+- The four data objects OpenGP's hooks use that were named with their address have plain names in both games: `g_amCoinState`, `g_bootPcbCheckTimer`, `g_tolowerTable` and `g_taGhostFrameCount`
 
 ## 1.1.1 (12/12/2026)
 

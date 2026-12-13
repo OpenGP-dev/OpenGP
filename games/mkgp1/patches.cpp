@@ -24,7 +24,7 @@ namespace guest {
 // is at 8024BBC4, and start-up reads the kept memory back at 8024BCBC.
 PPC_FUNC(AmCoin_Init) {
   __imp__AmCoin_Init(ctx, base);
-  arcade::on_coin_setup(base, addr::amcoin_state_bss_80577740);
+  arcade::on_coin_setup(base, addr::g_amCoinState);
 }
 
 // Start-up (GP 2's GameBoot_Init): reads the settings (g_backupData) from the
@@ -72,11 +72,11 @@ PPC_FUNC(acModifyMyIPaddr) {
 // The LINK screen (as in GP 2).
 PPC_FUNC(BootPCBCheck_Init) {
   __imp__BootPCBCheck_Init(ctx, base);
-  cabinet::on_link_screen_start(base, addr::PCBCheckRecv_bss_805B8958);
+  cabinet::on_link_screen_start(base, addr::g_bootPcbCheckTimer);
 }
 
 PPC_FUNC(fn_801B0BD4) {
-  cabinet::on_link_screen_frame(base, addr::PCBCheckRecv_bss_805B8958);
+  cabinet::on_link_screen_frame(base, addr::g_bootPcbCheckTimer);
   __imp__fn_801B0BD4(ctx, base);
 }
 
@@ -92,7 +92,7 @@ PPC_FUNC(StrPcb_StateTick) {
 // which scans every file's name calling tolower() per character, stalled
 // them for tens of milliseconds.
 PPC_FUNC(DVDConvertPathToEntrynum) {
-  static constexpr sdk_hle::DvdFs kFs{-0x4D38, -0x4D44, -0x4D40, -0x4D34, addr::tolower_data_8040F510};
+  static constexpr sdk_hle::DvdFs kFs{-0x4D38, -0x4D44, -0x4D40, -0x4D34, addr::g_tolowerTable};
   sdk_hle::convert_path_to_entrynum(ctx, base, kFs, __imp__DVDConvertPathToEntrynum);
 }
 
@@ -147,7 +147,7 @@ constexpr ghosts::Layout kGhosts{
     .beaten = 0x9C,
     .ghost_on = addr::g_taGhostEnabled,
     .ghost_car = addr::g_taGhostCar,
-    .ghost_count = addr::TaMode_FrameUpdate_bss_805B8B94,
+    .ghost_count = addr::g_taGhostFrameCount,
     .player_car = addr::g_carObjects,
     .car_object = 0x20,
     .coins = 0x2A8,

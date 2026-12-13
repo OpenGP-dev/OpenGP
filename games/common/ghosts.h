@@ -82,7 +82,7 @@ struct Layout {
   gekko::u32 beaten;      // + course index: the staff ghost is beaten
   gekko::u32 ghost_on;    // TaMode's byte: a ghost races (copied from the card)
   gekko::u32 ghost_car;   // g_taGhostCar
-  gekko::u32 ghost_count; // its frames
+  gekko::u32 ghost_count; // g_taGhostFrameCount: its frames
   gekko::u32 player_car;  // a pointer to the player's CarObject
   gekko::u32 car_object;  // CarObject + this: its RenderObj
   gekko::u32 coins;       // RenderObj + this: the coins it has picked up
