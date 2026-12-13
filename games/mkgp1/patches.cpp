@@ -75,9 +75,9 @@ PPC_FUNC(BootPCBCheck_Init) {
   cabinet::on_link_screen_start(base, addr::g_bootPcbCheckTimer);
 }
 
-PPC_FUNC(fn_801B0BD4) {
+PPC_FUNC(BootPCBCheck_Poll) {
   cabinet::on_link_screen_frame(base, addr::g_bootPcbCheckTimer);
-  __imp__fn_801B0BD4(ctx, base);
+  __imp__BootPCBCheck_Poll(ctx, base);
 }
 
 // The wheel board's state, each frame: the camera's power (as in GP 2).
