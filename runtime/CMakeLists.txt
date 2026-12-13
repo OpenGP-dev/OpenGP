@@ -163,11 +163,15 @@ target_link_libraries(opengp_discord
 
 # The online services (online/client.h): signing in, and the Internet
 # Ranking. Requests go through the system's curl.
-add_library(opengp_online STATIC online/client.cpp online/http.cpp online/json.cpp)
+add_library(opengp_online STATIC online/client.cpp online/http.cpp online/json.cpp online/loopback.cpp)
 target_include_directories(opengp_online PUBLIC .)
 target_link_libraries(opengp_online
   PUBLIC Threads::Threads
   PRIVATE opengp_machine opengp_sha256 tomlplusplus opengp_warnings)
+if(WIN32)
+  # online/loopback.cpp: the browser comes back to OpenGP on 127.0.0.1.
+  target_link_libraries(opengp_online PRIVATE ws2_32)
+endif()
 
 # The launcher the games share: settings, window, sound, controls, menu.
 add_library(opengp_app STATIC app/launcher.cpp app/hang_watch.cpp)

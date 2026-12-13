@@ -277,7 +277,9 @@ GP 2's on boards of their own.
 
 To sign in, choose **Sign in** under **Internet Ranking** in the menu's Game tab, or on the Game
 page of the launcher's Settings: Discord's page opens in your browser, and once you approve there,
-the menu shows you signed in. OpenGP keeps a
+the browser comes back to OpenGP (a page says you can close the tab) and the menu shows you signed
+in. OpenGP listens for that on `127.0.0.1` only, so nothing else on your network can reach it. Only
+approve a sign-in you started yourself from OpenGP. OpenGP keeps a
 session for a year in `user/online.toml`. Keep that file to yourself: it signs in as you. It isn't
 in RecompLauncher's backups. **Sign out**, in the same place, ends the session.
 
