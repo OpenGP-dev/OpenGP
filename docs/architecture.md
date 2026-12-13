@@ -457,7 +457,8 @@ The main thread reads the player's devices once a frame and hands the result to 
 - `input::HostInput` maps the keyboard, SDL gamepads and other joysticks (wheels, pedals) onto
   the cabinet's controls (`triforce::Controls`), from bindings in `user/controls.toml`. It also
   plays the cabinet's outputs (`Machine::outputs()`: the wheel's forces) as SDL haptic effects or
-  gamepad rumble.
+  gamepad rumble. The file's format, its defaults and its writer are in `controls_file.{h,cpp}`,
+  binding an input from the menu in `capture.{h,cpp}`, and the forces in `force_feedback.{h,cpp}`.
 - `input::Script` plays controls by frame number, for runs without a player. Its events are
   applied on top of the player's controls, keyed to the frame the GPU has reached.
 

@@ -107,7 +107,14 @@ if(OPENGP_BUILD_VIDEO OR OPENGP_BUILD_INPUT)
   include(${PROJECT_SOURCE_DIR}/cmake/sdl3.cmake)
 
   # The player's input devices.
-  add_library(opengp_input STATIC input/host.cpp)
+  add_library(opengp_input STATIC
+    input/capture.cpp
+    input/controls_file.cpp
+    input/force_feedback.cpp
+    input/host.cpp)
+  if(WIN32)
+    target_sources(opengp_input PRIVATE input/system_keys_win32.cpp)
+  endif()
   target_link_libraries(opengp_input
     PUBLIC opengp_machine SDL3::SDL3
     PRIVATE tomlplusplus opengp_warnings)

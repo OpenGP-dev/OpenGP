@@ -4,9 +4,9 @@
 // (through SDL3), mapped onto the cabinet's controls, with the cabinet's
 // force feedback played back on them.
 //
-// Bindings come from a TOML file (user/controls.toml), which is written with
-// the defaults (see kDefaultConfig in host.cpp) the first time. Every
-// connected device works at once. Joysticks share one set of bindings, and
+// Bindings come from a TOML file (user/controls.toml, see controls_file.h),
+// which is written with the defaults the first time. Every connected device
+// works at once. Joysticks share one set of bindings, and
 // one bound in the menu works only on the device it was bound on.
 //
 // Force feedback: wheels with haptics get the game's centering spring,
