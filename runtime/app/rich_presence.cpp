@@ -6,6 +6,8 @@
 #include <chrono>
 #include <cstdio>
 
+#include "os/text.h"
+
 namespace app {
 
 namespace {
@@ -31,22 +33,16 @@ std::string racer_line(const GameStatus& s) {
   auto add = [&line](const std::string& part) { line += (line.empty() ? "" : " · ") + part; };
   if (s.scene == GameStatus::Scene::Finished) {
     if (!s.finished) return "Race over";
-    add(s.position ? "Finished " + ordinal(s.position) : "Finished");
+    add(s.position ? "Finished " + os::ordinal(s.position) : "Finished");
     return line;
   }
   if (!s.started) return line;
-  if (s.position) add(ordinal(s.position));
+  if (s.position) add(os::ordinal(s.position));
   if (s.lap && s.laps) add("Lap " + std::to_string(std::min(s.lap, s.laps)) + "/" + std::to_string(s.laps));
   return line;
 }
 
 }  // namespace
-
-std::string ordinal(int n) {
-  const int tens = n % 100, ones = n % 10;
-  const char* suffix = (tens >= 11 && tens <= 13) ? "th" : ones == 1 ? "st" : ones == 2 ? "nd" : ones == 3 ? "rd" : "th";
-  return std::to_string(n) + suffix;
-}
 
 discord::Activity describe(const GameStatus& s, const std::string& title, std::int64_t session_start,
                            std::int64_t race_start) {

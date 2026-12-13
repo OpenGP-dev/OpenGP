@@ -17,6 +17,7 @@
 
 #include "input/menu_chord.h"
 #include "os/atomic_file.h"
+#include "os/text.h"
 
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
@@ -441,19 +442,7 @@ std::string config_text(const Config& c) {
       for (std::size_t i = 0; i < b.sources[control].size(); ++i) {
         std::string name = source_name(b.sources[control][i]);
         if (name.empty()) continue;  // an input with no name could not be read back
-        std::string quoted = "\"";
-        for (const char ch : name) {
-          // Device names come from the drivers: anything TOML needs escaped.
-          if (static_cast<unsigned char>(ch) < 0x20 || ch == 0x7F) {
-            char escape[8];
-            std::snprintf(escape, sizeof(escape), "\\u%04X", static_cast<unsigned>(static_cast<unsigned char>(ch)));
-            quoted += escape;
-            continue;
-          }
-          if (ch == '"' || ch == '\\') quoted += '\\';
-          quoted += ch;
-        }
-        out += (first ? "" : ", ") + quoted + "\"";
+        out += (first ? "" : ", ") + os::toml_quote(name);
         first = false;
       }
       out += "]\n";

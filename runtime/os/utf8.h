@@ -31,4 +31,9 @@ std::FILE* fopen_utf8(const std::string& path, const char* mode);
 // main()'s arguments as UTF-8 (on Windows, from the wide command line).
 std::vector<std::string> utf8_args(int argc, char** argv);
 
+#ifdef _WIN32
+// UTF-8 text as the wide text the Windows API takes.
+std::wstring widen(const std::string& utf8);
+#endif
+
 }  // namespace os

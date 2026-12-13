@@ -9,10 +9,11 @@
 #include <random>
 #include <sstream>
 
-#include "installer/sha256.h"
-#include "online/json.h"
 #include "online/loopback.h"
 #include "os/atomic_file.h"
+#include "os/json.h"
+#include "os/sha256.h"
+#include "os/text.h"
 #include "os/utf8.h"
 
 #define TOML_EXCEPTIONS 0
@@ -20,31 +21,11 @@
 
 namespace online {
 
+namespace json = os::json;
+
 namespace {
 
 using Clock = std::chrono::steady_clock;
-
-// TOML basic string.
-std::string toml_string(const std::string& s) {
-  std::string out = "\"";
-  for (const char c : s) {
-    if (c == '"' || c == '\\') out += '\\';
-    if (static_cast<unsigned char>(c) < 0x20) continue;
-    out += c;
-  }
-  return out + "\"";
-}
-
-std::string ordinal(long long n) {
-  const long long tens = n % 100;
-  const char* suffix = "th";
-  if (tens < 11 || tens > 13) {
-    if (n % 10 == 1) suffix = "st";
-    else if (n % 10 == 2) suffix = "nd";
-    else if (n % 10 == 3) suffix = "rd";
-  }
-  return std::to_string(n) + suffix;
-}
 
 // The server's message from an error reply, if it sent one.
 std::string error_message(const http::Response& r) {
@@ -90,13 +71,8 @@ std::string base64url(const unsigned char* data, std::size_t size) {
 }
 
 std::string pkce_challenge(const std::string& verifier) {
-  installer::Sha256 sha;
-  sha.update(verifier.data(), verifier.size());
-  const std::string hex = sha.hex();
-  unsigned char digest[32];
-  for (std::size_t i = 0; i < 32; ++i)
-    digest[i] = static_cast<unsigned char>(std::stoi(hex.substr(i * 2, 2), nullptr, 16));
-  return base64url(digest, sizeof(digest));
+  const os::Sha256Digest digest = os::sha256(verifier.data(), verifier.size());
+  return base64url(digest.data(), digest.size());
 }
 
 std::string format_time(long long ms) {
@@ -407,7 +383,7 @@ void Client::do_send() {
                           format_time(static_cast<long long>(entry["time_ms"].number()));
     if (standing.type() == json::Value::Type::Object) {
       const long long players = static_cast<long long>(standing["players"].number());
-      message += ", " + ordinal(static_cast<long long>(standing["rank"].number())) + " of " +
+      message += ", " + os::ordinal(static_cast<long long>(standing["rank"].number())) + " of " +
                  std::to_string(players) + (players == 1 ? " player" : " players");
       if (!standing["personal_best"].boolean(true))
         message += " (your best is " + format_time(static_cast<long long>(standing["best_time_ms"].number())) + ")";
@@ -463,8 +439,8 @@ void Client::save() {
          "# yourself: it signs in as you. The menu signs out (Game, Internet Ranking).\n";
   if (!token_.empty()) {
     out << "\n[session]\n"
-        << "token = " << toml_string(token_) << "\n"
-        << "name = " << toml_string(name_) << "\n";
+        << "token = " << os::toml_quote(token_) << "\n"
+        << "name = " << os::toml_quote(name_) << "\n";
   }
   std::map<std::string, std::vector<std::string>> pending = other_pending_;
   if (!config_.board.empty()) pending[config_.board] = pending_;
@@ -475,7 +451,7 @@ void Client::save() {
     for (const auto& [board, list] : pending) {
       if (list.empty()) continue;
       out << board << " = [";
-      for (std::size_t i = 0; i < list.size(); ++i) out << (i ? ", " : "") << toml_string(list[i]);
+      for (std::size_t i = 0; i < list.size(); ++i) out << (i ? ", " : "") << os::toml_quote(list[i]);
       out << "]\n";
     }
   }

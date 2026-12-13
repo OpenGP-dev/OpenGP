@@ -25,7 +25,7 @@ set(OPENGP_LINUX_TOOLCHAIN_URL
 set(OPENGP_LINUX_TOOLCHAIN_SHA256 d6eca7f1ea736ef6f868a027a9d0baa875f9513755026aed2badc04a2b9cd7bd)
 
 # The runtime's libraries, in link order.
-set(package_libs opengp_app opengp_settings opengp_discord opengp_online opengp_sha256 opengp_video opengp_input
+set(package_libs opengp_app opengp_settings opengp_discord opengp_online opengp_host opengp_video opengp_input
                  opengp_audio opengp_webcam imgui opengp_machine opengp_chd ppc_runtime gekko_isa opengp_utf8 SDL3-static)
 install(TARGETS ${package_libs} ARCHIVE DESTINATION sdk/lib)
 install(TARGETS opengp_installer RUNTIME DESTINATION .)

@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-#include "online/json.h"
+#include "os/json.h"
 
 #include <cstdio>
 #include <cstdlib>
 
-namespace online::json {
+namespace os::json {
 
 namespace {
 
@@ -273,4 +273,4 @@ std::string quote(std::string_view s) {
   return out + "\"";
 }
 
-}  // namespace online::json
+}  // namespace os::json

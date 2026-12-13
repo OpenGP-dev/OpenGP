@@ -7,9 +7,10 @@
 // so other programs can't see the session token.
 #pragma once
 
-#include <memory>
 #include <string>
 #include <vector>
+
+#include "os/process.h"
 
 namespace online::http {
 
@@ -30,21 +31,7 @@ struct Response {
 // Stops a request in flight (from any thread): its curl is ended, and it
 // returns at once with no answer. Once cancelled, later requests made with
 // it don't start.
-class Cancel {
- public:
-  Cancel();
-  ~Cancel();
-  Cancel(const Cancel&) = delete;
-  Cancel& operator=(const Cancel&) = delete;
-  void cancel();
-  bool cancelled() const;
-
-  struct State;
-  State& state() { return *state_; }
-
- private:
-  std::unique_ptr<State> state_;
-};
+using Cancel = os::ProcessCancel;
 
 // Sends the request and waits for the answer.
 Response send(const Request& request, Cancel* cancel = nullptr);

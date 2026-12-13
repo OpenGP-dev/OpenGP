@@ -5,6 +5,8 @@
 #include <chrono>
 #include <cstdio>
 
+#include "os/json.h"
+
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
@@ -14,6 +16,8 @@
 #endif
 
 namespace discord {
+
+namespace json = os::json;
 
 namespace {
 
@@ -25,47 +29,35 @@ long process_id() {
 #endif
 }
 
-// A JSON string literal.
-std::string quote(std::string_view s) {
-  std::string out = "\"";
-  for (const char c : s) {
-    switch (c) {
-      case '"': out += "\\\""; break;
-      case '\\': out += "\\\\"; break;
-      case '\n': out += "\\n"; break;
-      default:
-        if (static_cast<unsigned char>(c) < 0x20) {
-          char buf[8];
-          std::snprintf(buf, sizeof(buf), "\\u%04x", static_cast<unsigned>(c));
-          out += buf;
-        } else {
-          out += c;  // UTF-8 as it is
-        }
-    }
-  }
-  return out + "\"";
-}
-
 // `"key":"value"` after a comma when not first; nothing for an empty value.
 void field(std::string& out, bool& first, std::string_view key, std::string_view value) {
   if (value.empty()) return;
   if (!first) out += ',';
   first = false;
-  out += quote(key) + ':' + quote(value);
+  out += json::quote(key) + ':' + json::quote(value);
 }
 
-// What Discord says in an ERROR event or a CLOSE message, if anything.
-std::string error_message(const std::string& json) {
-  const auto at = json.find("\"message\":\"");
-  if (at == std::string::npos) return json;
-  const auto start = at + 11;
-  return json.substr(start, json.find('"', start) - start);
+// The event one of Discord's messages reports ("READY", "ERROR"); "" if it
+// reports none, or isn't JSON.
+std::string event(const std::string& text) {
+  const auto message = json::parse(text);
+  return message ? (*message)["evt"].string() : std::string();
+}
+
+// What Discord says in a CLOSE message or (under "data") an ERROR event; the
+// message as it came if it says nothing.
+std::string error_message(const std::string& text) {
+  const auto message = json::parse(text);
+  if (!message) return text;
+  const json::Value& said =
+      (*message)["message"].is_null() ? (*message)["data"]["message"] : (*message)["message"];
+  return said.type() == json::Value::Type::String ? said.string() : text;
 }
 
 }  // namespace
 
 std::string handshake_json(std::string_view application_id) {
-  return "{\"v\":1,\"client_id\":" + quote(application_id) + "}";
+  return "{\"v\":1,\"client_id\":" + json::quote(application_id) + "}";
 }
 
 std::string set_activity_json(const std::optional<Activity>& activity, long pid, std::string_view nonce) {
@@ -94,7 +86,7 @@ std::string set_activity_json(const std::optional<Activity>& activity, long pid,
     }
     out += "}";
   }
-  return out + "},\"nonce\":" + quote(nonce) + "}";
+  return out + "},\"nonce\":" + json::quote(nonce) + "}";
 }
 
 Presence::Presence(std::string application_id, Options options)
@@ -131,7 +123,7 @@ bool Presence::handshake(Transport& t) {
       if (options_.log) std::fprintf(stderr, "[discord] %s\n", error_message(message->json).c_str());
       return false;
     }
-    if (message->op == Opcode::Frame && message->json.find("\"evt\":\"READY\"") != std::string::npos) {
+    if (message->op == Opcode::Frame && event(message->json) == "READY") {
       if (options_.log) std::fprintf(stderr, "[discord] connected\n");
       return true;
     }
@@ -146,7 +138,7 @@ void Presence::run() {
   std::unique_ptr<Transport> t;
   auto next_attempt = clock::now();
   clock::time_point last_send{};
-  std::optional<std::optional<Activity>> shown;  // what Discord shows, once set
+  std::optional<Activity> shown;  // what Discord shows
   unsigned nonce = 0;
   std::string last_error;
 
@@ -173,14 +165,13 @@ void Presence::run() {
         } else if (message->op == Opcode::Close) {
           t.reset();
           break;
-        } else if (message->json.find("\"evt\":\"ERROR\"") != std::string::npos) {
+        } else if (event(message->json) == "ERROR") {
           const std::string error = error_message(message->json);
           if (options_.log && error != last_error) std::fprintf(stderr, "[discord] %s\n", error.c_str());
           last_error = error;
         }
       }
-      const bool changed = shown ? *shown != wanted : wanted.has_value();
-      if (t && t->connected() && changed) {
+      if (t && t->connected() && shown != wanted) {
         if (now - last_send >= interval) {
           t->write({Opcode::Frame, set_activity_json(wanted, process_id(), std::to_string(++nonce))});
           shown = wanted;
