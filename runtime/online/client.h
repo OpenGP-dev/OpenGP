@@ -4,10 +4,13 @@
 // in with Discord, and sending the Ranking Passwords the game shows after
 // Time Attack runs to the Internet Ranking.
 //
-// Signing in: the server takes Discord's redirect, and OpenGP collects the
-// session by polling, with a PKCE verifier (RFC 7636) proving it started the
-// sign-in. The session token is kept in user/online.toml, which nothing else
-// reads or backs up, and is never logged.
+// Signing in: the server takes Discord's redirect, then sends the browser on
+// to OpenGP itself, listening on 127.0.0.1 (online/loopback.h), with a one-time
+// code. OpenGP trades the code for the session with a PKCE verifier (RFC 7636)
+// proving it started the sign-in. A sign-in link someone else started brings
+// its code to the computer that opened it, never to them. The session token is
+// kept in user/online.toml, which nothing else reads or backs up, and is never
+// logged; nor are the code and the verifier.
 //
 // Sending: a password the game shows while the player is signed in (and has
 // sending on) is kept in user/online.toml until the server has taken it, so
@@ -47,8 +50,6 @@ struct Config {
   std::function<http::Response(const http::Request&, http::Cancel*)> transport;
   // How long to wait before trying unsent passwords again.
   std::chrono::milliseconds retry_after = std::chrono::minutes(5);
-  // Scales the server's poll interval while signing in (tests make it 0).
-  double poll_scale = 1.0;
 };
 
 class Client {

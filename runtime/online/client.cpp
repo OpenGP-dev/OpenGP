@@ -11,6 +11,7 @@
 
 #include "installer/sha256.h"
 #include "online/json.h"
+#include "online/loopback.h"
 #include "os/atomic_file.h"
 #include "os/utf8.h"
 
@@ -262,19 +263,23 @@ void Client::do_sign_in() {
   if (!(*info)["features"]["sign_in"]["discord"].boolean())
     return give_up("Signing in isn't open on the OpenGP server yet", true);
 
+  // The browser comes back to this listener with the sign-in's code, so the
+  // session can only ever reach the OpenGP that started the sign-in.
+  loopback::Listener listener;
+  if (!listener.ok()) return give_up("Can't sign in: " + listener.error(), true);
   const std::string verifier = random_verifier();
   const http::Response started =
       request("POST", "/v1/auth/discord/start",
               "{\"code_challenge\":" + json::quote(pkce_challenge(verifier)) +
-                  ",\"code_challenge_method\":\"S256\",\"client\":\"game\"}",
+                  ",\"code_challenge_method\":\"S256\",\"client\":\"game\",\"redirect_uri\":" +
+                  json::quote(listener.redirect_uri()) + "}",
               "");
   const auto start = json::parse(started.body);
   if (started.status != 201 || !start) return give_up("Can't sign in: " + error_message(started), true);
   const std::string login_id = (*start)["login_id"].string();
   const std::string url = (*start)["authorize_url"].string();
-  const auto expires = Clock::now() + std::chrono::seconds(static_cast<long long>((*start)["expires_in"].number(600)));
-  const auto interval = std::chrono::milliseconds(
-      static_cast<long long>((*start)["poll_interval"].number(2) * 1000 * config_.poll_scale));
+  const auto expires =
+      Clock::now() + std::chrono::milliseconds(static_cast<long long>((*start)["expires_in"].number(600) * 1000));
   if (login_id.empty() || url.empty()) return give_up("Can't sign in: the server's answer can't be read", true);
   {
     std::lock_guard lock(mutex_);
@@ -282,59 +287,57 @@ void Client::do_sign_in() {
   }
   std::fprintf(stderr, "[online] signing in with Discord in the browser: %s\n", url.c_str());
 
-  const std::string poll_body =
-      "{\"login_id\":" + json::quote(login_id) + ",\"code_verifier\":" + json::quote(verifier) + "}";
-  for (;;) {
-    {
-      std::unique_lock lock(mutex_);
-      wake_.wait_for(lock, interval, [&] { return stop_ || cancel_sign_in_; });
-      if (stop_) return;
-      if (cancel_sign_in_) {
-        state_ = State::SignedOut;
-        browser_url_.clear();
-        return;
-      }
-    }
-    if (Clock::now() > expires) return give_up("Signing in took too long: try again from the menu", true);
-    const http::Response polled = request("POST", "/v1/auth/discord/poll", poll_body, "");
-    if (polled.status == 0 || polled.status >= 500) continue;  // try again at the next poll
-    const auto reply = json::parse(polled.body);
-    const std::string status = reply ? (*reply)["status"].string() : std::string();
-    if (polled.status == 200 && status == "pending") continue;
-    if (polled.status == 200 && status == "complete") {
-      const std::string token = (*reply)["session"]["token"].string();
-      const std::string name = (*reply)["account"]["display_name"].string();
-      if (token.empty()) return give_up("Can't sign in: the server's answer can't be read", true);
-      bool send = false;
-      {
-        std::lock_guard lock(mutex_);
-        if (stop_) return;
-        if (cancel_sign_in_) {
-          // Cancelled while this poll was on its way: the session it brought
-          // is ended on the server too.
-          state_ = State::SignedOut;
-          browser_url_.clear();
-          logout_token_ = token;
-          jobs_.push_back(Job::SignOut);
-          return;
-        }
-        token_ = token;
-        name_ = name;
-        state_ = State::SignedIn;
-        save();
-        send = !pending_.empty();
-        if (send) jobs_.push_back(Job::Send);
-      }
-      notify("Signed in to the Internet Ranking as " + name, false);
+  const auto back = listener.wait(login_id, expires, [&] {
+    std::lock_guard lock(mutex_);
+    return stop_ || cancel_sign_in_;
+  });
+  {
+    std::lock_guard lock(mutex_);
+    if (stop_) return;
+    if (cancel_sign_in_) {
+      state_ = State::SignedOut;
+      browser_url_.clear();
       return;
     }
-    if (status == "failed")
-      return give_up((*reply)["reason"].string() == "cancelled" ? "Signing in was cancelled in Discord"
-                                                                  : "Discord couldn't sign you in: try again",
-                     true);
-    if (status == "expired") return give_up("Signing in took too long: try again from the menu", true);
-    return give_up("Can't sign in: " + error_message(polled), true);
   }
+  if (!back) return give_up("Signing in took too long: try again from the menu", true);
+  const auto code = back->find("code");
+  if (code == back->end() || code->second.empty()) {
+    const auto error = back->find("error");
+    const std::string reason = error == back->end() ? std::string() : error->second;
+    if (reason == "cancelled") return give_up("Signing in was cancelled in Discord", true);
+    if (reason == "expired") return give_up("Signing in took too long: try again from the menu", true);
+    return give_up("Discord couldn't sign you in: try again", true);
+  }
+
+  // The code becomes the session only with the verifier this OpenGP kept.
+  const http::Response traded =
+      request("POST", "/v1/auth/token",
+              "{\"code\":" + json::quote(code->second) + ",\"code_verifier\":" + json::quote(verifier) + "}", "");
+  const auto reply = json::parse(traded.body);
+  if (traded.status != 200 || !reply) return give_up("Can't sign in: " + error_message(traded), true);
+  const std::string token = (*reply)["session"]["token"].string();
+  const std::string name = (*reply)["account"]["display_name"].string();
+  if (token.empty()) return give_up("Can't sign in: the server's answer can't be read", true);
+  {
+    std::lock_guard lock(mutex_);
+    if (stop_) return;
+    if (cancel_sign_in_) {
+      // Cancelled while the code was being traded: the session it brought is
+      // ended on the server too.
+      state_ = State::SignedOut;
+      browser_url_.clear();
+      logout_token_ = token;
+      jobs_.push_back(Job::SignOut);
+      return;
+    }
+    token_ = token;
+    name_ = name;
+    state_ = State::SignedIn;
+    save();
+    if (!pending_.empty()) jobs_.push_back(Job::Send);
+  }
+  notify("Signed in to the Internet Ranking as " + name, false);
 }
 
 void Client::do_sign_out() {

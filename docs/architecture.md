@@ -527,8 +527,10 @@ made it and hands it to the launcher through `app::Game::set_ranking_password`.
 
 `online::Client` (`online/client.h`) does the rest on a thread of its own, against
 OpenGP-dev/opengp-services at `https://api.opengp.officiallysp.net` (`kOnlineServer` in
-`app/settings.h`; `[online] server` in `settings.toml` names another, or `""` for none): signing in with Discord (the server takes Discord's redirect; the client
-proves it started the sign-in with a PKCE verifier while it polls for the session), and sending
+`app/settings.h`; `[online] server` in `settings.toml` names another, or `""` for none): signing in with Discord (the server takes Discord's redirect and sends the
+browser on to the client, listening on `127.0.0.1` (`online/loopback.h`), with a one-time code; the
+client trades the code for the session with the PKCE verifier it started with, so a sign-in link
+sent to someone else never brings their session to the sender), and sending
 passwords, which wait in `user/online.toml` until the server has taken them. Requests go through
 the system's curl (`online/http.h`), with the request (and the session token) on curl's standard
 input rather than its command line, so OpenGP needs no TLS library. The client contacts the server

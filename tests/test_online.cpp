@@ -36,6 +36,7 @@
 #include "online/client.h"
 #include "online/http.h"
 #include "online/json.h"
+#include "online/loopback.h"
 #include "test_temp.h"
 
 namespace fs = std::filesystem;
@@ -107,7 +108,6 @@ Config config(const fs::path& dir, FakeServer& server, Notices& notices) {
   c.notify = notices.sink();
   c.transport = server.transport();
   c.retry_after = std::chrono::hours(1);
-  c.poll_scale = 0;
   return c;
 }
 
@@ -119,6 +119,83 @@ const char* kTaken =
     R"({"created":true,"entry":{"id":"e1","chart":{"game":"gp2","course":12,"direction":"normal","engine_class":1},)"
     R"("character":0,"kart":0,"time_ms":59743,"card_name":"AAAAA"},)"
     R"("standing":{"rank":1,"players":3,"best_time_ms":59743,"personal_best":true}})";
+
+// The server's answer to /v1 with Discord sign-in open.
+const char* kOpen = R"({"service":"opengp","features":{"sign_in":{"discord":true},"rankings":{"gp2":true}}})";
+
+// The redirect_uri a sign-in's start sent.
+std::string redirect_of(const http::Request& r) {
+  const auto body = json::parse(r.body);
+  return body ? (*body)["redirect_uri"].string() : std::string();
+}
+
+// "http://127.0.0.1:<port>" from a redirect_uri.
+std::string origin_of(const std::string& url) { return url.substr(0, url.find('/', std::string("http://").size())); }
+
+// The player's browser coming back to OpenGP's listener: a GET to `url`
+// (http://127.0.0.1:<port>/...), giving the whole answer ("" if nothing
+// listens there).
+std::string browse(const std::string& url) {
+  const std::string rest = url.substr(std::string("http://127.0.0.1:").size());
+  const std::size_t slash = rest.find('/');
+  const int port = std::stoi(rest.substr(0, slash));
+  const std::string target = rest.substr(slash);
+#ifdef _WIN32
+  WSADATA data;
+  WSAStartup(MAKEWORD(2, 2), &data);
+#endif
+  const auto s = ::socket(AF_INET, SOCK_STREAM, 0);
+  sockaddr_in a{};
+  a.sin_family = AF_INET;
+  a.sin_port = htons(static_cast<unsigned short>(port));
+  a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  std::string answer;
+  if (::connect(s, reinterpret_cast<const sockaddr*>(&a), sizeof(a)) == 0) {
+    const std::string request = "GET " + target + " HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n";
+    ::send(s, request.data(), static_cast<int>(request.size()), 0);
+    char buffer[1024];
+    for (;;) {
+      const auto n = ::recv(s, buffer, static_cast<int>(sizeof(buffer)), 0);
+      if (n <= 0) break;
+      answer.append(buffer, static_cast<std::size_t>(n));
+    }
+  }
+#ifdef _WIN32
+  ::closesocket(s);
+#else
+  ::close(s);
+#endif
+  return answer;
+}
+
+// Work on other threads during a test (the browser, a player pressing
+// Cancel), joined by finish() or at the end.
+struct Helpers {
+  std::vector<std::thread> threads;
+  std::mutex mutex;
+  std::vector<std::string> answers;  // the browser's, in order
+
+  void browse(std::vector<std::string> urls) {
+    threads.emplace_back([this, urls] {
+      for (const std::string& url : urls) {
+        std::string answer = ::browse(url);
+        std::lock_guard lock(mutex);
+        answers.push_back(std::move(answer));
+      }
+    });
+  }
+  void later(std::chrono::milliseconds delay, std::function<void()> f) {
+    threads.emplace_back([delay, f] {
+      std::this_thread::sleep_for(delay);
+      f();
+    });
+  }
+  void finish() {
+    for (std::thread& t : threads) t.join();
+    threads.clear();
+  }
+  ~Helpers() { finish(); }
+};
 
 }  // namespace
 
@@ -199,19 +276,18 @@ TEST_CASE("curl's output becomes a response") {
   CHECK(!r.error.empty());
 }
 
-TEST_CASE("signing in: start, the browser, then the session on a later poll") {
+TEST_CASE("signing in: the browser comes back to OpenGP with a code, which becomes the session") {
   const fs::path dir = opengp_test::temp_dir("online_sign_in");
   FakeServer server;
-  std::atomic<int> polls{0};
+  Helpers helpers;
   server.answer = [&](const http::Request& r) -> http::Response {
-    if (r.url == "https://opengp.test/v1")
-      return {200, R"({"service":"opengp","features":{"sign_in":{"discord":true},"rankings":{"gp2":true}}})", {}};
-    if (contains(r.url, "/v1/auth/discord/start"))
-      return {201, R"({"login_id":"L1","authorize_url":"https://discord.test/authorize?x","expires_in":600,"poll_interval":2})", {}};
-    if (contains(r.url, "/v1/auth/discord/poll")) {
-      if (++polls < 3) return {200, R"({"status":"pending"})", {}};
-      return {200, R"({"status":"complete","session":{"token":"ogp_new","expires_at":1},"account":{"display_name":"Mario"}})", {}};
+    if (r.url == "https://opengp.test/v1") return {200, kOpen, {}};
+    if (contains(r.url, "/v1/auth/discord/start")) {
+      helpers.browse({redirect_of(r) + "?code=C0DE-c0de_123&login_id=L1"});  // the player approves in Discord
+      return {201, R"({"login_id":"L1","authorize_url":"https://discord.test/authorize?x","expires_in":600})", {}};
     }
+    if (contains(r.url, "/v1/auth/token"))
+      return {200, R"({"session":{"token":"ogp_new","expires_at":1},"account":{"display_name":"Mario"},"new_account":false})", {}};
     return {404, "{}", {}};
   };
   Notices notices;
@@ -219,6 +295,7 @@ TEST_CASE("signing in: start, the browser, then the session on a later poll") {
   CHECK(client.view().state == Client::State::SignedOut);
   client.sign_in();
   client.wait_idle();
+  helpers.finish();
 
   CHECK(client.view().state == Client::State::SignedIn);
   CHECK(client.view().name == "Mario");
@@ -233,19 +310,32 @@ TEST_CASE("signing in: start, the browser, then the session on a later poll") {
   CHECK(challenge.size() == 43);
   CHECK((*body)["code_challenge_method"].string() == "S256");
   CHECK((*body)["client"].string() == "game");
+  const std::string redirect = (*body)["redirect_uri"].string();
+  CHECK(redirect.rfind("http://127.0.0.1:", 0) == 0);
+  CHECK(redirect.size() > std::string("http://127.0.0.1:/callback").size());
+  CHECK(redirect.compare(redirect.size() - 9, 9, "/callback") == 0);
   CHECK(header(start[0], "OpenGP-Client") == "OpenGP/1.2.3 (test; GGPE02)");
   CHECK(header(start[0], "Authorization").empty());
 
-  // Every poll proves the sign-in with the verifier behind the challenge.
-  const auto poll = server.sent("/v1/auth/discord/poll");
-  REQUIRE(poll.size() == 3);
-  const auto poll_body = json::parse(poll[0].body);
-  CHECK((*poll_body)["login_id"].string() == "L1");
-  CHECK(pkce_challenge((*poll_body)["code_verifier"].string()) == challenge);
+  // The browser was told it can close the tab.
+  REQUIRE(helpers.answers.size() == 1);
+  CHECK(helpers.answers[0].rfind("HTTP/1.1 200 OK\r\n", 0) == 0);
+  CHECK(contains(helpers.answers[0], "You can close this tab"));
+
+  // The code is traded with the verifier behind the challenge; nothing polls.
+  const auto token = server.sent("/v1/auth/token");
+  REQUIRE(token.size() == 1);
+  const auto token_body = json::parse(token[0].body);
+  REQUIRE(token_body);
+  CHECK((*token_body)["code"].string() == "C0DE-c0de_123");
+  CHECK(pkce_challenge((*token_body)["code_verifier"].string()) == challenge);
+  CHECK(header(token[0], "Authorization").empty());
+  CHECK(server.sent("/poll").empty());
 
   const std::string saved = read(dir / "online.toml");
   CHECK(contains(saved, "token = \"ogp_new\""));
   CHECK(contains(saved, "name = \"Mario\""));
+  CHECK(!contains(saved, "C0DE"));
 #ifndef _WIN32
   struct stat st {};
   REQUIRE(stat((dir / "online.toml").string().c_str(), &st) == 0);
@@ -260,12 +350,16 @@ TEST_CASE("signing in: start, the browser, then the session on a later poll") {
 TEST_CASE("signing in stops when the server has it switched off, or Discord says no") {
   const fs::path dir = opengp_test::temp_dir("online_sign_in_refused");
   FakeServer server;
+  Helpers helpers;
   bool open = false;
   server.answer = [&](const http::Request& r) -> http::Response {
     if (r.url == "https://opengp.test/v1")
       return {200, std::string(R"({"features":{"sign_in":{"discord":)") + (open ? "true" : "false") + "}}}", {}};
-    if (contains(r.url, "/start")) return {201, R"({"login_id":"L","authorize_url":"u","expires_in":600,"poll_interval":1})", {}};
-    return {200, R"({"status":"failed","reason":"cancelled"})", {}};
+    if (contains(r.url, "/start")) {
+      helpers.browse({redirect_of(r) + "?error=cancelled&login_id=L"});
+      return {201, R"({"login_id":"L","authorize_url":"u","expires_in":600})", {}};
+    }
+    return {404, "{}", {}};
   };
   Notices notices;
   Client client(config(dir, server, notices));
@@ -277,7 +371,11 @@ TEST_CASE("signing in stops when the server has it switched off, or Discord says
   open = true;
   client.sign_in();
   client.wait_idle();
+  helpers.finish();
   CHECK(client.view().state == Client::State::SignedOut);
+  CHECK(server.sent("/token").empty());
+  REQUIRE(helpers.answers.size() == 1);
+  CHECK(contains(helpers.answers[0], "Sign-in cancelled"));
   const auto n = notices.all();
   REQUIRE(n.size() == 2);
   CHECK(n[0].first == "Signing in isn't open on the OpenGP server yet");
@@ -285,16 +383,80 @@ TEST_CASE("signing in stops when the server has it switched off, or Discord says
   CHECK(!fs::exists(dir / "online.toml"));
 }
 
-TEST_CASE("cancelling while the last poll is on its way signs out, and ends the session it brought") {
+TEST_CASE("OpenGP's listener takes only this sign-in's way back") {
+  const fs::path dir = opengp_test::temp_dir("online_sign_in_listener");
+  FakeServer server;
+  Helpers helpers;
+  server.answer = [&](const http::Request& r) -> http::Response {
+    if (r.url == "https://opengp.test/v1") return {200, kOpen, {}};
+    if (contains(r.url, "/start")) {
+      const std::string redirect = redirect_of(r);
+      helpers.browse({origin_of(redirect) + "/favicon.ico", redirect + "?code=WRONG&login_id=SOMEONE_ELSES",
+                      redirect + "?code=RIGHT&login_id=L1"});
+      return {201, R"({"login_id":"L1","authorize_url":"u","expires_in":600})", {}};
+    }
+    if (contains(r.url, "/token")) return {200, R"({"session":{"token":"ogp_t"},"account":{"display_name":"Luigi"}})", {}};
+    return {404, "{}", {}};
+  };
+  Notices notices;
+  Client client(config(dir, server, notices));
+  client.sign_in();
+  client.wait_idle();
+  helpers.finish();
+
+  CHECK(client.view().state == Client::State::SignedIn);
+  REQUIRE(helpers.answers.size() == 3);
+  CHECK(helpers.answers[0].rfind("HTTP/1.1 404", 0) == 0);
+  CHECK(helpers.answers[1].rfind("HTTP/1.1 400", 0) == 0);
+  CHECK(helpers.answers[2].rfind("HTTP/1.1 200", 0) == 0);
+  const auto token = server.sent("/token");
+  REQUIRE(token.size() == 1);
+  CHECK((*json::parse(token[0].body))["code"].string() == "RIGHT");
+}
+
+TEST_CASE("cancelling while OpenGP waits for the browser stops listening") {
+  const fs::path dir = opengp_test::temp_dir("online_sign_in_cancelled");
+  FakeServer server;
+  Helpers helpers;
+  Client* player = nullptr;
+  std::string redirect;
+  server.answer = [&](const http::Request& r) -> http::Response {
+    if (r.url == "https://opengp.test/v1") return {200, kOpen, {}};
+    if (contains(r.url, "/start")) {
+      redirect = redirect_of(r);
+      helpers.later(std::chrono::milliseconds(150), [&] { player->cancel_sign_in(); });
+      return {201, R"({"login_id":"L","authorize_url":"u","expires_in":600})", {}};
+    }
+    return {404, "{}", {}};
+  };
+  Notices notices;
+  Client client(config(dir, server, notices));
+  player = &client;
+  client.sign_in();
+  client.wait_idle();
+  helpers.finish();
+  CHECK(client.view().state == Client::State::SignedOut);
+  CHECK(client.take_browser_url().empty());
+  CHECK(server.sent("/token").empty());
+  CHECK(notices.all().empty());
+  REQUIRE(!redirect.empty());
+  CHECK(browse(redirect + "?code=late&login_id=L").empty());  // nothing listens any more
+}
+
+TEST_CASE("cancelling while the code is traded signs out, and ends the session it brought") {
   const fs::path dir = opengp_test::temp_dir("online_sign_in_cancelled_late");
   FakeServer server;
+  Helpers helpers;
   Client* player = nullptr;
   server.answer = [&](const http::Request& r) -> http::Response {
-    if (r.url == "https://opengp.test/v1") return {200, R"({"features":{"sign_in":{"discord":true}}})", {}};
-    if (contains(r.url, "/start")) return {201, R"({"login_id":"L","authorize_url":"u","expires_in":600,"poll_interval":1})", {}};
-    if (contains(r.url, "/poll")) {
-      player->cancel_sign_in();  // pressed while this poll is on its way
-      return {200, R"({"status":"complete","session":{"token":"ogp_late"},"account":{"display_name":"Mario"}})", {}};
+    if (r.url == "https://opengp.test/v1") return {200, kOpen, {}};
+    if (contains(r.url, "/start")) {
+      helpers.browse({redirect_of(r) + "?code=C&login_id=L"});
+      return {201, R"({"login_id":"L","authorize_url":"u","expires_in":600})", {}};
+    }
+    if (contains(r.url, "/token")) {
+      player->cancel_sign_in();  // pressed while the code is on its way
+      return {200, R"({"session":{"token":"ogp_late"},"account":{"display_name":"Mario"}})", {}};
     }
     if (contains(r.url, "/logout")) return {204, "", {}};
     return {404, "{}", {}};
@@ -304,6 +466,7 @@ TEST_CASE("cancelling while the last poll is on its way signs out, and ends the 
   player = &client;
   client.sign_in();
   client.wait_idle();
+  helpers.finish();
   CHECK(client.view().state == Client::State::SignedOut);
   CHECK(client.take_browser_url().empty());
   CHECK(!fs::exists(dir / "online.toml"));
@@ -311,6 +474,49 @@ TEST_CASE("cancelling while the last poll is on its way signs out, and ends the 
   REQUIRE(logout.size() == 1);
   CHECK(header(logout[0], "Authorization") == "Bearer ogp_late");
   CHECK(notices.all().empty());
+}
+
+TEST_CASE("a sign-in nobody finishes in the browser runs out of time") {
+  const fs::path dir = opengp_test::temp_dir("online_sign_in_expired");
+  FakeServer server;
+  server.answer = [&](const http::Request& r) -> http::Response {
+    if (r.url == "https://opengp.test/v1") return {200, kOpen, {}};
+    if (contains(r.url, "/start")) return {201, R"({"login_id":"L","authorize_url":"u","expires_in":0.2})", {}};
+    return {404, "{}", {}};
+  };
+  Notices notices;
+  Client client(config(dir, server, notices));
+  client.sign_in();
+  client.wait_idle();
+  CHECK(client.view().state == Client::State::SignedOut);
+  const auto n = notices.all();
+  REQUIRE(n.size() == 1);
+  CHECK(n[0].first == "Signing in took too long: try again from the menu");
+}
+
+TEST_CASE("the listener reads the browser's request") {
+  const auto q = loopback::parse_query("code=a%2Bb+c&login_id=L1&empty=&flag&%zz=bad%2");
+  CHECK(q.at("code") == "a+b c");
+  CHECK(q.at("login_id") == "L1");
+  CHECK(q.at("empty").empty());
+  CHECK(q.at("flag").empty());
+  CHECK(q.at("%zz") == "bad%2");
+
+  CHECK(loopback::parse_request_line("GET /callback?x=1 HTTP/1.1\r\nHost: a\r\n\r\n") ==
+        std::make_pair(std::string("/callback"), std::string("x=1")));
+  CHECK(loopback::parse_request_line("GET /x HTTP/1.1\r\n") == std::make_pair(std::string("/x"), std::string()));
+  CHECK(!loopback::parse_request_line("POST /callback HTTP/1.1\r\n"));
+  CHECK(!loopback::parse_request_line(""));
+}
+
+TEST_CASE("the listener is on 127.0.0.1, and gives up when told to or at its deadline") {
+  loopback::Listener listener;
+  REQUIRE(listener.ok());
+  CHECK(listener.redirect_uri().rfind("http://127.0.0.1:", 0) == 0);
+  CHECK(!listener.wait("L", std::chrono::steady_clock::now() + std::chrono::seconds(30), [] { return true; }));
+  const auto before = std::chrono::steady_clock::now();
+  CHECK(!listener.wait("L", before + std::chrono::milliseconds(150), [] { return false; }));
+  CHECK(std::chrono::steady_clock::now() - before < std::chrono::seconds(2));
 }
 
 TEST_CASE("a password is sent with the session, and the notice gives the place") {

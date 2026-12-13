@@ -1,5 +1,6 @@
 ## Unreleased
 
+- Signing in to the Internet Ranking: once you approve in Discord, the browser comes back to OpenGP itself, on `127.0.0.1` (a page says you can close the tab), and OpenGP no longer asks the server for the result every two seconds. A sign-in link someone else started can't sign them in as you any more: the result only ever goes to the OpenGP that started the sign-in
 - Linux: started from Steam, the launcher no longer says the games were built by another version of OpenGP, which made building one start over each time it finished ([#60](https://github.com/OpenGP-dev/OpenGP/issues/60))
 - Updated the game's names from [mkgp2-decomp](https://github.com/naari3/mkgp2-decomp) (CC0), the GP 2 decompilation, which has reached 100%: all of the game's code now builds from its source exactly as the original. Thank you to naari3 and everyone who worked on it! GP 2 now has 7,499 of its 7,612 functions and 6,654 of its data objects named (up from 4,296 and 5,794). A class's methods have the names its compiler gives them, such as `Update__11clFlowEntryFv` for `clFlowEntry::Update()`, and hang reports and status backtraces show those
 - GP 1 picks up GP 2's new names wherever the two games share code: 2,520 functions and 1,464 data objects (up from 1,560 and 1,269)
