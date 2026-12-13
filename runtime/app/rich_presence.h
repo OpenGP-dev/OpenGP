@@ -26,9 +26,6 @@ inline constexpr const char* kDiscordApplication = "1553863705341464690";
 discord::Activity describe(const GameStatus& status, const std::string& title, std::int64_t session_start,
                            std::int64_t race_start);
 
-// "1st", "2nd", "3rd", "4th"...
-std::string ordinal(int n);
-
 class RichPresence {
  public:
   // With `log`, prints what Discord shows whenever it changes.

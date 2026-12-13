@@ -15,6 +15,7 @@
 #include "app/rich_presence.h"
 #include "discord/ipc.h"
 #include "discord/presence.h"
+#include "os/text.h"
 
 using discord::Message;
 using discord::Opcode;
@@ -216,12 +217,12 @@ TEST_CASE("discord: an application Discord turns down is tried again later") {
 
 TEST_CASE("rich presence: what the games' status shows") {
   using Scene = app::GameStatus::Scene;
-  CHECK(app::ordinal(1) == "1st");
-  CHECK(app::ordinal(2) == "2nd");
-  CHECK(app::ordinal(3) == "3rd");
-  CHECK(app::ordinal(4) == "4th");
-  CHECK(app::ordinal(11) == "11th");
-  CHECK(app::ordinal(22) == "22nd");
+  CHECK(os::ordinal(1) == "1st");
+  CHECK(os::ordinal(2) == "2nd");
+  CHECK(os::ordinal(3) == "3rd");
+  CHECK(os::ordinal(4) == "4th");
+  CHECK(os::ordinal(11) == "11th");
+  CHECK(os::ordinal(22) == "22nd");
 
   app::GameStatus s;
   s.game_image = "gp2";
