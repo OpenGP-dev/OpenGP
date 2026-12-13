@@ -17,6 +17,7 @@
 #include <set>
 #include <sstream>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "fixture_layout.h"
@@ -212,9 +213,11 @@ Snapshot run_interpreter(const Case& k, u32 seed) {
   Context c;
   init_state(c, e.base, k, seed);
   reset_io();
-  g_interpreter_options.call_native = false;
+  // The interpreter alone, as an independent oracle: with no recompiled
+  // functions to call, it interprets what the function calls too.
+  FunctionTable recompiled = std::exchange(g_functions, {});
   interpret(c, e.base, k.address);
-  g_interpreter_options.call_native = true;
+  g_functions = std::move(recompiled);
   return capture(c, e.base);
 }
 

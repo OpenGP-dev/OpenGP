@@ -12,40 +12,22 @@
 #include <functional>
 #include <initializer_list>
 #include <string>
-#include <thread>
+#include <string_view>
 #include <vector>
 
-#ifdef _WIN32
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#include <process.h>
-#include <winsock2.h>
-#else
-#include <arpa/inet.h>
-#include <netinet/in.h>
-#include <sys/socket.h>
-#include <unistd.h>
-#endif
-
+#include "support/board.h"
+#include "support/net.h"
+#include "support/wait.h"
+#include "test_temp.h"
 #include "triforce/network.h"
 
 using namespace gekko;
+using namespace std::chrono_literals;
+using opengp_test::eventually;
 
 namespace {
 
-constexpr u32 kError = 0xFFFFFFFF;
-
-void close_socket(decltype(::socket(0, 0, 0)) s) {
-#ifdef _WIN32
-  ::closesocket(s);
-#else
-  ::close(s);
-#endif
-}
+constexpr u32 kError = opengp_test::kNetError;
 
 // The tests' first host port: a base from 47600 to 49079 whose 40 ports
 // (four cabinets, ten each) are free on this computer, so another program
@@ -53,28 +35,12 @@ void close_socket(decltype(::socket(0, 0, 0)) s) {
 // by the process ID, so two test runs started together (two builds' ctest)
 // choose different bases.
 u16 pick_port() {
-#ifdef _WIN32
-  WSADATA data;
-  WSAStartup(MAKEWORD(2, 2), &data);
-  const u32 pid = static_cast<u32>(_getpid());
-#else
-  const u32 pid = static_cast<u32>(::getpid());
-#endif
+  const u32 pid = static_cast<u32>(opengp_test::process_id());
   constexpr u32 kBases = 37;  // 47600 + 37 * 40 = 49080, below the ephemeral ports
   for (u32 i = 0; i < kBases; ++i) {
     const u32 base = 47600 + (pid + i) % kBases * 40;
     bool free = true;
-    for (u32 port = base; port < base + 40 && free; ++port) {
-      for (const int type : {SOCK_STREAM, SOCK_DGRAM}) {
-        const auto s = ::socket(AF_INET, type, 0);
-        sockaddr_in a{};
-        a.sin_family = AF_INET;
-        a.sin_port = htons(static_cast<u16>(port));
-        a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-        free = free && ::bind(s, reinterpret_cast<const sockaddr*>(&a), sizeof(a)) == 0;
-        close_socket(s);
-      }
-    }
+    for (u32 port = base; port < base + 40 && free; ++port) free = opengp_test::port_is_free(static_cast<u16>(port));
     if (free) return static_cast<u16>(base);
   }
   return 47600;
@@ -82,30 +48,14 @@ u16 pick_port() {
 
 const u16 kPort = pick_port();
 
-// A cabinet: media board memory at 0x1000 and its network, linked.
-struct Cabinet {
-  std::vector<u8> memory = std::vector<u8>(0x10000);
-  triforce::Network net{[this](u32 a) {
-    return a >= 0x1000 && a < 0x1000 + memory.size() ? std::span<u8>(memory).subspan(a - 0x1000) : std::span<u8>();
-  }};
-
+// A cabinet: a media board whose network is linked.
+struct Cabinet : opengp_test::Board {
   Cabinet(int number, const char* game = "GGPE02") {
     net.enable_link({game, kPort, false, "test"});
     CHECK(net.link_status().error == "");
     const std::string address = "192.168.29." + std::to_string(149 + number);
     std::memcpy(at(0x1F00), address.c_str(), address.size() + 1);
     run(triforce::NET_MODIFY_MY_IP_ADDR, {0x1F00});
-  }
-  u8* at(u32 a) { return &memory[a - 0x1000]; }
-  u32 run(u16 command, std::initializer_list<u32> params) {
-    const std::vector<u32> p(params);
-    return net.execute(command, p);
-  }
-  void put_address(u32 a, u32 ip, u16 port) {
-    u8* p = at(a);
-    std::memset(p, 0, 16);
-    p[0] = 16, p[1] = 2, p[2] = static_cast<u8>(port >> 8), p[3] = static_cast<u8>(port);
-    p[4] = static_cast<u8>(ip >> 24), p[5] = static_cast<u8>(ip >> 16), p[6] = static_cast<u8>(ip >> 8), p[7] = static_cast<u8>(ip);
   }
   // A socket listening on the game's port `port`.
   u32 listen(u16 port) {
@@ -124,24 +74,22 @@ struct Cabinet {
     run(triforce::NET_CLOSESOCKET, {fd});
     return kError;
   }
-  // Whether `fd` is readable (select with no wait).
-  bool readable(u32 fd) {
-    std::memset(at(0x1100), 0, 32);
-    at(0x1100)[fd / 8] = static_cast<u8>(1 << (fd % 8));
-    std::memset(at(0x1200), 0, 8);
-    return run(triforce::NET_SELECT, {64, 0x1100, 0, 0, 0x1200}) == 1;
-  }
 };
 
 // Runs the cabinets' networks (as the games do, each frame) until `done`.
 bool run_until(std::initializer_list<Cabinet*> cabinets, const std::function<bool()>& done, int ms = 3000) {
-  for (int i = 0; i < ms / 10; ++i) {
-    for (Cabinet* c : cabinets) c->run(triforce::NET_GET_LAST_ERROR, {});
-    if (done()) return true;
-    std::this_thread::sleep_for(std::chrono::milliseconds(10));
-  }
-  return false;
+  return eventually(
+      [&] {
+        for (Cabinet* c : cabinets) c->run(triforce::NET_GET_LAST_ERROR, {});
+        return done();
+      },
+      std::chrono::milliseconds(ms));
 }
+
+// This computer's port for cabinet `number`'s game port 5000, and for its
+// beacons (see LinkOptions).
+u16 host_port(int number) { return static_cast<u16>(kPort + (number - 1) * 10); }
+u16 beacon_port(int number) { return static_cast<u16>(host_port(number) + 9); }
 
 }  // namespace
 
@@ -211,21 +159,12 @@ TEST_CASE("a connection without a hello is not accepted") {
   Cabinet two(2);
   const u32 listener = two.listen(5000);
   // Something else connects to two's host port for 5000, and says nothing.
-  const auto s = ::socket(AF_INET, SOCK_STREAM, 0);
-  sockaddr_in a{};
-  a.sin_family = AF_INET;
-  a.sin_port = htons(kPort + 10);
-  a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-  REQUIRE(::connect(s, reinterpret_cast<const sockaddr*>(&a), sizeof(a)) == 0);
-  ::send(s, "GET / HTTP/1.0\r\n\r\n", 18, 0);
+  opengp_test::LoopbackConnection other(host_port(2));
+  REQUIRE(other.connected());
+  other.send("GET / HTTP/1.0\r\n\r\n");
   CHECK_FALSE(run_until({&two}, [&] { return two.readable(listener); }, 1000));
   CHECK(two.run(triforce::NET_ACCEPT, {listener, 0x1400, 0x1410}) == kError);
   CHECK_FALSE(two.net.linked());
-#ifdef _WIN32
-  ::closesocket(s);
-#else
-  ::close(s);
-#endif
 }
 
 namespace {
@@ -242,18 +181,7 @@ void send_beacon(int to, u8 version, int cabinet, u32 nonce, bool leaving, const
   std::memcpy(b + 12, game, std::strlen(game));
   b[20] = leaving ? 1 : 0;
   std::memcpy(b + 24, "9.9.9", 5);
-  const auto s = ::socket(AF_INET, SOCK_DGRAM, 0);
-  sockaddr_in a{};
-  a.sin_family = AF_INET;
-  a.sin_port = htons(static_cast<u16>(kPort + (to - 1) * 10 + 9));
-  a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-  ::sendto(s, reinterpret_cast<const char*>(b), version >= 2 ? 40 : 24, 0, reinterpret_cast<const sockaddr*>(&a),
-           sizeof(a));
-#ifdef _WIN32
-  ::closesocket(s);
-#else
-  ::close(s);
-#endif
+  opengp_test::send_datagram(beacon_port(to), {reinterpret_cast<const char*>(b), version >= 2 ? 40u : 24u});
 }
 
 }  // namespace
@@ -298,22 +226,13 @@ TEST_CASE("a cabinet's number stays with the cabinet that has it") {
 TEST_CASE("a hello for another game is not taken") {
   Cabinet two(2);
   const u32 listener = two.listen(5000);
-  const auto s = ::socket(AF_INET, SOCK_STREAM, 0);
-  sockaddr_in a{};
-  a.sin_family = AF_INET;
-  a.sin_port = htons(kPort + 10);
-  a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-  REQUIRE(::connect(s, reinterpret_cast<const sockaddr*>(&a), sizeof(a)) == 0);
+  opengp_test::LoopbackConnection other(host_port(2));
+  REQUIRE(other.connected());
   u8 hello[16] = {'O', 'G', 'P', 'L', 2, 1};
   std::memcpy(hello + 8, "GGPE01", 6);
-  ::send(s, reinterpret_cast<const char*>(hello), 16, 0);
+  other.send({reinterpret_cast<const char*>(hello), sizeof(hello)});
   CHECK_FALSE(run_until({&two}, [&] { return two.readable(listener); }, 1000));
   CHECK(two.run(triforce::NET_ACCEPT, {listener, 0x1400, 0x1410}) == kError);
-#ifdef _WIN32
-  ::closesocket(s);
-#else
-  ::close(s);
-#endif
 }
 
 TEST_CASE("two cabinets with the same number on one computer") {
@@ -328,18 +247,14 @@ TEST_CASE("two cabinets with the same number on one computer") {
 
 TEST_CASE("cabinets find each other while the game is busy, and see one stop") {
   Cabinet one(1);
-  auto wait = [](const std::function<bool()>& done, int ms) {
-    for (int i = 0; i < ms / 10 && !done(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(10));
-    return done();
-  };
   {
     Cabinet two(2);
     // No board commands: the beacons go round by themselves.
-    REQUIRE(wait([&] { return one.net.link_status().found[2] && two.net.link_status().found[1]; }, 3000));
+    REQUIRE(eventually([&] { return one.net.link_status().found[2] && two.net.link_status().found[1]; }, 3s));
   }
   // Two says goodbye as it stops, so one knows at once (well before the
   // beacons' timeout).
-  CHECK(wait([&] { return !one.net.link_status().found[2]; }, 1000));
+  CHECK(eventually([&] { return !one.net.link_status().found[2]; }, 1s));
 }
 
 namespace {

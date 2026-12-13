@@ -22,6 +22,7 @@
 #include "os/atomic_file.h"
 #include "os/reboot.h"
 #include "os/utf8.h"
+#include "support/disc_image.h"
 #include "symbols.h"
 #include "triforce/card_folder.h"
 #include "test_temp.h"
@@ -38,10 +39,6 @@ fs::path strange_dir(const char* test) {
   const fs::path dir = opengp_test::temp_dir(test) / os::utf8_path(u8s(u8"José Ж 日本"));
   fs::create_directories(dir);
   return dir;
-}
-
-void put_be32(std::vector<gekko::u8>& v, std::size_t at, gekko::u32 x) {
-  for (int i = 0; i < 4; ++i) v[at + i] = static_cast<gekko::u8>(x >> (24 - 8 * i));
 }
 
 }  // namespace
@@ -100,12 +97,8 @@ TEST_CASE("settings, reboot files and cards in such a folder") {
 }
 
 TEST_CASE("a disc image in such a folder") {
-  std::vector<gekko::u8> image(0x3000, 0);
-  image[0] = 'G', image[1] = 'T', image[2] = 'S', image[3] = 'T', image[4] = '0', image[5] = '1';
-  put_be32(image, 0x1C, disc::GC_MAGIC);
-  put_be32(image, 0x420, 0x2000);
-  put_be32(image, 0x2000 + 0x00, 0x100);
-  put_be32(image, 0x2000 + 0x90, 0x40);
+  std::vector<gekko::u8> image = opengp_test::disc_image("GTST01", 0x3000);
+  opengp_test::add_dol(image, 0x40);
   const std::string path = os::utf8(strange_dir("disc") / u8"マリオカート.iso");
   REQUIRE(os::write_file_atomically(path, image.data(), image.size()));
   disc::Image img;

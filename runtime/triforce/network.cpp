@@ -109,8 +109,6 @@ Network::~Network() {
 
 void Network::add_service(Endpoint address, std::shared_ptr<Service> service) { services_[address] = std::move(service); }
 
-void Network::add_route(Endpoint address, Endpoint to) { routes_[address] = to; }
-
 void Network::enable_link(const LinkOptions& options) {
   link_ = std::make_unique<Link>(options);
   link_->set_cabinet(own_cabinet());
@@ -256,12 +254,6 @@ u32 Network::connect(u32 fd, u32 address, u32 length) {
     net_log("connect(%u, %s:%u): refused (socket already used)", fd, ipv4_string(to.ip).c_str(), to.port);
     return fail(SSC_ECONNREFUSED);
   }
-  if (const auto route = routes_.find(to); route != routes_.end()) {
-    if (const u32 r = host_connect(*s, fd, to, route->second); r != SSC_SUCCESS) return fail(r);
-    linked_ = true;
-    return 0;
-  }
-
   // Another cabinet: only on a port it has said it listens on.
   if (const int cabinet = cabinet_at(to.ip); link_ && cabinet && is_game_port(to.port)) {
     Endpoint host;

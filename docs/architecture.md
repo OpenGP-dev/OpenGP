@@ -468,8 +468,8 @@ The games reach the media board's network through board commands (socket, connec
 send, recv...). `triforce::Network` numbers the sockets 1-63 as the board does and backs each with
 a host socket, or with a `Service` that OpenGP plays itself: a connection to a service's address
 runs in-process, with no host network. Host sockets are non-blocking; the games poll them once a
-frame. Besides services, connections reach other cabinets (below) and routes added for tests;
-others are refused, and binds go to the loopback interface. What differs between Winsock and BSD
+frame. Besides services, connections reach other cabinets (below); others are refused, and binds
+go to the loopback interface. What differs between Winsock and BSD
 sockets is in `triforce/host_socket.{h,cpp}`; the link (the beacons' thread, the hello and the
 connections waiting on a link port) is in `triforce/link.{h,cpp}`.
 
