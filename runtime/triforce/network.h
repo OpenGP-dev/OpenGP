@@ -22,7 +22,6 @@
 
 #include <array>
 #include <atomic>
-#include <compare>
 #include <cstddef>
 #include <functional>
 #include <map>
@@ -32,11 +31,9 @@
 #include <string_view>
 #include <vector>
 
-#include "gekko/types.h"
+#include "triforce/ipv4.h"
 
 namespace triforce {
-
-using namespace gekko;
 
 // One connection to a service. What the game sends arrives in on_receive();
 // the service answers with reply() and may then close() its end, after which
@@ -98,14 +95,6 @@ enum : u32 {
   SSC_SUCCESS = 70,
 };
 
-// An IPv4 address and port, both in host byte order (192.168.29.104 is
-// 0xC0A81D68).
-struct Endpoint {
-  u32 ip = 0;
-  u16 port = 0;
-  auto operator<=>(const Endpoint&) const = default;
-};
-
 // Linked cabinets (milestone 12). Up to four cabinets link, numbered 1-4 (the
 // games' PCB ID): cabinet n gives itself 192.168.29.150 + n - 1 and listens on
 // one of ports 5000-5008, and the others connect to it there. Each OpenGP
@@ -141,23 +130,14 @@ struct LinkStatus {
   std::vector<std::string> incompatible;
 };
 
-// "a.b.c.d" in host byte order; false if `text` is not one.
-bool parse_ipv4(std::string_view text, u32* ip);
-std::string ipv4_string(u32 ip);
-
-// One of this computer's networks: an interface's address and netmask, in
-// host byte order.
-struct Subnet {
-  u32 ip = 0;
-  u32 mask = 0;
-};
-
 // Whether the link takes beacons and connections from `ip`: from this
 // computer, and with linking on the local network (`lan`), from a private,
 // link-local or shared (CGNAT) address, or from one of this computer's own
 // `networks` (a virtual LAN on other addresses, such as Radmin VPN's or
 // Hamachi's). Never from elsewhere on the internet.
 bool link_allows(u32 ip, bool lan, std::span<const Subnet> networks);
+
+class Link;  // the beacons (link.h)
 
 class Network {
  public:
@@ -202,8 +182,8 @@ class Network {
 
  private:
   struct Socket;
-  class Link;
 
+  u32 run(u16 command, std::span<const u32> params);
   u32 socket(u32 domain, u32 type);
   u32 closesocket(u32 fd);
   u32 connect(u32 fd, u32 address, u32 length);
@@ -222,7 +202,6 @@ class Network {
   u32 flush(Socket& s);
   int own_cabinet() const;
   void update_link();
-  void take_incoming(Socket& listener);
 
   Socket* find(u32 fd);
   u32 new_socket();
