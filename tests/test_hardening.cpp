@@ -8,12 +8,12 @@
 #include <doctest.h>
 
 #include <filesystem>
-#include <fstream>
 #include <string>
 
 #include "hw/exi.h"
 #include "os/reboot.h"
 #include "ppc/memory.h"
+#include "support/files.h"
 #include "test_temp.h"
 
 #ifdef _WIN32
@@ -50,8 +50,6 @@ bool reserved(u8* p) {
   return msync(p, page_size(), MS_ASYNC) == 0;  // ENOMEM where nothing is mapped
 #endif
 }
-
-void write_bytes(const fs::path& path, const std::string& bytes) { std::ofstream(path, std::ios::binary) << bytes; }
 
 std::string le32(u32 v) {
   std::string s;
@@ -107,16 +105,16 @@ TEST_CASE("the memory kept across a reboot must be in MEM1") {
 TEST_CASE("a reboot file whose region doesn't match its size is refused") {
   const fs::path path = opengp_test::temp_dir("hardening_reboot") / "reboot.bin";
   os::Reboot r;
-  write_bytes(path, reboot_file(0x811FFF00, 0x81200000, 0x100));
+  opengp_test::write_text(path, reboot_file(0x811FFF00, 0x81200000, 0x100));
   REQUIRE(os::load_reboot(path.string(), &r));
   CHECK(r.region.size() == 0x100);
-  write_bytes(path, reboot_file(0, 0, 0));
+  opengp_test::write_text(path, reboot_file(0, 0, 0));
   CHECK(os::load_reboot(path.string(), &r));
-  write_bytes(path, reboot_file(0x811FFF00, 0x81200000, 0x10));  // larger than its data
+  opengp_test::write_text(path, reboot_file(0x811FFF00, 0x81200000, 0x10));  // larger than its data
   CHECK_FALSE(os::load_reboot(path.string(), &r));
-  write_bytes(path, reboot_file(0x811FFF00, 0x811FFF10, 0x100));  // smaller than its data
+  opengp_test::write_text(path, reboot_file(0x811FFF00, 0x811FFF10, 0x100));  // smaller than its data
   CHECK_FALSE(os::load_reboot(path.string(), &r));
-  write_bytes(path, reboot_file(0x81200000, 0x811FFF00, 0x100));  // backwards
+  opengp_test::write_text(path, reboot_file(0x81200000, 0x811FFF00, 0x100));  // backwards
   CHECK_FALSE(os::load_reboot(path.string(), &r));
 }
 

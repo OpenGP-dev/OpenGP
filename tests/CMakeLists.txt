@@ -1,3 +1,11 @@
+# What the tests share (tests/support): their end of a connection on this
+# computer. The rest of it is headers.
+add_library(opengp_test_support STATIC support/net.cpp)
+target_link_libraries(opengp_test_support PRIVATE opengp_warnings)
+if(WIN32)
+  target_link_libraries(opengp_test_support PRIVATE ws2_32)
+endif()
+
 add_executable(test_decoder test_decoder.cpp)
 target_link_libraries(test_decoder PRIVATE gekko_isa doctest opengp_warnings)
 add_test(NAME decoder COMMAND test_decoder)
@@ -120,7 +128,7 @@ if(TARGET opengp_audio)
 endif()
 
 add_executable(test_camera test_camera.cpp)
-target_link_libraries(test_camera PRIVATE opengp_machine doctest opengp_warnings)
+target_link_libraries(test_camera PRIVATE opengp_machine opengp_test_support doctest opengp_warnings)
 add_test(NAME camera COMMAND test_camera)
 
 add_executable(test_discord test_discord.cpp)
@@ -128,13 +136,13 @@ target_link_libraries(test_discord PRIVATE opengp_discord doctest opengp_warning
 add_test(NAME discord COMMAND test_discord)
 
 add_executable(test_online test_online.cpp)
-target_link_libraries(test_online PRIVATE opengp_online doctest opengp_warnings)
+target_link_libraries(test_online PRIVATE opengp_online opengp_test_support doctest opengp_warnings)
 add_test(NAME online COMMAND test_online)
 # Its curl test's server is on this computer: curl must not send its requests to a proxy.
 set_tests_properties(online PROPERTIES ENVIRONMENT "no_proxy=127.0.0.1;NO_PROXY=127.0.0.1")
 
 add_executable(test_link test_link.cpp)
-target_link_libraries(test_link PRIVATE opengp_machine doctest opengp_warnings)
+target_link_libraries(test_link PRIVATE opengp_machine opengp_test_support doctest opengp_warnings)
 add_test(NAME link COMMAND test_link)
 
 add_executable(test_paths test_paths.cpp)
@@ -142,10 +150,7 @@ target_link_libraries(test_paths PRIVATE opengp_settings gekkorecomp_lib doctest
 add_test(NAME paths COMMAND test_paths)
 
 add_executable(test_installer test_installer.cpp)
-target_link_libraries(test_installer PRIVATE opengp_installer_lib doctest opengp_warnings)
-if(WIN32)
-  target_link_libraries(test_installer PRIVATE ws2_32)
-endif()
+target_link_libraries(test_installer PRIVATE opengp_installer_lib opengp_test_support doctest opengp_warnings)
 add_test(NAME installer COMMAND test_installer)
 # The download tests' server is on this computer: curl must not send its requests to a proxy.
 set_tests_properties(installer PROPERTIES ENVIRONMENT "no_proxy=127.0.0.1;NO_PROXY=127.0.0.1")

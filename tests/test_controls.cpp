@@ -7,18 +7,19 @@
 
 #include <SDL3/SDL.h>
 
-#include <filesystem>
 #include <cstdlib>
-#include <fstream>
-#include <iterator>
+#include <filesystem>
 #include <limits>
 #include <string>
 #include <vector>
 
 #include "input/host.h"
+#include "support/files.h"
 #include "test_temp.h"
 
 namespace fs = std::filesystem;
+using opengp_test::read_text;
+using opengp_test::write_text;
 using input::HostInput;
 using Kind = HostInput::DeviceKind;
 
@@ -54,7 +55,7 @@ TEST_CASE("the defaults are written the first time and read back") {
 
 TEST_CASE("performance overlay defaults survive an older controls file without recording actions") {
   const fs::path path = temp_file("old-performance.toml");
-  std::ofstream(path) << "[keyboard]\ngas = [\"W\"]\n";
+  write_text(path, "[keyboard]\ngas = [\"W\"]\n");
   HostInput in;
   std::string error;
   REQUIRE(in.load(path.string(), &error));
@@ -83,7 +84,7 @@ TEST_CASE("performance overlay defaults survive an older controls file without r
 
 TEST_CASE("changed bindings survive saving") {
   const fs::path path = temp_file("changed.toml");
-  std::ofstream(path) << "[keyboard]\ngas = [\"Left Shift\"]\n[joystick]\ngas = [\"-axis2\"]\nbrake = [\"axis1+\", \"hat0up\"]\n";
+  write_text(path, "[keyboard]\ngas = [\"Left Shift\"]\n[joystick]\ngas = [\"-axis2\"]\nbrake = [\"axis1+\", \"hat0up\"]\n");
   HostInput in;
   std::string error;
   REQUIRE_MESSAGE(in.load(path.string(), &error), error);
@@ -133,10 +134,7 @@ TEST_CASE("changed bindings survive saving") {
   CHECK(again.background_input());
 
   // The comments at the top are kept.
-  std::ifstream f(path);
-  std::string first;
-  std::getline(f, first);
-  CHECK(first.rfind("# OpenGP controls", 0) == 0);
+  CHECK(read_text(path).rfind("# OpenGP controls", 0) == 0);
 }
 
 TEST_CASE("a wheel's range: full lock in less of its rotation") {
@@ -175,8 +173,7 @@ TEST_CASE("a wheel's range: full lock in less of its rotation") {
   REQUIRE_MESSAGE(in.save(&error), error);
 
   {
-    std::ifstream f(path);
-    const std::string text((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+    const std::string text = read_text(path);
     CHECK(text.find("\n[wheel]\n# Steering wheels ([joystick]): how far yours turns") != std::string::npos);
     CHECK(text.find("\nrotation = 900\nrange = 270\n\n[force_feedback]") != std::string::npos);
     if (std::getenv("OPENGP_PRINT_CONTROLS")) MESSAGE(text);
@@ -187,12 +184,12 @@ TEST_CASE("a wheel's range: full lock in less of its rotation") {
   CHECK(again.wheel_range() == doctest::Approx(270.0f));
 
   // By hand: a range past the rotation is the rotation; nan and out of bounds are left out or clamped.
-  std::ofstream(path) << "[wheel]\nrotation = 540\nrange = 720\n";
+  write_text(path, "[wheel]\nrotation = 540\nrange = 720\n");
   HostInput hand;
   REQUIRE_MESSAGE(hand.load(path.string(), &error), error);
   CHECK(hand.wheel_rotation() == doctest::Approx(540.0f));
   CHECK(hand.wheel_range() == doctest::Approx(540.0f));
-  std::ofstream(path) << "[wheel]\nrotation = nan\nrange = 5\n";
+  write_text(path, "[wheel]\nrotation = nan\nrange = 5\n");
   HostInput bad;
   REQUIRE_MESSAGE(bad.load(path.string(), &error), error);
   CHECK(bad.wheel_rotation() == doctest::Approx(900.0f));
@@ -202,8 +199,8 @@ TEST_CASE("a wheel's range: full lock in less of its rotation") {
 TEST_CASE("a bad entry costs only itself, and a broken file is kept aside") {
   const fs::path path = temp_file("bad.toml");
   // An input name it does not know, and nan, which TOML allows.
-  std::ofstream(path) << "[keyboard]\ngas = [\"Left Shift\", \"NoSuchKey\"]\n[gamepad]\ndeadzone = nan\n"
-                         "[force_feedback]\nstrength = nan\n";
+  write_text(path, "[keyboard]\ngas = [\"Left Shift\", \"NoSuchKey\"]\n[gamepad]\ndeadzone = nan\n"
+                         "[force_feedback]\nstrength = nan\n");
   HostInput in;
   std::string error;
   CHECK(in.load(path.string(), &error));
@@ -225,7 +222,7 @@ TEST_CASE("a bad entry costs only itself, and a broken file is kept aside") {
   // A file that cannot be parsed is kept as .bad, and the defaults are used.
   const fs::path broken = temp_file("broken.toml");
   fs::remove(fs::path(broken.string() + ".bad"));
-  std::ofstream(broken) << "[keyboard\ngas = ";
+  write_text(broken, "[keyboard\ngas = ");
   HostInput again;
   CHECK_FALSE(again.load(broken.string(), &error));
   CHECK(fs::exists(fs::path(broken.string() + ".bad")));
@@ -269,7 +266,7 @@ void pump(HostInput& in) {
 
 TEST_CASE("a pedal reads released until it reports, and binds the right way round") {
   const fs::path path = temp_file("pedals.toml");
-  std::ofstream(path) << "[keyboard]\ngas = []\nbrake = []\n[joystick]\ngas = [\"-axis2\"]\n";
+  write_text(path, "[keyboard]\ngas = []\nbrake = []\n[joystick]\ngas = [\"-axis2\"]\n");
   HostInput in;
   std::string error;
   REQUIRE_MESSAGE(in.load(path.string(), &error), error);
@@ -308,9 +305,9 @@ TEST_CASE("a pedal reads released until it reports, and binds the right way roun
 
 TEST_CASE("a joystick input can name its device, and keeps it when saved") {
   const fs::path path = temp_file("devices.toml");
-  std::ofstream(path) << "[keyboard]\nitem = [\"Space @ Keyboard\"]\n"
+  write_text(path, "[keyboard]\nitem = [\"Space @ Keyboard\"]\n"
                          "[joystick]\ngas = [\"-axis2 @ FANATEC Wheel\", \"axis1+@ Odd \\\"Box\\\" @ 2\"]\n"
-                         "brake = [\"button3 @ \", \"hat0up @ Pad\"]\n";
+                         "brake = [\"button3 @ \", \"hat0up @ Pad\"]\n");
   HostInput in;
   std::string error;
   REQUIRE_MESSAGE(in.load(path.string(), &error), error);
@@ -335,8 +332,8 @@ TEST_CASE("another joystick's axis doesn't press the pedals (issue #19)") {
   // Gas bound in the menu, on the pedals; brake from an older file, on every
   // joystick.
   const fs::path path = temp_file("two-devices.toml");
-  std::ofstream(path) << "[keyboard]\ngas = []\nbrake = []\n"
-                         "[joystick]\nsteer = []\ngas = [\"-axis2 @ OpenGP test pedals\"]\nbrake = [\"-axis1\"]\n";
+  write_text(path, "[keyboard]\ngas = []\nbrake = []\n"
+                         "[joystick]\nsteer = []\ngas = [\"-axis2 @ OpenGP test pedals\"]\nbrake = [\"-axis1\"]\n");
   HostInput in;
   std::string error;
   REQUIRE_MESSAGE(in.load(path.string(), &error), error);

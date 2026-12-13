@@ -10,18 +10,9 @@
 #include <vector>
 
 #include "gekko/types.h"
+#include "support/bytes.h"
 
 namespace opengp_test {
-
-namespace chd_detail {
-inline void put_be32(std::vector<gekko::u8>& v, std::size_t at, gekko::u32 x) {
-  for (int i = 0; i < 4; ++i) v[at + i] = static_cast<gekko::u8>(x >> (24 - 8 * i));
-}
-inline void put_be64(std::vector<gekko::u8>& v, std::size_t at, gekko::u64 x) {
-  put_be32(v, at, static_cast<gekko::u32>(x >> 32));
-  put_be32(v, at + 4, static_cast<gekko::u32>(x));
-}
-}  // namespace chd_detail
 
 inline bool write_file(const std::filesystem::path& path, const std::vector<gekko::u8>& data) {
   std::FILE* f = std::fopen(path.string().c_str(), "wb");
@@ -35,8 +26,6 @@ inline bool write_file(const std::filesystem::path& path, const std::vector<gekk
 // the hunks. Tags: "DVD " for a DVD's, "CHT2" for a CD's track.
 inline std::vector<gekko::u8> make_chd(const std::vector<gekko::u8>& image, gekko::u32 hunk_bytes, const char* tag,
                                        bool parent = false) {
-  using chd_detail::put_be32;
-  using chd_detail::put_be64;
   const gekko::u64 hunks = (image.size() + hunk_bytes - 1) / hunk_bytes;
   const std::size_t meta = 124, map = meta + 16 + 1;
   std::size_t data = (map + hunks * 4 + hunk_bytes - 1) / hunk_bytes * hunk_bytes;

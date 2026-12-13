@@ -10,8 +10,6 @@
 
 namespace ppc {
 
-InterpreterOptions g_interpreter_options;
-
 namespace {
 
 using gekko::Op;
@@ -23,11 +21,9 @@ u32 branch_b(Context& c, u8* base, u32 pc, u32 raw) {
   const u32 target = (f::aa::get(raw) ? 0 : pc) + static_cast<u32>(f::li::get(raw));
   const bool link = f::lk::get(raw);
   if (link) c.lr = pc + 4;
-  if (g_interpreter_options.call_native) {
-    if (GuestFunc fn = g_functions.find(target)) {
-      fn(c, base);
-      return link ? pc + 4 : c.lr;  // call, or tail call (then return)
-    }
+  if (GuestFunc fn = g_functions.find(target)) {
+    fn(c, base);
+    return link ? pc + 4 : c.lr;  // call, or tail call (then return)
   }
   check_interrupts(c, base);
   return target;
@@ -39,11 +35,9 @@ u32 branch_bc(Context& c, u8* base, u32 pc, u32 raw) {
   if (link) c.lr = pc + 4;
   if (!taken) return pc + 4;
   const u32 target = (f::aa::get(raw) ? 0 : pc) + static_cast<u32>(f::bd::get(raw));
-  if (g_interpreter_options.call_native) {
-    if (GuestFunc fn = g_functions.find(target)) {
-      fn(c, base);
-      return link ? pc + 4 : c.lr;
-    }
+  if (GuestFunc fn = g_functions.find(target)) {
+    fn(c, base);
+    return link ? pc + 4 : c.lr;
   }
   check_interrupts(c, base);
   return target;
@@ -55,7 +49,7 @@ u32 branch_bclr(Context& c, u8* base, u32 pc, u32 raw) {
   const u32 target = c.lr & ~3u;
   if (link) c.lr = pc + 4;
   if (!taken) return pc + 4;
-  if (link && g_interpreter_options.call_native) {
+  if (link) {
     if (GuestFunc fn = g_functions.find(target)) {
       fn(c, base);
       return pc + 4;
@@ -70,11 +64,9 @@ u32 branch_bcctr(Context& c, u8* base, u32 pc, u32 raw) {
   const u32 target = c.ctr & ~3u;
   if (link) c.lr = pc + 4;
   if (!taken) return pc + 4;
-  if (g_interpreter_options.call_native) {
-    if (GuestFunc fn = g_functions.find(target)) {
-      fn(c, base);
-      return link ? pc + 4 : c.lr;
-    }
+  if (GuestFunc fn = g_functions.find(target)) {
+    fn(c, base);
+    return link ? pc + 4 : c.lr;
   }
   check_interrupts(c, base);
   return target;

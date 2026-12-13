@@ -16,6 +16,7 @@
 #include "discord/ipc.h"
 #include "discord/presence.h"
 #include "os/text.h"
+#include "support/wait.h"
 
 using discord::Message;
 using discord::Opcode;
@@ -98,12 +99,7 @@ discord::Presence::Options fake_options(FakeDiscord& d) {
 // Waits up to two seconds for `done`.
 template <typename F>
 bool eventually(F done) {
-  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
-  while (std::chrono::steady_clock::now() < deadline) {
-    if (done()) return true;
-    std::this_thread::sleep_for(std::chrono::milliseconds(5));
-  }
-  return done();
+  return opengp_test::eventually(done, std::chrono::seconds(2), std::chrono::milliseconds(5));
 }
 
 bool contains(const std::string& s, const std::string& part) { return s.find(part) != std::string::npos; }

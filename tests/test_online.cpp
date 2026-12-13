@@ -7,48 +7,35 @@
 #include <doctest.h>
 
 #include <atomic>
+#include <chrono>
 #include <filesystem>
-#include <fstream>
 #include <functional>
 #include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
 
-#ifdef _WIN32
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#include <winsock2.h>
-#include <ws2tcpip.h>
-#else
-#include <arpa/inet.h>
-#include <netinet/in.h>
-#include <sys/select.h>
-#include <sys/socket.h>
+#ifndef _WIN32
 #include <sys/stat.h>
-#include <unistd.h>
 #endif
 
 #include "online/client.h"
 #include "online/http.h"
 #include "online/loopback.h"
 #include "os/json.h"
+#include "support/files.h"
+#include "support/net.h"
+#include "support/wait.h"
 #include "test_temp.h"
 
 namespace fs = std::filesystem;
 using namespace online;
+using namespace std::chrono_literals;
 namespace json = os::json;
+using opengp_test::read_text;
+using opengp_test::write_text;
 
 namespace {
-
-std::string read(const fs::path& path) {
-  std::ifstream f(path, std::ios::binary);
-  return std::string((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
-}
 
 bool contains(const std::string& s, const std::string& part) { return s.find(part) != std::string::npos; }
 
@@ -112,8 +99,6 @@ Config config(const fs::path& dir, FakeServer& server, Notices& notices) {
   return c;
 }
 
-void write(const fs::path& path, const std::string& text) { std::ofstream(path, std::ios::binary) << text; }
-
 const char* kSignedIn = "[session]\ntoken = \"ogp_secret\"\nname = \"Peach\"\n";
 
 const char* kTaken =
@@ -140,33 +125,10 @@ std::string browse(const std::string& url) {
   const std::string rest = url.substr(std::string("http://127.0.0.1:").size());
   const std::size_t slash = rest.find('/');
   const int port = std::stoi(rest.substr(0, slash));
-  const std::string target = rest.substr(slash);
-#ifdef _WIN32
-  WSADATA data;
-  WSAStartup(MAKEWORD(2, 2), &data);
-#endif
-  const auto s = ::socket(AF_INET, SOCK_STREAM, 0);
-  sockaddr_in a{};
-  a.sin_family = AF_INET;
-  a.sin_port = htons(static_cast<unsigned short>(port));
-  a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-  std::string answer;
-  if (::connect(s, reinterpret_cast<const sockaddr*>(&a), sizeof(a)) == 0) {
-    const std::string request = "GET " + target + " HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n";
-    ::send(s, request.data(), static_cast<int>(request.size()), 0);
-    char buffer[1024];
-    for (;;) {
-      const auto n = ::recv(s, buffer, static_cast<int>(sizeof(buffer)), 0);
-      if (n <= 0) break;
-      answer.append(buffer, static_cast<std::size_t>(n));
-    }
-  }
-#ifdef _WIN32
-  ::closesocket(s);
-#else
-  ::close(s);
-#endif
-  return answer;
+  opengp_test::LoopbackConnection browser(static_cast<unsigned short>(port));
+  if (!browser.connected()) return {};
+  browser.send("GET " + rest.substr(slash) + " HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+  return browser.receive();
 }
 
 // Work on other threads during a test (the browser, a player pressing
@@ -333,7 +295,7 @@ TEST_CASE("signing in: the browser comes back to OpenGP with a code, which becom
   CHECK(header(token[0], "Authorization").empty());
   CHECK(server.sent("/poll").empty());
 
-  const std::string saved = read(dir / "online.toml");
+  const std::string saved = read_text(dir / "online.toml");
   CHECK(contains(saved, "token = \"ogp_new\""));
   CHECK(contains(saved, "name = \"Mario\""));
   CHECK(!contains(saved, "C0DE"));
@@ -522,7 +484,7 @@ TEST_CASE("the listener is on 127.0.0.1, and gives up when told to or at its dea
 
 TEST_CASE("a password is sent with the session, and the notice gives the place") {
   const fs::path dir = opengp_test::temp_dir("online_submit");
-  write(dir / "online.toml", kSignedIn);
+  write_text(dir / "online.toml", kSignedIn);
   FakeServer server;
   server.answer = [&](const http::Request&) { return http::Response{201, kTaken, {}}; };
   Notices notices;
@@ -544,12 +506,12 @@ TEST_CASE("a password is sent with the session, and the notice gives the place")
   REQUIRE(n.size() == 1);
   CHECK(n[0].first == "Internet Ranking: Yoshi Park 1 in 0'59\"743, 1st of 3 players");
   CHECK(client.view().pending == 0);
-  CHECK(!contains(read(dir / "online.toml"), "mzkv7"));
+  CHECK(!contains(read_text(dir / "online.toml"), "mzkv7"));
 }
 
 TEST_CASE("a time that isn't the player's best says what the best is") {
   const fs::path dir = opengp_test::temp_dir("online_not_best");
-  write(dir / "online.toml", kSignedIn);
+  write_text(dir / "online.toml", kSignedIn);
   FakeServer server;
   server.answer = [&](const http::Request&) {
     return http::Response{201,
@@ -576,7 +538,7 @@ TEST_CASE("nothing is sent when signed out or with sending off") {
     client.submit("p1");
     client.wait_idle();
   }
-  write(dir / "online.toml", kSignedIn);
+  write_text(dir / "online.toml", kSignedIn);
   Client client(config(dir, server, notices));
   client.set_sending(false);
   client.submit("p2");
@@ -587,7 +549,7 @@ TEST_CASE("nothing is sent when signed out or with sending off") {
 
 TEST_CASE("a password the server can't take now waits, and goes at the next start") {
   const fs::path dir = opengp_test::temp_dir("online_offline");
-  write(dir / "online.toml", kSignedIn);
+  write_text(dir / "online.toml", kSignedIn);
   FakeServer server;
   server.answer = [&](const http::Request&) { return http::Response{0, {}, "the server can't be reached"}; };
   Notices notices;
@@ -604,19 +566,19 @@ TEST_CASE("a password the server can't take now waits, and goes at the next star
   REQUIRE(n.size() == 1);  // told once
   CHECK(n[0].second);
   CHECK(contains(n[0].first, "the server can't be reached"));
-  CHECK(contains(read(dir / "online.toml"), "gp2 = [\"p1\", \"p2\"]"));
+  CHECK(contains(read_text(dir / "online.toml"), "gp2 = [\"p1\", \"p2\"]"));
 
   server.answer = [&](const http::Request&) { return http::Response{201, kTaken, {}}; };
   Client client(config(dir, server, notices));
   client.wait_idle();
   CHECK(client.view().pending == 0);
   CHECK(server.sent("/submissions").size() == 4);  // p1 twice (offline), then p1 and p2
-  CHECK(!contains(read(dir / "online.toml"), "[pending]"));
+  CHECK(!contains(read_text(dir / "online.toml"), "[pending]"));
 }
 
 TEST_CASE("an unsent password is tried again after a while") {
   const fs::path dir = opengp_test::temp_dir("online_retry");
-  write(dir / "online.toml", kSignedIn);
+  write_text(dir / "online.toml", kSignedIn);
   FakeServer server;
   std::atomic<int> calls{0};
   server.answer = [&](const http::Request&) {
@@ -628,14 +590,14 @@ TEST_CASE("an unsent password is tried again after a while") {
   c.retry_after = std::chrono::milliseconds(50);
   Client client(c);
   client.submit("p1");
-  for (int i = 0; i < 200 && client.view().pending; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  opengp_test::eventually([&] { return !client.view().pending; }, 2s);
   CHECK(client.view().pending == 0);
   CHECK(calls == 2);
 }
 
 TEST_CASE("refused passwords are dropped with the server's reason") {
   const fs::path dir = opengp_test::temp_dir("online_refused");
-  write(dir / "online.toml", kSignedIn);
+  write_text(dir / "online.toml", kSignedIn);
   FakeServer server;
   server.answer = [&](const http::Request&) {
     return http::Response{409, R"({"error":{"code":"password_used","message":"That password has already been entered by someone else."}})", {}};
@@ -653,7 +615,7 @@ TEST_CASE("refused passwords are dropped with the server's reason") {
 
 TEST_CASE("a session the server has ended signs the player out, keeping the password") {
   const fs::path dir = opengp_test::temp_dir("online_401");
-  write(dir / "online.toml", kSignedIn);
+  write_text(dir / "online.toml", kSignedIn);
   FakeServer server;
   server.answer = [&](const http::Request&) { return http::Response{401, R"({"error":{"code":"unauthorized"}})", {}}; };
   Notices notices;
@@ -662,14 +624,14 @@ TEST_CASE("a session the server has ended signs the player out, keeping the pass
   client.wait_idle();
   CHECK(client.view().state == Client::State::SignedOut);
   CHECK(client.view().pending == 1);
-  const std::string saved = read(dir / "online.toml");
+  const std::string saved = read_text(dir / "online.toml");
   CHECK(!contains(saved, "ogp_secret"));
   CHECK(contains(saved, "gp2 = [\"p1\"]"));
 }
 
 TEST_CASE("signing out ends the session on the server and forgets unsent passwords") {
   const fs::path dir = opengp_test::temp_dir("online_sign_out");
-  write(dir / "online.toml", std::string(kSignedIn) + "\n[pending]\ngp2 = [\"p1\"]\ngp1 = [\"other\"]\n");
+  write_text(dir / "online.toml", std::string(kSignedIn) + "\n[pending]\ngp2 = [\"p1\"]\ngp1 = [\"other\"]\n");
   FakeServer server;
   server.answer = [&](const http::Request& r) {
     return contains(r.url, "/logout") ? http::Response{204, {}, {}} : http::Response{0, {}, "offline"};
@@ -683,7 +645,7 @@ TEST_CASE("signing out ends the session on the server and forgets unsent passwor
   const auto logout = server.sent("/v1/auth/logout");
   REQUIRE(logout.size() == 1);
   CHECK(header(logout[0], "Authorization") == "Bearer ogp_secret");
-  const std::string saved = read(dir / "online.toml");
+  const std::string saved = read_text(dir / "online.toml");
   CHECK(!contains(saved, "ogp_secret"));
   CHECK(!contains(saved, "\"p1\""));
   CHECK(contains(saved, "gp1 = [\"other\"]"));  // the other game's are left alone
@@ -691,95 +653,10 @@ TEST_CASE("signing out ends the session on the server and forgets unsent passwor
 
 // The real thing: curl, given the request on its standard input, against a
 // server on this computer.
-namespace {
-
-using Socket = decltype(::socket(0, 0, 0));
-
-void close_socket(Socket s) {
-#ifdef _WIN32
-  ::closesocket(s);
-#else
-  ::close(s);
-#endif
-}
-
-class LocalServer {
- public:
-  explicit LocalServer(std::string reply) : reply_(std::move(reply)) {
-#ifdef _WIN32
-    WSADATA data;
-    WSAStartup(MAKEWORD(2, 2), &data);
-#endif
-    listener_ = ::socket(AF_INET, SOCK_STREAM, 0);
-    sockaddr_in a{};
-    a.sin_family = AF_INET;
-    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    socklen_t size = sizeof(a);
-    REQUIRE(::bind(listener_, reinterpret_cast<const sockaddr*>(&a), sizeof(a)) == 0);
-    REQUIRE(::getsockname(listener_, reinterpret_cast<sockaddr*>(&a), &size) == 0);
-    REQUIRE(::listen(listener_, 4) == 0);
-    port_ = ntohs(a.sin_port);
-    thread_ = std::thread([this] { serve(); });
-  }
-  ~LocalServer() {
-    stop_ = true;
-    thread_.join();
-    close_socket(listener_);
-  }
-  std::string url(const std::string& path) const { return "http://127.0.0.1:" + std::to_string(port_) + path; }
-  std::string request() {
-    std::lock_guard lock(mutex_);
-    return request_;
-  }
-
- private:
-  void serve() {
-    while (!stop_) {
-      fd_set readable;
-      FD_ZERO(&readable);
-      FD_SET(listener_, &readable);
-      timeval wait{0, 20000};
-      if (::select(static_cast<int>(listener_) + 1, &readable, nullptr, nullptr, &wait) <= 0) continue;
-      const Socket s = ::accept(listener_, nullptr, nullptr);
-      std::string request;
-      char buffer[1024];
-      std::size_t want = std::string::npos;
-      while (want == std::string::npos || request.size() < want) {
-        const auto n = ::recv(s, buffer, static_cast<int>(sizeof(buffer)), 0);
-        if (n <= 0) break;
-        request.append(buffer, static_cast<std::size_t>(n));
-        const std::size_t end = request.find("\r\n\r\n");
-        if (end != std::string::npos && want == std::string::npos) {
-          std::size_t length = 0;
-          const std::size_t at = request.find("Content-Length: ");
-          if (at != std::string::npos && at < end) length = std::stoul(request.substr(at + 16));
-          want = end + 4 + length;
-        }
-      }
-      {
-        std::lock_guard lock(mutex_);
-        request_ = request;
-      }
-      ::send(s, reply_.data(), static_cast<int>(reply_.size()), 0);
-      close_socket(s);
-    }
-  }
-
-  std::string reply_;
-  Socket listener_;
-  unsigned short port_ = 0;
-  std::atomic<bool> stop_{false};
-  std::mutex mutex_;
-  std::string request_;
-  std::thread thread_;
-};
-
-}  // namespace
-
 TEST_CASE("curl sends the request it's given and reads the answer") {
   const std::string body = R"({"created":true})";
-  LocalServer server("HTTP/1.1 201 Created\r\nContent-Type: application/json\r\nContent-Length: " +
-                     std::to_string(body.size()) + "\r\nConnection: close\r\n\r\n" + body);
+  opengp_test::HttpServer server("HTTP/1.1 201 Created\r\nContent-Type: application/json\r\nContent-Length: " +
+                                 std::to_string(body.size()) + "\r\nConnection: close\r\n\r\n" + body);
   http::Request r;
   r.method = "POST";
   r.url = server.url("/v1/rankings/gp2/submissions");
@@ -789,7 +666,9 @@ TEST_CASE("curl sends the request it's given and reads the answer") {
   CHECK(response.error == "");
   CHECK(response.status == 201);
   CHECK(response.body == body);
-  const std::string seen = server.request();
+  const std::vector<std::string> requests = server.requests();
+  REQUIRE(requests.size() == 1);
+  const std::string& seen = requests[0];
   CHECK(contains(seen, "POST /v1/rankings/gp2/submissions HTTP/1.1\r\n"));
   CHECK(contains(seen, "Authorization: Bearer ogp_secret\r\n"));
   CHECK(contains(seen, "\r\n\r\n{\"password\":\"a\\\"b\"}"));
@@ -798,7 +677,7 @@ TEST_CASE("curl sends the request it's given and reads the answer") {
 TEST_CASE("curl with nothing to connect to gives no answer, and says why") {
   http::Request r;
   {
-    LocalServer gone("");
+    opengp_test::HttpServer gone("");
     r.url = gone.url("/v1");
   }
   const http::Response response = http::send(r);

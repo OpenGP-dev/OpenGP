@@ -17,17 +17,20 @@
 
 namespace opengp_test {
 
+// This test process's ID: what two test runs at once (two builds' ctest) can
+// tell their files and ports apart by.
+inline long process_id() {
+#ifdef _WIN32
+  return _getpid();
+#else
+  return static_cast<long>(::getpid());
+#endif
+}
+
 inline const std::filesystem::path& run_dir() {
   struct Run {
     std::filesystem::path dir;
-    Run() {
-#ifdef _WIN32
-      const long pid = _getpid();
-#else
-      const long pid = static_cast<long>(::getpid());
-#endif
-      dir = std::filesystem::temp_directory_path() / ("opengp_tests_" + std::to_string(pid));
-    }
+    Run() { dir = std::filesystem::temp_directory_path() / ("opengp_tests_" + std::to_string(process_id())); }
     ~Run() {
       std::error_code ec;
       std::filesystem::remove_all(dir, ec);

@@ -7,144 +7,46 @@
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <doctest.h>
 
-#include <atomic>
 #include <cerrno>
 #include <cstdint>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
-#include <iterator>
-#include <mutex>
 #include <string>
 #include <system_error>
-#include <thread>
 #include <utility>
 #include <vector>
 
-#ifdef _WIN32
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#include <winsock2.h>
-#include <ws2tcpip.h>
-#else
-#include <arpa/inet.h>
-#include <netinet/in.h>
-#include <sys/select.h>
-#include <sys/socket.h>
-#include <unistd.h>
-#endif
-
 #include "installer/installer.h"
 #include "disc/disc.h"
+#include "support/disc_image.h"
+#include "support/files.h"
+#include "support/net.h"
 #include "test_chd.h"
 #include "test_temp.h"
 
 namespace fs = std::filesystem;
+using opengp_test::HttpServer;
+using opengp_test::read_text;
+using opengp_test::write_text;
 
 namespace {
-
-void write(const fs::path& path, const std::string& text) {
-  fs::create_directories(path.parent_path());
-  std::ofstream(path, std::ios::binary) << text;
-}
-
-std::string read(const fs::path& path) {
-  std::ifstream f(path, std::ios::binary);
-  return std::string((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
-}
 
 // A package folder with one game, whose package.toml's [build] ends with `build`.
 fs::path package(const char* test, const std::string& build) {
   const fs::path home = opengp_test::temp_dir(test);
-  write(home / "sdk" / "package.toml",
+  write_text(home / "sdk" / "package.toml",
         "version = \"1.0.0\"\ngames = [\"mkgp2\"]\n\n[build]\ncxx = [\"c++\", \"g++\", \"clang++\"]\n"
         "link_group = true\n" + build);
-  write(home / "sdk" / "games" / "mkgp2" / "game.toml",
+  write_text(home / "sdk" / "games" / "mkgp2" / "game.toml",
         "id = \"GGPE02\"\ntitle = \"Mario Kart Arcade GP 2\"\nexecutable = \"opengp-mkgp2\"\n");
   return home;
 }
 
-using Socket = decltype(::socket(0, 0, 0));
-
-void close_socket(Socket s) {
-#ifdef _WIN32
-  ::closesocket(s);
-#else
-  ::close(s);
-#endif
-}
-
-// A web server on this computer that sends the whole of `body` for every
-// request, as a server or a proxy that ignores requests to resume does.
-class Server {
- public:
-  explicit Server(std::string body) : body_(std::move(body)) {
-#ifdef _WIN32
-    WSADATA data;
-    WSAStartup(MAKEWORD(2, 2), &data);
-#endif
-    listener_ = ::socket(AF_INET, SOCK_STREAM, 0);
-    sockaddr_in a{};
-    a.sin_family = AF_INET;
-    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    socklen_t size = sizeof(a);
-    REQUIRE(::bind(listener_, reinterpret_cast<const sockaddr*>(&a), sizeof(a)) == 0);
-    REQUIRE(::getsockname(listener_, reinterpret_cast<sockaddr*>(&a), &size) == 0);
-    REQUIRE(::listen(listener_, 4) == 0);
-    port_ = ntohs(a.sin_port);
-    thread_ = std::thread([this] { serve(); });
-  }
-  ~Server() {
-    stop_ = true;
-    thread_.join();
-    close_socket(listener_);
-  }
-
-  std::string url() const { return "http://127.0.0.1:" + std::to_string(port_) + "/compiler.zip"; }
-  std::vector<std::string> requests() {
-    std::lock_guard<std::mutex> lock(mutex_);
-    return requests_;
-  }
-
- private:
-  void serve() {
-    while (!stop_) {
-      fd_set readable;
-      FD_ZERO(&readable);
-      FD_SET(listener_, &readable);
-      timeval wait{0, 20000};
-      if (::select(static_cast<int>(listener_) + 1, &readable, nullptr, nullptr, &wait) <= 0) continue;
-      const Socket s = ::accept(listener_, nullptr, nullptr);
-      std::string request;
-      char buffer[1024];
-      while (request.find("\r\n\r\n") == std::string::npos) {
-        const auto n = ::recv(s, buffer, static_cast<int>(sizeof(buffer)), 0);
-        if (n <= 0) break;
-        request.append(buffer, static_cast<std::size_t>(n));
-      }
-      {
-        std::lock_guard<std::mutex> lock(mutex_);
-        requests_.push_back(request);
-      }
-      const std::string response = "HTTP/1.1 200 OK\r\nContent-Length: " + std::to_string(body_.size()) +
-                                   "\r\nConnection: close\r\n\r\n" + body_;
-      ::send(s, response.data(), static_cast<int>(response.size()), 0);
-      close_socket(s);
-    }
-  }
-
-  std::string body_;
-  Socket listener_;
-  unsigned short port_ = 0;
-  std::atomic<bool> stop_{false};
-  std::mutex mutex_;
-  std::vector<std::string> requests_;
-  std::thread thread_;
-};
+// Where the tests' server has the compiler. It sends the whole of its body
+// for every request, as a server or a proxy that ignores requests to resume
+// does.
+const char* const kCompilerPath = "/compiler.zip";
 
 // A package that downloads its compiler from `url`, with an interrupted
 // download of it: one byte.
@@ -156,7 +58,7 @@ installer::Package downloading(const char* test, const std::string& url) {
   p.toolchain_sha256 = "none";
   p.toolchain_dir = "compiler";
   p.toolchain_cxx = "c++";
-  write(p.home / "toolchain" / "compiler.zip", "x");
+  write_text(p.home / "toolchain" / "compiler.zip", "x");
   return p;
 }
 
@@ -198,8 +100,8 @@ TEST_CASE("a package with an empty list of sources is refused") {
 
 TEST_CASE("a compiler download that cannot be resumed starts again from the beginning") {
   // "abc", whose SHA-256 the error names: all of it came down.
-  Server server("abc");
-  const installer::Package p = downloading("download_restarted", server.url());
+  HttpServer server(HttpServer::ok("abc"));
+  const installer::Package p = downloading("download_restarted", server.url(kCompilerPath));
   std::string cxx, error;
   CHECK_FALSE(installer::find_compiler(p, "", kQuiet, &cxx, &error));
   CHECK(error == "the download's SHA-256 is ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad, "
@@ -213,15 +115,15 @@ TEST_CASE("a compiler download that cannot be resumed starts again from the begi
 TEST_CASE("a compiler download that fails otherwise is kept, to be resumed") {
   std::string url;
   {
-    Server server("abc");
-    url = server.url();
+    HttpServer server(HttpServer::ok("abc"));
+    url = server.url(kCompilerPath);
   }
   // Nothing listens there now.
   const installer::Package p = downloading("download_kept", url);
   std::string cxx, error;
   CHECK_FALSE(installer::find_compiler(p, "", kQuiet, &cxx, &error));
   CHECK(error.starts_with("cannot download " + url));
-  CHECK(read(p.home / "toolchain" / "compiler.zip") == "x");
+  CHECK(read_text(p.home / "toolchain" / "compiler.zip") == "x");
 }
 
 TEST_CASE("a package's toolchain settings are read") {
@@ -240,7 +142,7 @@ TEST_CASE("a package's toolchain settings are read") {
   CHECK(p.toolchain_link_flags == std::vector<std::string>{"-static-libstdc++"});
   CHECK(p.toolchain_glibc == "2.36");
   CHECK_FALSE(installer::uses_toolchain(p, "c++"));
-  write(home / "toolchain" / "tc" / "bin" / "g++", "");
+  write_text(home / "toolchain" / "tc" / "bin" / "g++", "");
   CHECK(installer::uses_toolchain(p, (home / "toolchain" / "tc" / "bin" / "g++").string()));
 }
 
@@ -260,7 +162,7 @@ namespace {
 // program, as the C library's headers are missing.
 std::string headerless_compiler(const fs::path& home) {
   const fs::path path = home / "bin" / "headerless-c++";
-  write(path,
+  write_text(path,
         "#!/bin/sh\n"
         "for a in \"$@\"; do [ \"$a\" = --version ] || [ \"$a\" = -fsyntax-only ] && exit 0; done\n"
         "echo 'In file included from /usr/include/c++/16/bit:38,' >&2\n"
@@ -285,8 +187,8 @@ TEST_CASE("a compiler that cannot build a program is not used") {
 }
 
 TEST_CASE("without a compiler that can build, the fallback toolchain is downloaded") {
-  Server server("abc");
-  installer::Package p = downloading("fallback_download", server.url());
+  HttpServer server(HttpServer::ok("abc"));
+  installer::Package p = downloading("fallback_download", server.url(kCompilerPath));
   p.toolchain_fallback = true;
   p.cxx_candidates = {headerless_compiler(p.home)};
   std::vector<std::string> lines;
@@ -308,7 +210,7 @@ TEST_CASE("a toolchain in the user's data folder is found and used") {
   p.cxx_candidates = {headerless_compiler(p.home)};
   const fs::path data = opengp_test::temp_dir("toolchain_user_data");
   const fs::path compiler = data / "OpenGP" / "toolchain" / "compiler" / "c++";
-  write(compiler, "");
+  write_text(compiler, "");
   const char* old = std::getenv("XDG_DATA_HOME");
   const std::string saved = old ? old : "";
   ::setenv("XDG_DATA_HOME", data.c_str(), 1);
@@ -325,8 +227,8 @@ TEST_CASE("a toolchain in the user's data folder is found and used") {
 
 #ifdef __linux__
 TEST_CASE("a fallback toolchain is not used where its programs could not run") {
-  Server server("abc");
-  installer::Package p = downloading("fallback_old_glibc", server.url());
+  HttpServer server(HttpServer::ok("abc"));
+  installer::Package p = downloading("fallback_old_glibc", server.url(kCompilerPath));
   p.toolchain_fallback = true;
   p.toolchain_glibc = "999.0";
   p.cxx_candidates = {headerless_compiler(p.home)};
@@ -365,7 +267,7 @@ TEST_CASE("a game built by this version is found so when the system prints first
   const installer::GameInfo& game = p.games.at(0);
   const fs::path exe = p.home / (game.executable + p.executable_suffix);
   auto game_says = [&](const std::string& version) {
-    write(exe,
+    write_text(exe,
           "#!/bin/sh\n"
           "echo \"ERROR: ld.so: object '/home/deck/.local/share/Steam/ubuntu12_32/gameoverlayrenderer.so' from "
           "LD_PRELOAD cannot be preloaded (wrong ELF class: ELFCLASS32): ignored.\" >&2\n"
@@ -383,10 +285,7 @@ TEST_CASE("an image that isn't one of the games says why") {
   const auto dir = opengp_test::temp_dir("images");
   installer::Package package;
   // A disc of another game, as an .iso and as a CHD.
-  std::vector<gekko::u8> image(0x8000, 0);
-  const char id[] = "GTST01";
-  std::copy(id, id + 6, image.begin());
-  image[0x1C] = 0xC2, image[0x1D] = 0x33, image[0x1E] = 0x9F, image[0x1F] = 0x3D;
+  const std::vector<gekko::u8> image = opengp_test::disc_image("GTST01", 0x8000);
   REQUIRE(opengp_test::write_file(dir / "other.iso", image));
   REQUIRE(opengp_test::write_file(dir / "other.chd", opengp_test::make_chd(image, 4096, "DVD ")));
   for (const char* name : {"other.iso", "other.chd"}) {
@@ -406,16 +305,8 @@ namespace {
 
 // A disc image with this header ID whose main.dol has one section holding `text`.
 std::vector<gekko::u8> image_with_dol(const char* id, const std::string& text) {
-  std::vector<gekko::u8> image(0x3000, 0);
-  auto be32 = [&](std::size_t at, gekko::u32 x) {
-    for (int i = 0; i < 4; ++i) image[at + i] = static_cast<gekko::u8>(x >> (24 - 8 * i));
-  };
-  std::copy(id, id + 6, image.begin());
-  be32(0x1C, disc::GC_MAGIC);
-  be32(0x420, 0x2000);
-  be32(0x2000, 0x100);  // text 0: its offset in the DOL and its size
-  be32(0x2090, 0x200);
-  std::copy(text.begin(), text.end(), image.begin() + 0x2100);
+  std::vector<gekko::u8> image = opengp_test::disc_image(id, 0x3000);
+  opengp_test::add_dol(image, 0x200, text);
   return image;
 }
 
@@ -424,10 +315,10 @@ std::vector<gekko::u8> image_with_dol(const char* id, const std::string& text) {
 TEST_CASE("another release of a game is named, with its SHA-1") {
   const auto dir = opengp_test::temp_dir("releases");
   // The package's games, read from their game.toml as the package has them.
-  write(dir / "mkgp2" / "game.toml",
+  write_text(dir / "mkgp2" / "game.toml",
         "id = \"GGPE02\"\ntitle = \"Mario Kart Arcade GP 2\"\ndol_sha1 = \"2969\"\nexecutable = \"opengp-mkgp2\"\n"
         "release_tag = \"MK2100-4-NA-\"\nrelease = \"MK2100-4-NA-MPR0-A36\"\nbuilt = \"2007-02-06\"\n");
-  write(dir / "mkgp1" / "game.toml",
+  write_text(dir / "mkgp1" / "game.toml",
         "id = \"GGPE01\"\ntitle = \"Mario Kart Arcade GP\"\ndol_sha1 = \"0e84\"\nexecutable = \"opengp-mkgp1\"\n"
         "release_tag = \"MKA3\"\nrelease = \"MKA3B8\"\nbuilt = \"2006-02-08\"\n");
   installer::Package package;

@@ -7,7 +7,6 @@
 //
 // Where a game's connections go:
 // - to a service registered for their address and port;
-// - to a host address routed for it (add_route);
 // - to another cabinet, once linking is on (enable_link, below);
 // - nowhere else: other connections are refused. Sockets bind to the
 //   loopback interface, unless linking on the local network is on.
@@ -151,8 +150,6 @@ class Network {
 
   // Connections to `address` go to `service`.
   void add_service(Endpoint address, std::shared_ptr<Service> service);
-  // Connections to `address` go to the host's `to` instead.
-  void add_route(Endpoint address, Endpoint to);
 
   // Links this cabinet with the others (see LinkOptions).
   void enable_link(const LinkOptions& options);
@@ -168,9 +165,9 @@ class Network {
   // The address the game gave itself (ModifyMyIPaddr), 0 before it has.
   u32 own_address() const { return own_address_; }
 
-  // Whether the game has linked to another cabinet since start-up: a routed
-  // connection made, or one accepted on a listening socket (services such as
-  // the camera do not count). The other cabinets expect this one to keep
+  // Whether the game has linked to another cabinet since start-up: a
+  // connection to one made, or one accepted on a listening socket (services
+  // such as the camera do not count). The other cabinets expect this one to keep
   // running, so the launcher does not pause a linked game. Thread-safe.
   bool linked() const { return linked_.load(std::memory_order_relaxed); }
 
@@ -198,7 +195,7 @@ class Network {
   u32 inet_addr(u32 text);
   void modify_my_ip_addr(u32 text);
 
-  u32 host_connect(Socket& s, u32 fd, Endpoint to, Endpoint host, u32 max_wait_ms = 0xFFFFFFFF);
+  u32 host_connect(Socket& s, u32 fd, Endpoint to, Endpoint host, u32 max_wait_ms);
   u32 flush(Socket& s);
   int own_cabinet() const;
   void update_link();
@@ -215,7 +212,6 @@ class Network {
   u32 own_address_ = 0;
   std::atomic<bool> linked_{false};
   std::map<Endpoint, std::shared_ptr<Service>> services_;
-  std::map<Endpoint, Endpoint> routes_;
   std::unique_ptr<Link> link_;
 };
 

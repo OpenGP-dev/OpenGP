@@ -3,20 +3,16 @@
 // Reference interpreter. It is the fallback for guest code that was not
 // recompiled and the oracle the differential tests compare recompiled code
 // against. It executes through the same semantic helpers (ops.h).
+//
+// When the interpreted code calls or tail-calls a function that has a
+// recompiled version (in g_functions), the recompiled version runs. The
+// differential tests empty the table around a run, so that the interpreter
+// is an independent oracle.
 #pragma once
 
 #include "ppc/context.h"
 
 namespace ppc {
-
-struct InterpreterOptions {
-  // When the interpreted code calls or tail-calls a function that has a
-  // recompiled version, run the recompiled version. Tests turn this off so
-  // the interpreter is an independent oracle.
-  bool call_native = true;
-};
-
-extern InterpreterOptions g_interpreter_options;
 
 // Runs guest code at `entry` as a function call: returns once control
 // reaches the LR value held on entry with r1 back at its entry value.

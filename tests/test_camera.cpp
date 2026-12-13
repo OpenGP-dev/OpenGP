@@ -18,9 +18,14 @@
 #include "camera/jpeg.h"
 #include "camera/namcam.h"
 #include "camera/exposure.h"
+#include "support/board.h"
+#include "support/net.h"
+#include "support/wait.h"
 #include "triforce/network.h"
 
 using namespace gekko;
+using namespace std::chrono_literals;
+using opengp_test::Board;
 
 namespace {
 
@@ -40,26 +45,7 @@ std::vector<u8> segments(const std::vector<u8>& jpeg, u16* width, u16* height) {
   return markers;
 }
 
-// Media board memory for the network: one buffer at 0x1000.
-struct Board {
-  std::vector<u8> memory = std::vector<u8>(0x10000);
-  triforce::Network net{[this](u32 a) {
-    return a >= 0x1000 && a < 0x1000 + memory.size() ? std::span<u8>(memory).subspan(a - 0x1000) : std::span<u8>();
-  }};
-  u8* at(u32 a) { return &memory[a - 0x1000]; }
-  u32 run(u16 command, std::initializer_list<u32> params) {
-    const std::vector<u32> p(params);
-    return net.execute(command, p);
-  }
-  void put_address(u32 a, u32 ip, u16 port) {
-    u8* p = at(a);
-    std::memset(p, 0, 16);
-    p[1] = 2, p[2] = static_cast<u8>(port >> 8), p[3] = static_cast<u8>(port);
-    p[4] = static_cast<u8>(ip >> 24), p[5] = static_cast<u8>(ip >> 16), p[6] = static_cast<u8>(ip >> 8), p[7] = static_cast<u8>(ip);
-  }
-};
-
-constexpr u32 kError = 0xFFFFFFFF;
+constexpr u32 kError = opengp_test::kNetError;
 
 }  // namespace
 
@@ -145,9 +131,9 @@ TEST_CASE("connections without a route are refused") {
   CHECK_FALSE(b.net.linked());
 }
 
-TEST_CASE("host sockets: a routed connection to a listening socket") {
+TEST_CASE("host sockets: a connection to a listening socket") {
   Board b;
-  // A server socket, bound on the loopback interface.
+  // A server socket, bound on the loopback interface (no link: a plain port).
   const u32 server = b.run(triforce::NET_SOCKET, {2, 1, 0});
   u16 port = 0;
   for (u16 p = 47100; p < 47200 && !port; ++p) {
@@ -160,47 +146,40 @@ TEST_CASE("host sockets: a routed connection to a listening socket") {
   CHECK(b.run(triforce::NET_GET_LAST_ERROR, {server}) == triforce::SSC_EWOULDBLOCK);
   CHECK_FALSE(b.net.linked());
 
-  // Another board (another cabinet) connecting to this one's address, routed
-  // to the server.
-  Board other;
-  other.net.add_route({0xC0A81D97, 5000}, {0x7F000001, port});
-  const u32 client = other.run(triforce::NET_SOCKET, {2, 1, 0});
-  other.run(triforce::NET_SET_TIMEOUTS, {client, 2000, 2000, 2000});
-  other.put_address(0x1000, 0xC0A81D97, 5000);
-  REQUIRE(other.run(triforce::NET_CONNECT, {client, 0x1000, 16}) == 0);
-  CHECK(other.net.linked());  // it connected to a cabinet
-  CHECK_FALSE(b.net.linked());
-
+  // Something on this computer connects to it.
+  opengp_test::LoopbackConnection client(port);
+  REQUIRE(client.connected());
   u32 accepted = kError;
-  for (int tries = 0; tries < 200 && accepted == kError; ++tries) {
-    std::memset(b.at(0x1410), 0, 4);
-    b.at(0x1410)[0] = 16;
-    accepted = b.run(triforce::NET_ACCEPT, {server, 0x1400, 0x1410});
-  }
-  REQUIRE(accepted != kError);
-  CHECK(b.net.linked());  // a cabinet connected to it
+  REQUIRE(opengp_test::eventually(
+      [&] {
+        std::memset(b.at(0x1410), 0, 4);
+        b.at(0x1410)[0] = 16;
+        accepted = b.run(triforce::NET_ACCEPT, {server, 0x1400, 0x1410});
+        return accepted != kError;
+      },
+      2s, 1ms));
+  CHECK(b.net.linked());  // a connection accepted on a listening socket counts as a cabinet's
   CHECK(b.at(0x1400)[1] == 2);  // AF_INET
   CHECK(b.at(0x1404)[0] == 127);
 
-  std::memcpy(other.at(0x2000), "hello", 5);
-  CHECK(other.run(triforce::NET_SEND, {client, 0x2000, 5}) == 5);
+  client.send("hello");
   u32 n = kError;
-  for (int tries = 0; tries < 200 && n == kError; ++tries) {
-    std::memset(b.at(0x1100), 0, 32);
-    b.at(0x1100)[accepted / 8] = static_cast<u8>(1 << (accepted % 8));
-    struct Timeout {
-      u8 bytes[8] = {0, 0, 0, 0, 0x10, 0x27, 0, 0};  // 10 ms (little endian)
-    } t;
-    std::memcpy(b.at(0x1200), t.bytes, 8);
-    if (b.run(triforce::NET_SELECT, {64, 0x1100, 0, 0, 0x1200}) == 1) n = b.run(triforce::NET_RECV, {accepted, 0x3000, 64});
-  }
+  REQUIRE(opengp_test::eventually(
+      [&] {
+        std::memset(b.at(0x1100), 0, 32);
+        b.at(0x1100)[accepted / 8] = static_cast<u8>(1 << (accepted % 8));
+        const u8 timeout[8] = {0, 0, 0, 0, 0x10, 0x27, 0, 0};  // 10 ms (little endian)
+        std::memcpy(b.at(0x1200), timeout, 8);
+        if (b.run(triforce::NET_SELECT, {64, 0x1100, 0, 0, 0x1200}) != 1) return false;
+        n = b.run(triforce::NET_RECV, {accepted, 0x3000, 64});
+        return n != kError;
+      },
+      2s, 0ms));
   REQUIRE(n == 5);
   CHECK(std::memcmp(b.at(0x3000), "hello", 5) == 0);
-  CHECK(other.run(triforce::NET_CLOSESOCKET, {client}) == 0);
   for (u32 fd : {accepted, server}) CHECK(b.run(triforce::NET_CLOSESOCKET, {fd}) == 0);
   // Linked for the rest of the run, even with the connections closed.
   CHECK(b.net.linked());
-  CHECK(other.net.linked());
 }
 
 TEST_CASE("InetAddr answers in network byte order") {
