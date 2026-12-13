@@ -10,6 +10,7 @@
 - The naming tools leave alone functions that hand-written code overrides through a macro (`MENU_SCREEN_UPDATE`) or calls directly, as renaming them breaks the game's build
 - The recompiler writes `ppc_addresses.h`, with the address of every function and named data object, and both games' patches use it instead of numbers (`addr::g_backupData`). GP 1 gives six more of its data objects GP 2's names for this
 - GP 1's Time Attack functions have GP 2's names: `TaMode_Init`, `TaMode_FrameUpdate`, `TaPassword_Build` and the nine others its ghosts and Ranking Password use
+- GP 1's memory allocator has GP 2's name, `Alloc`, in hang reports and backtraces
 
 ## 1.1.1 (12/12/2026)
 
