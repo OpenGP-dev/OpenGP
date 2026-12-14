@@ -117,16 +117,28 @@ python tools/crossmatch.py orig/GGPE02/sys/main.dol games/mkgp2/config/symbols.t
                            orig/GGPE01/sys/main.dol games/mkgp1/config/symbols.txt --apply --rename-differing
 ```
 
-Both only rename generated names (`fn_XXXXXXXX`, `dtor_XXXXXXXX`, `lbl_XXXXXXXX`), and keep
+`tools/alignmatch.py` names more of GP's functions by where they are: both games keep most of
+their code in the same order, so between two functions with the same name in both, the ones
+left are paired in order, and a pair is kept only if its code, or its size, calls, callers and
+named data, agree. A function of a few instructions (a getter) needs its data to agree, or to be
+the only one left between the two. `--check` measures it on the names the games share, hiding
+some and taking away the GP 2 function of others:
+
+```sh
+python tools/alignmatch.py orig/GGPE02/sys/main.dol games/mkgp2/config/symbols.txt \
+                           orig/GGPE01/sys/main.dol games/mkgp1/config/symbols.txt --apply
+```
+
+They only rename generated names (`fn_XXXXXXXX`, `dtor_XXXXXXXX`, `lbl_XXXXXXXX`), and keep
 names that are already taken; run them again as the decomp names more. With
-`--rename-differing`, they also give functions and objects that already have other names the
-decomp's (or GP 2's), which picks up the decomp's own renames and corrects signature matches
-(its code is matched against the original). `decompnames.py` renames an object only where it is
-the decomp's size: one that is half of the decomp's 8-byte time keeps its own name. Names
-hand-written code uses are kept: overrides (`PPC_FUNC(AmCoin_Init)`, or a macro that makes one,
-such as `MENU_SCREEN_UPDATE`), calls (`AllocArray(ctx, base)`), `recomp.toml` hooks and
-addresses (`addr::g_backupData`, from the generated `ppc_addresses.h`). Where two
-functions swap names (`GetBaseSpeedMin` and `GetBaseSpeedMax`), each takes the other's.
+`--rename-differing`, the first two also give functions and objects that already have other
+names the decomp's (or GP 2's), which picks up the decomp's own renames and corrects signature
+matches (its code is matched against the original). `decompnames.py` renames an object only
+where it is the decomp's size: one that is half of the decomp's 8-byte time keeps its own name.
+Names hand-written code uses are kept: overrides (`PPC_FUNC(AmCoin_Init)`, or a macro that makes
+one, such as `MENU_SCREEN_UPDATE`), calls (`AllocArray(ctx, base)`), `recomp.toml` hooks and
+addresses (`addr::g_backupData`, from the generated `ppc_addresses.h`). Where two functions swap
+names (`GetBaseSpeedMin` and `GetBaseSpeedMax`), each takes the other's.
 
 A class's methods have the names the decomp's compiler gives them (`Update__11clFlowEntryFv` is
 `clFlowEntry::Update()`). The recompiler makes a C++ name of one by adding its address
