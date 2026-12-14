@@ -1,21 +1,11 @@
 ## 1.1.2 (13/12/2026)
 
-Signing in is safer: the result only ever goes back to the OpenGP that started it. Games started from Steam on Linux no longer build again each time, and both games use the names from GP 2's finished decompilation.
+Safer sign-in, a fix for Steam on Linux, and clearer hang reports.
 
-- Signing in to the Internet Ranking: once you approve in Discord, the browser comes back to OpenGP itself, on `127.0.0.1` (a page says you can close the tab), and OpenGP no longer asks the server for the result every two seconds. A sign-in link someone else started can't sign them in as you any more: the result only ever goes to the OpenGP that started the sign-in
-- Linux: started from Steam, the launcher no longer says the games were built by another version of OpenGP, which made building one start over each time it finished ([#60](https://github.com/OpenGP-dev/OpenGP/issues/60))
-- Updated the game's names from [mkgp2-decomp](https://github.com/naari3/mkgp2-decomp) (CC0), the GP 2 decompilation, which has reached 100%: all of the game's code now builds from its source exactly as the original. Thank you to naari3 and everyone who worked on it! GP 2 now has 7,499 of its 7,612 functions and 6,654 of its data objects named (up from 4,296 and 5,794). A class's methods have the names its compiler gives them, such as `Update__11clFlowEntryFv` for `clFlowEntry::Update()`, and hang reports and status backtraces show those
-- GP 1 picks up GP 2's new names wherever the two games share code: 2,520 functions and 1,464 data objects (up from 1,560 and 1,269)
-- 181 GP 2 functions and 1,159 data objects named earlier, by signature matching or by older decomp names, now use the decomp's current names: `GetBaseSpeedMin` and `GetBaseSpeedMax` were the wrong way round, `dBodyGetMass` is `clMnCardInfo_CopyName`, and most of the data named by the part of the game it belongs to now says what it is (`StrPcb_rodata_802E9228` is `g_strPcbIntensityScales`, and vtables are named after their class). GP 1 gets the same corrections for the 43 functions and 304 data objects it shares
-- 11 GP 2 data objects are split into their named parts, as the decomp has them. None of them is a jump table, so the recompiled code of both games is the same as 1.1.1's apart from the names
-- OpenGP's own hooks into the games use the decomp's names where it has a plain one: `AmCoin_Init`, `Frustum_Build`, `TaPassword_Build`, `PlayerProgress_MarkCourseVisited`, `clFlowCard_Update` and `AllocArray`
-- The notes no longer say GP 2 may use the ODE physics library: the one function that matched ODE's signature is the game's own
-- `tools/decompnames.py` and `tools/crossmatch.py`: `--rename-differing` renames data objects too (`decompnames.py` only where they are the decomp's size, so the halves of an 8-byte time keep their names), and two functions that swap names each take the other's, without an address added
-- The naming tools leave alone functions that hand-written code overrides through a macro (`MENU_SCREEN_UPDATE`) or calls directly, as renaming them breaks the game's build
-- The recompiler writes `ppc_addresses.h`, with the address of every function and named data object, and both games' patches use it instead of numbers (`addr::g_backupData`). GP 1 gives six more of its data objects GP 2's names for this
-- GP 1's Time Attack functions have GP 2's names: `TaMode_Init`, `TaMode_FrameUpdate`, `TaPassword_Build` and the nine others its ghosts and Ranking Password use
-- GP 1's memory allocator has GP 2's name, `Alloc`, in hang reports and backtraces
-- The four data objects OpenGP's hooks use that were named with their address have plain names in both games: `g_amCoinState`, `g_bootPcbCheckTimer`, `g_tolowerTable` and `g_taGhostFrameCount`
+- Signing in: a sign-in link someone else sends you can no longer give them your account. After you approve in Discord, the browser tab tells you to go back to OpenGP
+- Linux: games started from Steam no longer rebuild every time ([#60](https://github.com/OpenGP-dev/OpenGP/issues/60))
+- Hang reports name almost all of GP 2's code and much more of GP 1's, thanks to the finished GP 2 decompilation, [mkgp2-decomp](https://github.com/naari3/mkgp2-decomp). Thank you to naari3 and everyone who worked on it!
+- For contributors: both games use the decompilation's names, and patches use names instead of addresses (`ppc_addresses.h`)
 
 ## 1.1.1 (12/12/2026)
 
