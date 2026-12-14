@@ -2,10 +2,10 @@
 
 Safer sign-in, a fix for Steam on Linux, and clearer hang reports.
 
-- Signing in: a sign-in link someone else sends you can no longer give them your account. After you approve in Discord, the browser tab tells you to go back to OpenGP
+- Sign-in: a sign-in link someone else sends you can no longer sign them into your account. After you approve in Discord, the browser tells you to return to OpenGP
 - Linux: games started from Steam no longer rebuild every time ([#60](https://github.com/OpenGP-dev/OpenGP/issues/60))
-- Hang reports name almost all of GP 2's code and much more of GP 1's, thanks to the finished GP 2 decompilation, [mkgp2-decomp](https://github.com/naari3/mkgp2-decomp). Thank you to naari3 and everyone who worked on it!
-- For contributors: both games use the decompilation's names, and patches use names instead of addresses (`ppc_addresses.h`)
+- Hang reports now name nearly all of GP 2's code and much more of GP 1's using [mkgp2-decomp](https://github.com/naari3/mkgp2-decomp). Thank you to naari3 and everyone who worked on the finished GP 2 decompilation
+- For contributors: code uses the decompilation's names, and patches use `ppc_addresses.h` names instead of raw numbers
 
 ## 1.1.1 (12/12/2026)
 
