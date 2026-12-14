@@ -17,6 +17,7 @@
 #include <bit>
 #include <cmath>
 
+#include "gx/frame.h"
 #include "gx/regs.h"
 #include "gx/vertex_loader.h"
 
@@ -36,9 +37,11 @@ class XfUnit {
   float f(u16 addr) const { return addr < XF_END ? fmem_[addr] : 0.0f; }
   void write(u16 addr, u32 value) {
     if (addr >= XF_END) return;
+    if (mem_[addr] == value) return;
     mem_[addr] = value;
     fmem_[addr] = std::bit_cast<float>(value);
-    if (addr >= XF_LIGHTS) dirty_ = true;  // registers and lights are decoded by prepare()
+    if (addr >= XF_LIGHTS) dirty_ = true, ++reg_gen_;  // registers and lights are decoded by prepare()
+    else ++matrix_gen_;
   }
 
   // Viewport: half width/height (height is negative for the usual y-down
@@ -50,7 +53,33 @@ class XfUnit {
   float viewport_y() const { return f(XF_VIEWPORT + 4); }
   float viewport_farz() const { return f(XF_VIEWPORT + 5); }
   u32 num_texgens() const { return reg(XF_NUM_TEXGENS) & 0xF; }
+  u32 active_texgens() const { return num_texgens_; }
   bool perspective() const { return reg(XF_PROJECTION + 6) == 0; }
+  bool has_lighting_or_normals() const { return lighting_ || normals_; }
+  bool simple_unlit_tex0() const { return simple_unlit_tex0_; }
+  bool fast_gpu_eligible() const { return fast_gpu_eligible_; }
+  bool full_gpu_eligible() const { return full_gpu_eligible_; }
+  bool dual_tex() const { return dual_tex_; }
+  const float* pos_matrix(u32 row) const { return &fmem_[XF_POS_MATRICES + row * 4]; }
+  const float* post_matrix(u32 row) const { return &fmem_[XF_POST_MATRICES + row * 4]; }
+  const float* projection() const { return proj_; }
+  u32 texgen0_source() const { return texgens_[0].source; }
+  u32 texgen0_post_row() const { return texgens_[0].post_row; }
+  bool texgen0_post_normalize() const { return texgens_[0].post_normalize; }
+  bool texgen0_stq() const { return texgens_[0].stq; }
+  bool texgen0_abc1() const { return texgens_[0].abc1; }
+  bool color0_mat_from_vtx() const { return color_[0].material_from_vertex; }
+  bool alpha0_mat_from_vtx() const { return alpha_[0].material_from_vertex; }
+  const u8* material0() const { return material_[0]; }
+  u32 material0_packed() const {
+    return material_[0][0] | (u32{material_[0][1]} << 8) | (u32{material_[0][2]} << 16) | (u32{material_[0][3]} << 24);
+  }
+  u32 num_colors() const { return num_colors_; }
+  u32 pos_matrix_gen() const { return matrix_gen_; }
+  u32 reg_gen() const { return reg_gen_; }
+
+  void fill_lit_uniforms(LitVertUniforms& out, const float* vp0, const float* vp1) const;
+  void fill_matrix_palette(MatrixPalette& out) const;
 
   // Decodes the registers for the next draws (cheap if nothing changed).
   void prepare();
@@ -97,13 +126,18 @@ class XfUnit {
 
   // Decoded by prepare().
   bool dirty_ = true;
+  u32 matrix_gen_ = 1;
+  u32 reg_gen_ = 1;
   bool perspective_ = true;
   float proj_[6] = {};
   Channel color_[2] = {}, alpha_[2] = {};
   u8 material_[2][4] = {}, ambient_[2][4] = {};
   Light lights_[8] = {};
-  bool lighting_ = false, normals_ = false, dual_tex_ = false;
-  u32 num_colors_ = 1, num_texgens_ = 0;
+  bool lighting_ = false, normals_ = false, need_tangent_binormal_ = false, dual_tex_ = false;
+  bool simple_unlit_tex0_ = false;
+  bool fast_gpu_eligible_ = false;
+  bool full_gpu_eligible_ = false;
+  u32 num_colors_ = 1, active_colors_ = 1, num_texgens_ = 0;
   TexGen texgens_[8] = {};
 };
 
@@ -181,7 +215,7 @@ GX_INLINE void XfUnit::transform(const InputVertex& in, TransformedVertex& out) 
 
   // Colours, unlit: from the vertex or the material register.
   u8 colors[2][4];
-  for (u32 c = 0; c < 2; ++c) {
+  for (u32 c = 0; c < active_colors_; ++c) {
     const u8* mat = color_[c].material_from_vertex ? in.color[c].data() : material_[c];
     colors[c][0] = mat[0], colors[c][1] = mat[1], colors[c][2] = mat[2];
     colors[c][3] = alpha_[c].material_from_vertex ? in.color[c][3] : material_[c][3];

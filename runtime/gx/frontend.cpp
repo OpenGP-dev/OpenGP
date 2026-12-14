@@ -35,8 +35,64 @@ u32 be32(const u8* p) { return (u32{p[0]} << 24) | (u32{p[1]} << 16) | (u32{p[2]
 // vertex arrays; reading checks the actual size.
 constexpr u32 kPhysicalMask = 0x03FFFFFF;
 
-// XXH64, for texture contents: an implementation of Yann Collet's algorithm
-// (xxHash, BSD-2-Clause; see THIRD-PARTY-NOTICES.md).
+#ifdef __SIZEOF_INT128__
+// Fast 64-bit content hash (wyhash-style 128-bit multiply-xor mixing, 4-way
+// unrolled at 64 bytes/iter) for texture cache keys.
+inline u64 wymix(u64 a, u64 b) {
+  const unsigned __int128 r = static_cast<unsigned __int128>(a) * b;
+  return static_cast<u64>(r) ^ static_cast<u64>(r >> 64);
+}
+
+u64 hash_bytes(const u8* p, std::size_t n, u64 seed = 0) {
+  constexpr u64 P0 = 0xA0761D6478BD642Full;
+  constexpr u64 P1 = 0xE7037ED1A0B428DBull;
+  constexpr u64 P2 = 0x8EBC6AF09C88C6E3ull;
+  constexpr u64 P3 = 0x589965CC75374CC3ull;
+  constexpr u64 P4 = 0x1D8E4E27C47D124Full;
+  auto r8 = [](const u8* q) {
+    u64 v;
+    std::memcpy(&v, q, 8);
+    return v;
+  };
+  u64 s0 = seed ^ P0;
+  std::size_t rem = n;
+  if (rem >= 64) {
+    u64 s1 = s0 ^ P1, s2 = s0 ^ P2, s3 = s0 ^ P3;
+    do {
+#if defined(__GNUC__) || defined(__clang__)
+      __builtin_prefetch(p + 256, 0, 0);
+#endif
+      s0 = wymix(r8(p) ^ P1, r8(p + 8) ^ s0);
+      s1 = wymix(r8(p + 16) ^ P2, r8(p + 24) ^ s1);
+      s2 = wymix(r8(p + 32) ^ P3, r8(p + 40) ^ s2);
+      s3 = wymix(r8(p + 48) ^ P4, r8(p + 56) ^ s3);
+      p += 64;
+      rem -= 64;
+    } while (rem >= 64);
+    s0 ^= s1 ^ s2 ^ s3;
+  }
+  while (rem >= 16) {
+    s0 = wymix(r8(p) ^ P1, r8(p + 8) ^ s0);
+    p += 16;
+    rem -= 16;
+  }
+  u64 a = 0, b = 0;
+  if (rem >= 8) {
+    a = r8(p);
+    b = r8(p + rem - 8);
+  } else if (rem >= 4) {
+    u32 lo, hi;
+    std::memcpy(&lo, p, 4);
+    std::memcpy(&hi, p + rem - 4, 4);
+    a = lo;
+    b = hi;
+  } else if (rem > 0) {
+    a = (u64{p[0]} << 16) | (u64{p[rem >> 1]} << 8) | p[rem - 1];
+  }
+  return wymix(P1 ^ n, wymix(a ^ P1, b ^ s0));
+}
+#else
+// XXH64 fallback when 128-bit integers are unavailable.
 u64 hash_bytes(const u8* p, std::size_t n, u64 seed = 0) {
   constexpr u64 P1 = 0x9E3779B185EBCA87ull, P2 = 0xC2B2AE3D27D4EB4Full, P3 = 0x165667B19E3779F9ull,
                 P4 = 0x85EBCA77C2B2AE63ull, P5 = 0x27D4EB2F165667C5ull;
@@ -78,6 +134,7 @@ u64 hash_bytes(const u8* p, std::size_t n, u64 seed = 0) {
   h ^= h >> 32;
   return h;
 }
+#endif
 
 // The clock for the per-draw timers: the CPU's time-stamp counter where there
 // is one (invariant on the x86-64 CPUs OpenGP runs on), converted to ns at a
@@ -136,6 +193,18 @@ void add(std::atomic<u64>& counter, u64 v) {
   counter.store(counter.load(std::memory_order_relaxed) + v, std::memory_order_relaxed);
 }
 
+// Adds raw ticks from construction to destruction into a plain u64 accumulator
+// (converted to ns once per frame in flush_stats(), avoiding per-draw fp/atomic work).
+class TickTimer {
+ public:
+  explicit TickTimer(u64& total) : total_(total), start_(ticks()) {}
+  ~TickTimer() { total_ += ticks() - start_; }
+
+ private:
+  u64& total_;
+  u64 start_;
+};
+
 // Adds the time from construction to destruction to a counter (ns).
 class ScopeTimer {
  public:
@@ -147,21 +216,31 @@ class ScopeTimer {
   u64 start_;
 };
 
-// A draw's time, and the part of it from the transform's start: three clock
-// reads a draw.
+// A draw's time, and the vertex/transform part of it (total minus state work):
+// uses two timestamp reads per draw with zero FP or atomic ops.
 class DrawTimer {
  public:
-  explicit DrawTimer(Frontend::Stats& stats) : stats_(stats), start_(ticks()) {}
+  DrawTimer(u64& draw_ticks, u64& transform_ticks, const u64& state_ticks)
+      : draw_(draw_ticks),
+        transform_(transform_ticks),
+        state_(state_ticks),
+        start_(ticks()),
+        state_before_(state_ticks) {}
   ~DrawTimer() {
-    const u64 end = ticks();
-    add(stats_.draw_ns, ticks_to_ns(end - start_));
-    if (transform_) add(stats_.transform_ns, ticks_to_ns(end - transform_));
+    const u64 elapsed = ticks() - start_;
+    draw_ += elapsed;
+    if (transformed_) {
+      const u64 state_delta = state_ - state_before_;
+      transform_ += elapsed > state_delta ? elapsed - state_delta : 0;
+    }
   }
-  void transform_starts() { transform_ = ticks(); }
+  void transform_starts() { transformed_ = true; }
 
  private:
-  Frontend::Stats& stats_;
-  u64 start_, transform_ = 0;
+  u64 &draw_, &transform_;
+  const u64& state_;
+  u64 start_, state_before_;
+  bool transformed_ = false;
 };
 
 u64 mix(u64 h, u64 v) { return (h ^ (v + 0x9E3779B97F4A7C15ull + (h << 6) + (h >> 2))) * 0xBF58476D1CE4E5B9ull; }
@@ -214,15 +293,36 @@ struct Frontend::Viewport {
   }
 };
 
-Frontend::Frontend(MemoryReader read, void* context) : read_(read), context_(context), tmem_(kTmemSize, 0) {
+Frontend::Frontend(MemoryReader read, void* context)
+    : read_(read), context_(context), tmem_(kTmemSize, 0), memory_hashes_(kMemHashSlots) {
   if (const char* env = std::getenv("OPENGP_GX_DUMP")) dump_frame_ = std::strtoull(env, nullptr, 10);
   if (const char* env = std::getenv("OPENGP_EFB_SYNC")) efb_sync_ = *env && *env != '0';
   bp_[BP_GENMODE] = 0;
   bp_[BP_ZMODE] = 0x17;  // test and update enabled, LEQUAL
   bp_[BP_BLENDMODE] = 0x18;  // colour and alpha update
+  // Static konst fractions (konst[0..7]) never change.
+  static constexpr s32 kFractions[8] = {255, 223, 191, 159, 128, 96, 64, 32};
+  for (u32 i = 0; i < 8; ++i)
+    for (u32 c = 0; c < 4; ++c) uniforms_.konst[i][c] = kFractions[i];
+  for (u32 i = 0; i < 8; ++i) texsizes_[i][0] = texsizes_[i][1] = 1;
 }
 
 Frontend::~Frontend() = default;
+
+void Frontend::flush_stats() {
+  if (frame_draw_ticks_ | frame_state_ticks_ | frame_texture_ticks_ | frame_transform_ticks_) {
+    const double rate = tick_rate().ns_per_tick.load(std::memory_order_relaxed);
+    add(stats_.draw_ns, static_cast<u64>(static_cast<double>(frame_draw_ticks_) * rate));
+    add(stats_.state_ns, static_cast<u64>(static_cast<double>(frame_state_ticks_) * rate));
+    add(stats_.texture_ns, static_cast<u64>(static_cast<double>(frame_texture_ticks_) * rate));
+    add(stats_.transform_ns, static_cast<u64>(static_cast<double>(frame_transform_ticks_) * rate));
+    frame_draw_ticks_ = frame_state_ticks_ = frame_texture_ticks_ = frame_transform_ticks_ = 0;
+  }
+  if (frame_vertices_) {
+    add(stats_.vertices, frame_vertices_);
+    frame_vertices_ = 0;
+  }
+}
 
 Frame& Frontend::frame() {
   if (!frame_) {
@@ -233,10 +333,16 @@ Frame& Frontend::frame() {
     if (new_display_frame_) side_ = std::min(requested_side_.load(std::memory_order_relaxed), 2048u);
     new_display_frame_ = false;
     frame_->efb_width = efb_width();
-    // New frame: state and texture indices are per frame, and textures are
-    // re-checked against memory at least once per frame.
-    state_dirty_ = true;
-    textures_dirty_ = true;
+    // New frame: state and uniform indices are per frame, and active textures
+    // are re-checked against memory at least once per frame.
+    state_index_ = ~0u;
+    uniform_index_ = ~0u;
+    palette_index_ = ~0u;
+    palette_gen_ = 0;
+    fast_vu_idx_ = ~0u;
+    lit_vu_idx_ = ~0u;
+    dirty_mask_ |= DIRTY_SCISSOR;
+    dirty_tex_mask_ = 0xFF;
     dumping_ = frames_ == dump_frame_;
     run_.active = false;
     dumped_state_ = ~0u;
@@ -246,6 +352,7 @@ Frame& Frontend::frame() {
 }
 
 void Frontend::end_frame(bool present) {
+  flush_stats();
   Frame& f = frame();
   f.number = frames_;
   if (present) {
@@ -256,13 +363,15 @@ void Frontend::end_frame(bool present) {
     new_display_frame_ = true;
     peeks_[0].requested = peeks_[1].requested = false;
     if (frames_ % 600 == 0) tick_rate().measure();
-    // Evict textures not used for a while.
-    for (auto it = textures_.begin(); it != textures_.end();) {
-      if (it->second.last_used + 120 < frames_) {
-        f.releases.push_back(it->second.handle);
-        it = textures_.erase(it);
-      } else {
-        ++it;
+    // Evict textures not used for a while (checked periodically rather than every frame).
+    if (frames_ % 30 == 0) {
+      for (auto it = textures_.begin(); it != textures_.end();) {
+        if (it->second.last_used + 120 < frames_) {
+          release_handle(f, it->second.handle);
+          it = textures_.erase(it);
+        } else {
+          ++it;
+        }
       }
     }
     // Release EFB copies whose memory the game has written over since: a
@@ -279,7 +388,7 @@ void Frontend::end_frame(bool present) {
           dead = !mem || hash_bytes(mem, size) != c.memory_hash;
         }
         if (dead) {
-          f.releases.push_back(c.handle);
+          release_handle(f, c.handle);
           it = copies_.erase(it);
         } else {
           ++it;
@@ -300,8 +409,18 @@ u32 Frontend::efb_read(u32 address, u32 alpha_mode) {
   if (!output_ || x >= kEfbWidth || y >= kEfbHeight) return 0;
   const bool depth = address & 0x00400000;
   EfbPeeks& peeks = peeks_[depth ? 1 : 0];
+  auto recycle_readback = [&](std::shared_ptr<EfbReadback>& slot) {
+    if (slot && slot.use_count() == 1 && !slot->pixels.empty() && peeks.free_buffers.size() < 4)
+      peeks.free_buffers.push_back(std::move(slot->pixels));
+    slot.reset();
+  };
   auto request = [&](bool urgent) {
-    auto r = std::make_shared<EfbReadback>(depth, urgent);
+    std::vector<u32> storage;
+    if (!peeks.free_buffers.empty()) {
+      storage = std::move(peeks.free_buffers.back());
+      peeks.free_buffers.pop_back();
+    }
+    auto r = std::make_shared<EfbReadback>(depth, urgent, std::move(storage));
     Frame& f = frame();
     f.readbacks.push_back(r);
     f.commands.push_back({Command::Type::Readback, static_cast<u32>(f.readbacks.size() - 1)});
@@ -328,6 +447,7 @@ u32 Frontend::efb_read(u32 address, u32 alpha_mode) {
       peeks.pending.push_back(request(false));
     }
     while (!peeks.pending.empty() && peeks.pending.front()->ready()) {
+      recycle_readback(peeks.current);
       peeks.current = std::move(peeks.pending.front());
       peeks.pending.pop_front();
     }
@@ -358,40 +478,82 @@ void Frontend::bp_write(u8 reg, u32 value) {
     bp_mask_ = value & 0xFFFFFF;
     return;
   }
-  const u32 v = (bp_[reg] & ~bp_mask_) | (value & bp_mask_);
+  const u32 old = bp_[reg];
+  const u32 v = (old & ~bp_mask_) | (value & bp_mask_);
   bp_mask_ = 0xFFFFFF;
   bp_[reg] = v;
-  state_dirty_ = true;
 
-  // Texture registers, and which maps the TEV stages read (GENMODE's stage
-  // counts, the stage orders, the indirect references).
-  if ((reg >= 0x80 && reg < 0xC0) || reg == BP_GENMODE || reg == BP_IREF || (reg >= BP_TREF && reg < BP_TREF + 8))
-    textures_dirty_ = true;
+  // Registers with side effects or dual-bank targets (0xE0..0xE7) always run.
+  if (reg >= BP_TEV_REGISTER_L && reg <= BP_TEV_REGISTER_H + 6) {
+    s32* r = bits(v, 23, 1) ? tev_konst_[(reg - BP_TEV_REGISTER_L) / 2] : tev_colors_[(reg - BP_TEV_REGISTER_L) / 2];
+    if ((reg & 1) == 0) {
+      const s32 cr = sbits(v, 0, 11), ca = sbits(v, 12, 11);
+      if (r[0] != cr || r[3] != ca) r[0] = cr, r[3] = ca, dirty_mask_ |= DIRTY_COLORS;
+    } else {
+      const s32 cb = sbits(v, 0, 11), cg = sbits(v, 12, 11);
+      if (r[2] != cb || r[1] != cg) r[2] = cb, r[1] = cg, dirty_mask_ |= DIRTY_COLORS;
+    }
+    return;
+  }
   switch (reg) {
-    case BP_TRIGGER_EFB_COPY: efb_copy(v); break;
-    case BP_LOAD_TLUT1: load_tlut(); break;
+    case BP_TRIGGER_EFB_COPY: efb_copy(v); return;
+    case BP_LOAD_TLUT1: load_tlut(); return;
     case BP_PRELOAD_MODE:
       if (v) preload_tmem();
-      break;
-    case BP_TEX_INVALIDATE: textures_dirty_ = true; break;
-    case BP_TEV_REGISTER_L:
-    case BP_TEV_REGISTER_L + 2:
-    case BP_TEV_REGISTER_L + 4:
-    case BP_TEV_REGISTER_L + 6: {
-      s32* r = bits(v, 23, 1) ? tev_konst_[(reg - BP_TEV_REGISTER_L) / 2] : tev_colors_[(reg - BP_TEV_REGISTER_L) / 2];
-      r[0] = sbits(v, 0, 11);   // red
-      r[3] = sbits(v, 12, 11);  // alpha
-      break;
-    }
-    case BP_TEV_REGISTER_H:
-    case BP_TEV_REGISTER_H + 2:
-    case BP_TEV_REGISTER_H + 4:
-    case BP_TEV_REGISTER_H + 6: {
-      s32* r = bits(v, 23, 1) ? tev_konst_[(reg - BP_TEV_REGISTER_H) / 2] : tev_colors_[(reg - BP_TEV_REGISTER_H) / 2];
-      r[2] = sbits(v, 0, 11);   // blue
-      r[1] = sbits(v, 12, 11);  // green
-      break;
-    }
+      return;
+    case BP_TEX_INVALIDATE: dirty_tex_mask_ = 0xFF; return;
+    default: break;
+  }
+
+  // Redundant write with unchanged value: nothing in DrawState/PixelUniforms changes.
+  if (v == old) return;
+
+  if (reg >= 0x80 && reg < 0xC0) {
+    const u32 unit = (reg & 3u) | ((reg & 0x20u) >> 3);
+    dirty_tex_mask_ |= static_cast<u8>(1u << unit);
+    return;
+  }
+  if (reg >= BP_TEV_COLOR_ENV && reg < BP_TEV_COLOR_ENV + 32) {
+    dirty_mask_ |= DIRTY_STAGES;
+    return;
+  }
+  if (reg >= BP_TREF && reg < BP_TREF + 8) {
+    dirty_mask_ |= DIRTY_ORDERS | DIRTY_USED_TEX;
+    return;
+  }
+  if (reg >= BP_TEV_KSEL && reg < BP_TEV_KSEL + 8) {
+    dirty_mask_ |= DIRTY_ORDERS;
+    return;
+  }
+  if (reg >= BP_SU_SSIZE && reg < BP_SU_SSIZE + 16) {
+    dirty_mask_ |= DIRTY_TCSCALE;
+    return;
+  }
+  if (reg >= BP_IND_CMD && reg < BP_IND_CMD + 16) {
+    dirty_mask_ |= DIRTY_STAGES;
+    return;
+  }
+  if (reg >= BP_FOG_RANGE && reg <= BP_FOG_COLOR) {
+    dirty_mask_ |= DIRTY_FOG;
+    return;
+  }
+  if (reg >= BP_IND_MTXA && reg <= BP_IND_MTXC + 6) {
+    dirty_mask_ |= DIRTY_IND;
+    return;
+  }
+  switch (reg) {
+    case BP_GENMODE: dirty_mask_ |= DIRTY_STAGES | DIRTY_USED_TEX; break;
+    case BP_IREF: dirty_mask_ |= DIRTY_STAGES | DIRTY_USED_TEX; break;
+    case BP_RAS1_SS0:
+    case BP_RAS1_SS1: dirty_mask_ |= DIRTY_IND; break;
+    case BP_SCISSOR_TL:
+    case BP_SCISSOR_BR:
+    case BP_SCISSOR_OFFSET: dirty_mask_ |= DIRTY_SCISSOR; break;
+    case BP_ZMODE: dirty_mask_ |= DIRTY_PIPELINE; break;
+    case BP_BLENDMODE:
+    case BP_CONSTANT_ALPHA:
+    case BP_ZCOMPARE: dirty_mask_ |= DIRTY_PIPELINE | DIRTY_MISC2; break;
+    case BP_ALPHA_COMPARE: dirty_mask_ |= DIRTY_PIPELINE | DIRTY_ALPHA; break;
     default: break;
   }
 }
@@ -400,10 +562,12 @@ void Frontend::xf_write(u16 address, std::span<const u8> words) {
   for (std::size_t i = 0; i + 4 <= words.size(); i += 4) {
     const u32 addr = address + static_cast<u32>(i / 4);
     if (addr >= XF_END) break;  // not round into the matrices
-    xf_.write(static_cast<u16>(addr), be32(words.data() + i));
+    const u32 v = be32(words.data() + i);
+    if (xf_.reg(static_cast<u16>(addr)) == v) continue;
+    xf_.write(static_cast<u16>(addr), v);
     // The draw state reads only the viewport among the XF registers (the fog
     // range): the matrix index each mesh sets needs no new state.
-    if (addr >= XF_VIEWPORT && addr < XF_VIEWPORT + 6) state_dirty_ = true;
+    if (addr >= XF_VIEWPORT && addr < XF_VIEWPORT + 6) dirty_mask_ |= DIRTY_FOG;
   }
 }
 
@@ -426,7 +590,8 @@ void Frontend::load_tlut() {
   const u32 size = bits(bp_[BP_LOAD_TLUT1], 10, 11) * 32;
   if (dst + size > kTmemSize) return;
   if (const u8* p = read_(context_, src, size)) std::memcpy(tmem_.data() + dst, p, size);
-  textures_dirty_ = true;
+  ++tlut_gen_;
+  dirty_tex_mask_ = 0xFF;
 }
 
 void Frontend::preload_tmem() {
@@ -448,7 +613,8 @@ void Frontend::preload_tmem() {
     const u32 size = std::min(count * 32, even < kTmemSize ? kTmemSize - even : 0);
     if (const u8* p = read_(context_, src, size)) std::memcpy(tmem_.data() + even, p, size);
   }
-  textures_dirty_ = true;
+  ++tlut_gen_;
+  dirty_tex_mask_ = 0xFF;
 }
 
 // ---- EFB copies and clears ---------------------------------------------------------------------
@@ -492,7 +658,7 @@ void Frontend::efb_copy(u32 trigger) {
       c.width = host_width(width);
       auto it = copies_.find(dest);
       if (it == copies_.end() || it->second.width != width || it->second.height != c.height) {
-        if (it != copies_.end()) f.releases.push_back(it->second.handle);
+        if (it != copies_.end()) release_handle(f, it->second.handle);
         it = copies_.insert_or_assign(dest, CopiedTexture{new_handle(), width, c.height, TexFormat::RGBA8, 0, 0, true})
                  .first;
       }
@@ -517,7 +683,7 @@ void Frontend::efb_copy(u32 trigger) {
       const u64 memory_hash = mem ? hash_bytes(mem, size) : 0;
       auto it = copies_.find(dest);
       if (it == copies_.end() || it->second.width != width || it->second.height != c.height) {
-        if (it != copies_.end()) f.releases.push_back(it->second.handle);
+        if (it != copies_.end()) release_handle(f, it->second.handle);
         it = copies_.insert_or_assign(dest, CopiedTexture{new_handle(), width, c.height, tf, memory_hash, 0, false}).first;
       }
       it->second.format = tf;
@@ -526,7 +692,7 @@ void Frontend::efb_copy(u32 trigger) {
       c.dest = it->second.handle;
       f.copies.push_back(c);
       f.commands.push_back({Command::Type::Copy, static_cast<u32>(f.copies.size() - 1)});
-      textures_dirty_ = true;  // a texture at the destination now reads the copy
+      dirty_tex_mask_ = 0xFF;  // a texture at the destination now reads the copy
     }
   }
 
@@ -640,151 +806,208 @@ void Frontend::scissor(s32* rect) const {
   else rect[0] += static_cast<s32>(side_);
 }
 
-void Frontend::build_uniforms(PixelUniforms& u) const {
-  std::memset(&u, 0, sizeof(u));
-  std::memcpy(u.colors, tev_colors_, sizeof(u.colors));
-
-  // Konst table (Dolphin's layout): 0-7 fixed fractions, 12-15 K0-K3 (rgb),
-  // 16-31 single components of K0-K3 replicated (.rrrr, .gggg, .bbbb, .aaaa).
-  static constexpr s32 kFractions[8] = {255, 223, 191, 159, 128, 96, 64, 32};
-  for (u32 i = 0; i < 8; ++i)
-    for (u32 c = 0; c < 4; ++c) u.konst[i][c] = kFractions[i];
-  for (u32 k = 0; k < 4; ++k) {
-    for (u32 c = 0; c < 3; ++c) u.konst[12 + k][c] = tev_konst_[k][c];
-    for (u32 c = 0; c < 4; ++c)
-      for (u32 j = 0; j < 4; ++j) u.konst[16 + c * 4 + k][j] = tev_konst_[k][c];
-  }
-
-  const u32 alpha = bp_[BP_ALPHA_COMPARE];
-  u.alpha_ref[0] = static_cast<s32>(bits(alpha, 0, 8));
-  u.alpha_ref[1] = static_cast<s32>(bits(alpha, 8, 8));
-
-  for (u32 i = 0; i < 8; ++i) {
-    u.texsize[i][0] = std::max(texsizes_[i][0], 1);
-    u.texsize[i][1] = std::max(texsizes_[i][1], 1);
-    u.tcscale[i][0] = static_cast<s32>(bits(bp_[BP_SU_SSIZE + 2 * i], 0, 16) + 1);
-    u.tcscale[i][1] = static_cast<s32>(bits(bp_[BP_SU_TSIZE + 2 * i], 0, 16) + 1);
-  }
-  for (u32 i = 0; i < 2; ++i) {
-    const u32 ss = bp_[BP_RAS1_SS0 + i];
-    for (u32 c = 0; c < 4; ++c) u.indscale[i][c] = static_cast<s32>(bits(ss, 4 * c, 4));
-  }
-  for (u32 m = 0; m < 3; ++m) {
-    const u32 a = bp_[BP_IND_MTXA + 3 * m], b = bp_[BP_IND_MTXB + 3 * m], c = bp_[BP_IND_MTXC + 3 * m];
-    const s32 scale = static_cast<s32>(bits(a, 22, 2) | (bits(b, 22, 2) << 2) | (bits(c, 22, 1) << 4));
-    const s32 row0[4] = {sbits(a, 0, 11), sbits(b, 0, 11), sbits(c, 0, 11), 17 - scale};
-    const s32 row1[4] = {sbits(a, 11, 11), sbits(b, 11, 11), sbits(c, 11, 11), 17 - scale};
-    std::memcpy(u.indmtx[2 * m], row0, sizeof(row0));
-    std::memcpy(u.indmtx[2 * m + 1], row1, sizeof(row1));
-  }
-
-  // Fog.
-  const u32 fc = bp_[BP_FOG_COLOR];
-  u.fog_color[0] = static_cast<s32>(bits(fc, 16, 8));
-  u.fog_color[1] = static_cast<s32>(bits(fc, 8, 8));
-  u.fog_color[2] = static_cast<s32>(bits(fc, 0, 8));
-  const u32 p0 = bp_[BP_FOG_PARAM0], p3 = bp_[BP_FOG_PARAM3];
-  const bool nan_case = bits(p0, 11, 8) == 255 && bits(p3, 11, 8) == 255;
-  constexpr float inf = std::numeric_limits<float>::infinity();
-  u.fog_f[0] = nan_case ? 0.0f : fog_float(bits(p0, 19, 1), bits(p0, 11, 8), bits(p0, 0, 11));
-  u.fog_f[1] = nan_case ? ((!bits(p0, 19, 1) && !bits(p3, 19, 1)) ? -inf : inf)
-                        : fog_float(bits(p3, 19, 1), bits(p3, 11, 8), bits(p3, 0, 11));
-  u.fog_i[1] = static_cast<s32>(bp_[BP_FOG_B_MAGNITUDE] & 0xFFFFFF);
-  u.fog_i[3] = static_cast<s32>(bp_[BP_FOG_B_EXPONENT] & 0xFFFFFF);
-  const u32 range = bp_[BP_FOG_RANGE];
-  if (bits(range, 10, 1)) {
-    const float wd = xf_.viewport_wd();
-    const float center = static_cast<float>(static_cast<s32>(bits(range, 0, 10)) - 342);
-    u.fog_f[2] = (center / (2.0f * wd)) * 2.0f - 1.0f;
-    u.fog_f[3] = 2.0f * wd;
-    for (u32 i = 0, v = 0; i < 5; ++i) {
-      const u32 k = bp_[BP_FOG_RANGE + 1 + i];
-      u.fog_range[v / 4][v % 4] = static_cast<float>(bits(k, 12, 12)) / 256.0f * 4.0f;
-      ++v;
-      u.fog_range[v / 4][v % 4] = static_cast<float>(bits(k, 0, 12)) / 256.0f * 4.0f;
-      ++v;
+void Frontend::update_uniforms(u32 dirty) {
+  PixelUniforms& u = uniforms_;
+  if (dirty & DIRTY_COLORS) {
+    std::memcpy(u.colors, tev_colors_, sizeof(u.colors));
+    for (u32 k = 0; k < 4; ++k) {
+      for (u32 c = 0; c < 3; ++c) u.konst[12 + k][c] = tev_konst_[k][c];
+      for (u32 c = 0; c < 4; ++c)
+        for (u32 j = 0; j < 4; ++j) u.konst[16 + c * 4 + k][j] = tev_konst_[k][c];
     }
-  } else {
-    u.fog_f[2] = 0.0f;
-    u.fog_f[3] = 1.0f;
   }
-
-  // TEV stages and orders; the indirect stage table is indexed by indirect
-  // stage and only filled for stages some TEV stage actually uses.
-  const u32 genmode = bp_[BP_GENMODE];
-  const u32 stages = genmode_num_tev_stages(genmode), ind_stages = genmode_num_ind_stages(genmode);
-  for (u32 i = 0; i < 16; ++i) {
-    u.stages[i][0] = bp_[BP_TEV_COLOR_ENV + 2 * i];
-    u.stages[i][1] = bp_[BP_TEV_ALPHA_ENV + 2 * i];
-    u.stages[i][2] = bp_[BP_IND_CMD + i] & 0x1FFFFF;
+  if (dirty & DIRTY_ALPHA) {
+    const u32 alpha = bp_[BP_ALPHA_COMPARE];
+    u.alpha_ref[0] = static_cast<s32>(bits(alpha, 0, 8));
+    u.alpha_ref[1] = static_cast<s32>(bits(alpha, 8, 8));
+    // A test that always passes is left out of the shader (see pipeline_key).
+    u.misc[1] = alpha_test_result(alpha) == AlphaTestResult::Pass ? 0 : alpha;
   }
-  const u32 iref = bp_[BP_IREF];
-  for (u32 i = 0; i < stages; ++i) {
-    const u32 ind = bp_[BP_IND_CMD + i];
-    const u32 bt = bits(ind, 0, 2);
-    const bool active = bits(ind, 7, 2) != 0 || bits(ind, 9, 2) != 0;
-    if (active && bt < ind_stages) u.stages[bt][3] = bits(iref, 6 * bt + 3, 3) | (bits(iref, 6 * bt, 3) << 8) | (1u << 16);
+  if (dirty & DIRTY_TEXSIZE) {
+    for (u32 i = 0; i < 8; ++i) {
+      u.texsize[i][0] = std::max(texsizes_[i][0], 1);
+      u.texsize[i][1] = std::max(texsizes_[i][1], 1);
+    }
   }
-  for (u32 i = 0; i < 8; ++i) {
-    u.orders[i][0] = bp_[BP_TREF + i];
-    u.orders[i][1] = bp_[BP_TEV_KSEL + i];
+  if (dirty & DIRTY_TCSCALE) {
+    for (u32 i = 0; i < 8; ++i) {
+      u.tcscale[i][0] = static_cast<s32>(bits(bp_[BP_SU_SSIZE + 2 * i], 0, 16) + 1);
+      u.tcscale[i][1] = static_cast<s32>(bits(bp_[BP_SU_TSIZE + 2 * i], 0, 16) + 1);
+    }
   }
-
-  u.misc[0] = genmode;
-  // A test that always passes is left out of the shader (see pipeline_key).
-  u.misc[1] = alpha_test_result(alpha) == AlphaTestResult::Pass ? 0 : alpha;
-  u.misc[2] = p3;
-  u.misc[3] = range;
-
-  const u32 blend = bp_[BP_BLENDMODE];
-  const bool rgba6 = pixel_format() == PixelFormat::RGBA6_Z24;
-  u.misc2[0] = (bits(blend, 4, 1) && bits(bp_[BP_CONSTANT_ALPHA], 8, 1) && rgba6) ? (bp_[BP_CONSTANT_ALPHA] & 0x1FF) : 0;
-  u.misc2[1] = 0;  // rgba6 quantisation: off (true colour, as Dolphin's default)
-  u.misc2[2] = 0;  // dithering: off with true colour
-  const bool logic_op = !bits(blend, 0, 1) && bits(blend, 1, 1) && bits(blend, 12, 4) != 5;
-  u.misc2[3] = logic_op ? (0x10 | bits(blend, 12, 4)) : 0;
+  if (dirty & DIRTY_IND) {
+    for (u32 i = 0; i < 2; ++i) {
+      const u32 ss = bp_[BP_RAS1_SS0 + i];
+      for (u32 c = 0; c < 4; ++c) u.indscale[i][c] = static_cast<s32>(bits(ss, 4 * c, 4));
+    }
+    for (u32 m = 0; m < 3; ++m) {
+      const u32 a = bp_[BP_IND_MTXA + 3 * m], b = bp_[BP_IND_MTXB + 3 * m], c = bp_[BP_IND_MTXC + 3 * m];
+      const s32 scale = static_cast<s32>(bits(a, 22, 2) | (bits(b, 22, 2) << 2) | (bits(c, 22, 1) << 4));
+      const s32 row0[4] = {sbits(a, 0, 11), sbits(b, 0, 11), sbits(c, 0, 11), 17 - scale};
+      const s32 row1[4] = {sbits(a, 11, 11), sbits(b, 11, 11), sbits(c, 11, 11), 17 - scale};
+      std::memcpy(u.indmtx[2 * m], row0, sizeof(row0));
+      std::memcpy(u.indmtx[2 * m + 1], row1, sizeof(row1));
+    }
+  }
+  if (dirty & DIRTY_FOG) {
+    const u32 fc = bp_[BP_FOG_COLOR];
+    u.fog_color[0] = static_cast<s32>(bits(fc, 16, 8));
+    u.fog_color[1] = static_cast<s32>(bits(fc, 8, 8));
+    u.fog_color[2] = static_cast<s32>(bits(fc, 0, 8));
+    const u32 p0 = bp_[BP_FOG_PARAM0], p3 = bp_[BP_FOG_PARAM3];
+    const bool nan_case = bits(p0, 11, 8) == 255 && bits(p3, 11, 8) == 255;
+    constexpr float inf = std::numeric_limits<float>::infinity();
+    u.fog_f[0] = nan_case ? 0.0f : fog_float(bits(p0, 19, 1), bits(p0, 11, 8), bits(p0, 0, 11));
+    u.fog_f[1] = nan_case ? ((!bits(p0, 19, 1) && !bits(p3, 19, 1)) ? -inf : inf)
+                          : fog_float(bits(p3, 19, 1), bits(p3, 11, 8), bits(p3, 0, 11));
+    u.fog_i[1] = static_cast<s32>(bp_[BP_FOG_B_MAGNITUDE] & 0xFFFFFF);
+    u.fog_i[3] = static_cast<s32>(bp_[BP_FOG_B_EXPONENT] & 0xFFFFFF);
+    const u32 range = bp_[BP_FOG_RANGE];
+    if (bits(range, 10, 1)) {
+      const float wd = xf_.viewport_wd();
+      const float center = static_cast<float>(static_cast<s32>(bits(range, 0, 10)) - 342);
+      u.fog_f[2] = (center / (2.0f * wd)) * 2.0f - 1.0f;
+      u.fog_f[3] = 2.0f * wd;
+      for (u32 i = 0, v = 0; i < 5; ++i) {
+        const u32 k = bp_[BP_FOG_RANGE + 1 + i];
+        u.fog_range[v / 4][v % 4] = static_cast<float>(bits(k, 12, 12)) / 256.0f * 4.0f;
+        ++v;
+        u.fog_range[v / 4][v % 4] = static_cast<float>(bits(k, 0, 12)) / 256.0f * 4.0f;
+        ++v;
+      }
+    } else {
+      u.fog_f[2] = 0.0f;
+      u.fog_f[3] = 1.0f;
+      std::memset(u.fog_range, 0, sizeof(u.fog_range));
+    }
+    u.misc[2] = p3;
+    u.misc[3] = range;
+  }
+  if (dirty & DIRTY_STAGES) {
+    const u32 genmode = bp_[BP_GENMODE];
+    const u32 stages = genmode_num_tev_stages(genmode), ind_stages = genmode_num_ind_stages(genmode);
+    for (u32 i = 0; i < 16; ++i) {
+      u.stages[i][0] = bp_[BP_TEV_COLOR_ENV + 2 * i];
+      u.stages[i][1] = bp_[BP_TEV_ALPHA_ENV + 2 * i];
+      u.stages[i][2] = bp_[BP_IND_CMD + i] & 0x1FFFFF;
+      u.stages[i][3] = 0;
+    }
+    const u32 iref = bp_[BP_IREF];
+    for (u32 i = 0; i < stages; ++i) {
+      const u32 ind = bp_[BP_IND_CMD + i];
+      const u32 bt = bits(ind, 0, 2);
+      const bool active = bits(ind, 7, 2) != 0 || bits(ind, 9, 2) != 0;
+      if (active && bt < ind_stages)
+        u.stages[bt][3] = bits(iref, 6 * bt + 3, 3) | (bits(iref, 6 * bt, 3) << 8) | (1u << 16);
+    }
+    u.misc[0] = genmode;
+  }
+  if (dirty & DIRTY_ORDERS) {
+    for (u32 i = 0; i < 8; ++i) {
+      u.orders[i][0] = bp_[BP_TREF + i];
+      u.orders[i][1] = bp_[BP_TEV_KSEL + i];
+    }
+  }
+  if (dirty & DIRTY_MISC2) {
+    const u32 blend = bp_[BP_BLENDMODE];
+    const bool rgba6 = pixel_format() == PixelFormat::RGBA6_Z24;
+    u.misc2[0] = (bits(blend, 4, 1) && bits(bp_[BP_CONSTANT_ALPHA], 8, 1) && rgba6) ? (bp_[BP_CONSTANT_ALPHA] & 0x1FF) : 0;
+    u.misc2[1] = 0;
+    u.misc2[2] = 0;
+    const bool logic_op = !bits(blend, 0, 1) && bits(blend, 1, 1) && bits(blend, 12, 4) != 5;
+    u.misc2[3] = logic_op ? (0x10 | bits(blend, 12, 4)) : 0;
+  }
 }
 
-u32 Frontend::draw_state() {
-  Frame& f = frame();
-  if (!state_dirty_ && !textures_dirty_ && state_index_ < f.states.size()) return state_index_;
-  const ScopeTimer timer(stats_.state_ns);
-
-  if (textures_dirty_) {
-    // Texture maps the TEV (and indirect stages) read.
-    const u32 genmode = bp_[BP_GENMODE];
-    bool used[8] = {};
-    for (u32 s = 0; s < genmode_num_tev_stages(genmode); ++s) {
-      const u32 order = bp_[BP_TREF + s / 2] >> ((s & 1) ? 12 : 0);
-      if (bits(order, 6, 1)) used[bits(order, 0, 3)] = true;
+bool Frontend::is_simple_tev() const {
+  const u32 genmode = bp_[BP_GENMODE];
+  const u32 texgens = genmode_num_texgens(genmode);
+  if (texgens > 1 || genmode_num_ind_stages(genmode) != 0) return false;
+  const u32 blend = bp_[BP_BLENDMODE];
+  if (!bits(blend, 0, 1) && bits(blend, 1, 1) && bits(blend, 12, 4) != 5) return false;
+  const u32 stages = genmode_num_tev_stages(genmode);
+  for (u32 s = 0; s < stages; ++s) {
+    if ((bp_[BP_IND_CMD + s] & 0x1FFFFFu) != 0) return false;
+    if (texgens != 0) {
+      const u32 order = bp_[BP_TREF + (s >> 1)] >> ((s & 1) ? 12 : 0);
+      if (bits(order, 6, 1) && bits(order, 0, 3) != 0) return false;
     }
-    for (u32 i = 0; i < genmode_num_ind_stages(genmode); ++i) used[bits(bp_[BP_IREF], 6 * i, 3)] = true;
-    for (u32 m = 0; m < 8; ++m) {
-      if (used[m]) {
-        state_.textures[m] = bind_texture(m, texsizes_[m]);
-      } else {
-        state_.textures[m] = {};
+  }
+  return true;
+}
+
+u32 Frontend::draw_state(VertexMode mode, u32 hw_cull) {
+  Frame& f = frame();
+  const u32 extra_base = ((hw_cull & 3u) << 23) | (static_cast<u32>(mode) << 25);
+  if (dirty_mask_ == 0 && (dirty_tex_mask_ & used_tex_mask_) == 0 &&
+      (extra_base | (u32{simple_tev_} << 27)) == state_extra_ && state_index_ < f.states.size())
+    return state_index_;
+  const TickTimer timer(frame_state_ticks_);
+
+  if (dirty_mask_ & DIRTY_USED_TEX) {
+    const u32 genmode = bp_[BP_GENMODE];
+    u8 used = 0;
+    const u32 stages = genmode_num_tev_stages(genmode);
+    for (u32 s = 0; s < stages; ++s) {
+      const u32 order = bp_[BP_TREF + (s >> 1)] >> ((s & 1) ? 12 : 0);
+      if (bits(order, 6, 1)) used |= static_cast<u8>(1u << bits(order, 0, 3));
+    }
+    const u32 ind = genmode_num_ind_stages(genmode);
+    for (u32 i = 0; i < ind; ++i) used |= static_cast<u8>(1u << bits(bp_[BP_IREF], 6 * i, 3));
+    // Newly enabled maps must be bound; newly disabled maps reset to empty.
+    const u8 added = static_cast<u8>(used & ~used_tex_mask_);
+    const u8 removed = static_cast<u8>(used_tex_mask_ & ~used);
+    dirty_tex_mask_ |= added;
+    for (u32 mask = removed; mask; mask &= mask - 1) {
+      const u32 m = static_cast<u32>(std::countr_zero(mask));
+      state_.textures[m] = {};
+      if (texsizes_[m][0] != 1 || texsizes_[m][1] != 1) {
         texsizes_[m][0] = texsizes_[m][1] = 1;
+        dirty_mask_ |= DIRTY_TEXSIZE;
       }
     }
-    textures_dirty_ = false;
+    used_tex_mask_ = used;
   }
 
-  state_.pipeline = pipeline_key();
-  scissor(state_.scissor);
-  build_uniforms(uniforms_);
-  if (f.uniforms.empty() || std::memcmp(&f.uniforms.back(), &uniforms_, sizeof(uniforms_)) != 0) f.uniforms.push_back(uniforms_);
-  state_.uniforms = static_cast<u32>(f.uniforms.size() - 1);
+  if (u8 todo = static_cast<u8>(dirty_tex_mask_ & used_tex_mask_); todo != 0) {
+    for (u32 mask = todo; mask; mask &= mask - 1) {
+      const u32 m = static_cast<u32>(std::countr_zero(mask));
+      const s32 prev_w = texsizes_[m][0], prev_h = texsizes_[m][1];
+      state_.textures[m] = bind_texture(m, texsizes_[m]);
+      if (texsizes_[m][0] != prev_w || texsizes_[m][1] != prev_h) dirty_mask_ |= DIRTY_TEXSIZE;
+    }
+    dirty_tex_mask_ &= static_cast<u8>(~todo);
+  }
+
+  if (dirty_mask_ & (DIRTY_STAGES | DIRTY_ORDERS | DIRTY_MISC2)) simple_tev_ = is_simple_tev();
+  const u32 extra = extra_base | (u32{simple_tev_} << 27);
+  if (dirty_mask_ & DIRTY_PIPELINE) {
+    state_.pipeline = pipeline_key();
+    state_.pipeline.bits |= extra;
+    state_extra_ = extra;
+  } else if (extra != state_extra_) {
+    state_.pipeline.bits = (state_.pipeline.bits & ~(0x1Fu << 23)) | extra;
+    state_extra_ = extra;
+  }
+  if (dirty_mask_ & DIRTY_SCISSOR) scissor(state_.scissor);
+  const u32 udirty = dirty_mask_ & DIRTY_UNIFORMS;
+  if (udirty != 0 || uniform_index_ >= f.uniforms.size()) {
+    if (udirty) update_uniforms(udirty);
+    if (f.uniforms.empty() || std::memcmp(&f.uniforms.back(), &uniforms_, sizeof(uniforms_)) != 0)
+      f.uniforms.push_back(uniforms_);
+    uniform_index_ = static_cast<u32>(f.uniforms.size() - 1);
+  }
+  state_.uniforms = uniform_index_;
   if (f.states.empty() || !(f.states.back() == state_)) f.states.push_back(state_);
   state_index_ = static_cast<u32>(f.states.size() - 1);
-  state_dirty_ = false;
+  dirty_mask_ = 0;
   return state_index_;
 }
 
 // ---- Textures ------------------------------------------------------------------------------------
 
 TextureBinding Frontend::bind_texture(u32 map, s32* size) {
-  const ScopeTimer timer(stats_.texture_ns);
+  const TickTimer timer(frame_texture_ticks_);
   const u32 mode0 = bp_[tex_reg(BP_TX_SETMODE0, map)], mode1 = bp_[tex_reg(BP_TX_SETMODE1, map)];
   const u32 image0 = bp_[tex_reg(BP_TX_SETIMAGE0, map)], image1 = bp_[tex_reg(BP_TX_SETIMAGE1, map)];
   const u32 image3 = bp_[tex_reg(BP_TX_SETIMAGE3, map)], tlut = bp_[tex_reg(BP_TX_SETTLUT, map)];
@@ -804,6 +1027,20 @@ TextureBinding Frontend::bind_texture(u32 map, s32* size) {
   TextureBinding binding{0, mode0, mode1};
   const u32 bytes = texture_size(format, width, height, levels);
   const bool from_tmem = bits(image1, 21, 1);
+
+  // Check EFB copies before hashing the full texture mip chain (avoids double hashing).
+  if (!from_tmem && !copies_.empty()) {
+    if (auto it = copies_.find(address); it != copies_.end() && it->second.width == width && it->second.height == height) {
+      const u32 copy_bytes = texture_level_size(it->second.format, width, height);
+      const u8* mem = read_(context_, address, copy_bytes);
+      if (mem && memory_hash(mem, address, copy_bytes) == it->second.memory_hash) {
+        it->second.last_used = frames_;
+        binding.texture = it->second.handle;
+        return binding;
+      }
+    }
+  }
+
   const u8* data = nullptr;
   if (from_tmem) {
     const u32 tmem = bits(image1, 0, 15) * 32;
@@ -821,26 +1058,13 @@ TextureBinding Frontend::bind_texture(u32 map, s32* size) {
 
   const u64 data_hash = from_tmem ? hash_bytes(data, bytes) : memory_hash(data, address, bytes);
 
-  // An EFB copy at this address, not overwritten since?
-  if (!from_tmem) {
-    if (auto it = copies_.find(address); it != copies_.end() && it->second.width == width && it->second.height == height) {
-      const u32 copy_bytes = texture_level_size(it->second.format, width, height);
-      const u8* mem = read_(context_, address, copy_bytes);
-      if (mem && memory_hash(mem, address, copy_bytes) == it->second.memory_hash) {
-        it->second.last_used = frames_;
-        binding.texture = it->second.handle;
-        return binding;
-      }
-    }
-  }
-
   u64 key = mix(mix(mix(data_hash, address), (u64{width} << 32) | height), (u64{levels} << 8) | static_cast<u32>(format));
   const u32 tlut_offset = bits(tlut, 0, 10) << 9;
   const TlutFormat tlut_format = static_cast<TlutFormat>(bits(tlut, 10, 2));
   if (is_paletted(format)) {
     const u32 entries = palette_entries(format);
     const u32 tlut_bytes = std::min(entries * 2, kTmemSize - tlut_offset);
-    key = mix(mix(key, hash_bytes(tmem_.data() + tlut_offset, tlut_bytes)), static_cast<u32>(tlut_format));
+    key = mix(mix(key, tlut_hash(tlut_offset, tlut_bytes)), static_cast<u32>(tlut_format));
   }
 
   Frame& f = frame();
@@ -878,31 +1102,67 @@ TextureBinding Frontend::bind_texture(u32 map, s32* size) {
   return binding;
 }
 
-u64 Frontend::memory_hash(const u8* data, u32 address, u32 size) {
-  if (memory_hashes_.size() > 16384) memory_hashes_.clear();
-  MemoryHash& m = memory_hashes_[(u64{size} << 32) | address];
-  if (m.frame != frames_ + 1) {
-    m.hash = hash_bytes(data, size);
-    m.frame = frames_ + 1;
+u64 Frontend::tlut_hash(u32 offset, u32 bytes) {
+  for (const TlutHashEntry& e : tlut_cache_) {
+    if (e.gen == tlut_gen_ && e.offset == offset && e.bytes == bytes) return e.hash;
   }
-  return m.hash;
+  const u64 h = hash_bytes(tmem_.data() + offset, bytes);
+  tlut_cache_[tlut_cache_next_++ & 7u] = {tlut_gen_, offset, bytes, h};
+  return h;
+}
+
+u64 Frontend::memory_hash(const u8* data, u32 address, u32 size) {
+  const u64 key = (u64{size} << 32) | address;
+  const u64 cur_frame = frames_ + 1;
+  const u32 idx0 = static_cast<u32>((key * 0x9E3779B97F4A7C15ull) >> 51) & (kMemHashSlots - 1);
+  u32 replace = idx0;
+  for (u32 probe = 0; probe < 8; ++probe) {
+    MemHashSlot& s = memory_hashes_[(idx0 + probe) & (kMemHashSlots - 1)];
+    if (s.key == key && s.frame == cur_frame) return s.hash;
+    if (s.frame != cur_frame) {
+      replace = (idx0 + probe) & (kMemHashSlots - 1);
+      break;
+    }
+  }
+  const u64 h = hash_bytes(data, size);
+  memory_hashes_[replace] = {key, cur_frame, h};
+  return h;
 }
 
 // ---- Draws ---------------------------------------------------------------------------------------
 
-void Frontend::draw(u8 primitive, u8 vat, u16 count, std::span<const u8> vertices, const u32* cp) {
+void Frontend::emit_draw_cmd(Frame& f, u32 state, u32 first, u32 added, VertexMode mode, u32 vu, u32 mp) {
+  if (!f.commands.empty() && f.commands.back().type == Command::Type::Draw) {
+    DrawCmd& last = f.draws[f.commands.back().index];
+    if (last.state == state && last.mode == mode && last.vert_uniforms == vu && last.matrix_palette == mp &&
+        last.first_index + last.index_count == first) {
+      last.index_count += added;
+      return;
+    }
+  }
+  f.draws.push_back({state, first, added, mode, vu, mp});
+  f.commands.push_back({Command::Type::Draw, static_cast<u32>(f.draws.size() - 1)});
+}
+
+void Frontend::draw(u8 primitive, u8 vat, u16 count, std::span<const u8> vertices, const u32* cp, u32 cp_generation) {
   if (!output_ || count == 0) return;
-  DrawTimer timer(stats_);
+  DrawTimer timer(frame_draw_ticks_, frame_transform_ticks_, frame_state_ticks_);
   Frame& f = frame();
 
-  const u32 state = draw_state();
-  const s32* sc = f.states[state].scissor;
-  if (sc[2] == 0 || sc[3] == 0) return;
+  if (dirty_mask_ & DIRTY_SCISSOR) {
+    scissor(state_.scissor);
+    dirty_mask_ &= ~DIRTY_SCISSOR;
+    if (state_index_ < f.states.size() &&
+        std::memcmp(f.states[state_index_].scissor, state_.scissor, sizeof(state_.scissor)) != 0)
+      state_index_ = ~0u;
+  }
+  if (state_.scissor[2] == 0 || state_.scissor[3] == 0) return;
 
-  loader_.setup(cp, vat, ram_, ram_size_);
+  loader_.setup(cp, vat, ram_, ram_size_, cp_generation);
   const u32 stride = loader_.size();
   if (std::size_t{stride} * count > vertices.size()) return;
 
+  const u32 cull = genmode_cull_mode(bp_[BP_GENMODE]);
   const u32 off = bp_[BP_SCISSOR_OFFSET];
   const Viewport vp{xf_.viewport_wd(),
                     xf_.viewport_ht(),
@@ -912,31 +1172,372 @@ void Frontend::draw(u8 primitive, u8 vat, u16 count, std::span<const u8> vertice
                     xf_.viewport_y() - static_cast<float>(bits(off, 10, 9) << 1),
                     static_cast<float>(efb_width())};
 
+  const u32 mia = xf_.reg(XF_MATRIX_INDEX_A), mib = xf_.reg(XF_MATRIX_INDEX_B);
+  const u8* const vdata = vertices.data();
+  const bool may_skip = loader_.can_skip();
+
+  // ---- GPU vertex transform paths (3D perspective triangles/quads/strips/fans) ----
+  if (output_->supports_gpu_vertices() && !dumping_ && primitive <= 4 && vp.wd > 0.0f) {
+    if (cull == 3 && !loader_.has_normal()) return;
+    xf_.prepare();
+
+    const bool can_fast = xf_.fast_gpu_eligible() && !loader_.has_matrix_indices();
+    const bool can_full = !can_fast && xf_.full_gpu_eligible();
+
+    if (can_fast && count >= 3) {
+      const u32 base = static_cast<u32>(f.fast_vertices.size());
+      f.fast_vertices.resize(base + count);
+      FastGpuVertex* const vout = f.fast_vertices.data() + base;
+      bool any_skip = false;
+
+      timer.transform_starts();
+      frame_vertices_ += count;
+
+      if (loader_.is_fast_idx16()) {
+        loader_.load_fast_idx16_batch(vdata, count, vout, skip_, any_skip);
+      } else {
+        loader_.begin(mia, mib, input_, xf_.active_texgens());
+        for (u32 i = 0; i < count; ++i) {
+          loader_.load(vdata + std::size_t{i} * stride, input_);
+          FastGpuVertex& v = vout[i];
+          v.pos[0] = input_.pos[0], v.pos[1] = input_.pos[1], v.pos[2] = input_.pos[2];
+          std::memcpy(&v.color0, input_.color[0].data(), 4);
+          v.tex0[0] = input_.tex[0][0], v.tex0[1] = input_.tex[0][1];
+          if (input_.skip) [[unlikely]] {
+            if (!any_skip) {
+              skip_.assign(count, 0);
+              any_skip = true;
+            }
+            skip_[i] = 1;
+          }
+        }
+      }
+
+      // Widescreen: if all sampled vertices share the exact same camera depth
+      // (a flat camera-facing overlay like rain or fades), fall back to CPU
+      // so widen_overlay() stretches/extends it identically.
+      bool flat_overlay = false;
+      const float* const m = xf_.pos_matrix(bits(mia, 0, 6));
+      if (side_ != 0) {
+        auto view_w = [&](const float* p) { return -(m[8] * p[0] + m[9] * p[1] + m[10] * p[2] + m[11]); };
+        const float w0 = view_w(vout[0].pos);
+        if (w0 > 0.0f) {
+          const float w1 = view_w(vout[count >> 1].pos);
+          if (std::abs(w1 - w0) <= w0 * 1e-5f) {
+            const float w2 = view_w(vout[count - 1].pos);
+            if (std::abs(w2 - w0) <= w0 * 1e-5f) flat_overlay = true;
+          }
+        }
+      }
+
+      if (!flat_overlay) {
+        const u32 first = static_cast<u32>(f.indices.size());
+        u32 added;
+        if (primitive == 3 && !any_skip && cull != 3) [[likely]] {
+          added = (count - 2u) * 3u;
+          f.indices.resize(first + added);
+          u32* out = f.indices.data() + first;
+          for (u32 i = 0; i + 3 <= count; ++i, out += 3) {
+            out[0] = base + i;
+            out[1] = base + i + 1u + (i & 1u);
+            out[2] = base + i + 2u - (i & 1u);
+          }
+        } else {
+          assemble_gpu(primitive, base, count, any_skip);
+          added = static_cast<u32>(f.indices.size()) - first;
+          if (added == 0) {
+            f.fast_vertices.resize(base);
+            return;
+          }
+        }
+        run_.active = false;
+        efb_changed();
+
+        const u32 state = draw_state(VertexMode::Fast, cull);
+        const u32 mia_key = mia & 0xFFFu;
+        const u32 mgen = xf_.pos_matrix_gen(), rgen = xf_.reg_gen();
+        u32 vu_idx;
+        if (fast_vu_idx_ < f.fast_vert_uniforms.size() && fast_vu_mia_ == mia_key && fast_vu_mgen_ == mgen &&
+            fast_vu_rgen_ == rgen && fast_vu_off_ == off) {
+          vu_idx = fast_vu_idx_;
+        } else {
+          // Build pre-multiplied MVP and texture matrices once per state change.
+          FastVertUniforms vu{};
+          const float* const p = xf_.projection();
+          const float sx = vp.wd * (2.0f / vp.efb_width), ox = vp.x0 * (2.0f / vp.efb_width) - 1.0f;
+          const float sy = -vp.ht * (2.0f / kEfbHeight), oy = 1.0f - vp.y0 * (2.0f / kEfbHeight);
+          const float sz = vp.zrange * (1.0f / 16777216.0f), oz = vp.farz * (1.0f / 16777216.0f);
+          const float k = 1.0f - 1e-7f;
+          const float a0 = sx * p[0], b0 = sx * p[1] - ox;
+          const float a1 = sy * p[2], b1 = sy * p[3] - oy;
+          const float b2 = sz * p[4] * k - oz;
+          for (u32 j = 0; j < 4; ++j) {
+            vu.mvp[0][j] = a0 * m[j] + b0 * m[8 + j];
+            vu.mvp[1][j] = a1 * m[4 + j] + b1 * m[8 + j];
+            vu.mvp[2][j] = b2 * m[8 + j];
+            vu.mvp[3][j] = -m[8 + j];
+          }
+          vu.mvp[2][3] += sz * p[5] * k;
+
+          const bool has_tg = xf_.active_texgens() != 0;
+          const bool dual = has_tg && xf_.dual_tex();
+          const bool dual_norm = dual && xf_.texgen0_post_normalize();
+          if (has_tg) {
+            const float* const tm = xf_.pos_matrix(bits(mia, 6, 6));
+            float teff[3][4];
+            std::memcpy(teff[0], tm, 8 * sizeof(float));
+            if (xf_.texgen0_stq()) {
+              std::memcpy(teff[2], tm + 8, 4 * sizeof(float));
+            } else {
+              teff[2][0] = teff[2][1] = teff[2][2] = 0.0f;
+              teff[2][3] = 1.0f;
+            }
+            if (dual && !dual_norm) {
+              const float* const pm = xf_.post_matrix(xf_.texgen0_post_row());
+              for (u32 r = 0; r < 3; ++r) {
+                const float* pr = pm + r * 4;
+                for (u32 j = 0; j < 4; ++j)
+                  vu.tex_mtx[r][j] = pr[0] * teff[0][j] + pr[1] * teff[1][j] + pr[2] * teff[2][j];
+                vu.tex_mtx[r][3] += pr[3];
+              }
+            } else {
+              std::memcpy(vu.tex_mtx, teff, sizeof(teff));
+              if (dual_norm) std::memcpy(vu.post_mtx, xf_.post_matrix(xf_.texgen0_post_row()), sizeof(vu.post_mtx));
+            }
+          }
+          const u8* const mat0 = xf_.material0();
+          for (u32 j = 0; j < 4; ++j) vu.mat_color[j] = static_cast<float>(mat0[j]) * (1.0f / 255.0f);
+          const float c_vtx = xf_.color0_mat_from_vtx() ? 1.0f : 0.0f;
+          vu.color_mask[0] = vu.color_mask[1] = vu.color_mask[2] = c_vtx;
+          vu.color_mask[3] = xf_.alpha0_mat_from_vtx() ? 1.0f : 0.0f;
+          vu.flags[0] = has_tg ? 1u : 0u;
+          vu.flags[1] = (xf_.texgen0_source() == 0 ? 1u : 0u) | (xf_.texgen0_abc1() ? 2u : 0u) | (dual_norm ? 4u : 0u);
+          vu.flags[2] = xf_.num_colors() >= 1 ? 1u : 0u;
+          vu.flags[3] = 0u;
+
+          if (f.fast_vert_uniforms.empty() ||
+              std::memcmp(&f.fast_vert_uniforms.back(), &vu, sizeof(vu)) != 0)
+            f.fast_vert_uniforms.push_back(vu);
+          vu_idx = static_cast<u32>(f.fast_vert_uniforms.size() - 1);
+          fast_vu_mia_ = mia_key;
+          fast_vu_mgen_ = mgen;
+          fast_vu_rgen_ = rgen;
+          fast_vu_off_ = off;
+          fast_vu_idx_ = vu_idx;
+        }
+        emit_draw_cmd(f, state, first, added, VertexMode::Fast, vu_idx, 0);
+        return;
+      }
+      f.fast_vertices.resize(base);
+      // Roll back frame_vertices_ because CPU path below will count it again.
+      frame_vertices_ -= count;
+    } else if (can_full && count >= 3) {
+      const u32 base = static_cast<u32>(f.full_vertices.size());
+      f.full_vertices.resize(base + count);
+      FullGpuVertex* const vout = f.full_vertices.data() + base;
+      bool any_skip = false;
+
+      timer.transform_starts();
+      frame_vertices_ += count;
+      if (loader_.is_lit_idx16()) {
+        loader_.load_lit_idx16_batch(vdata, count, mia, vout, skip_, any_skip, input_.normal[0]);
+      } else {
+        loader_.begin(mia, mib, input_, xf_.active_texgens());
+        for (u32 i = 0; i < count; ++i) {
+          loader_.load(vdata + std::size_t{i} * stride, input_);
+          FullGpuVertex& v = vout[i];
+          v.pos[0] = input_.pos[0], v.pos[1] = input_.pos[1], v.pos[2] = input_.pos[2];
+          v.normal[0] = input_.normal[0][0], v.normal[1] = input_.normal[0][1], v.normal[2] = input_.normal[0][2];
+          std::memcpy(&v.color[0], input_.color[0].data(), 4);
+          std::memcpy(&v.color[1], input_.color[1].data(), 4);
+          std::memcpy(v.tex, input_.tex, sizeof(v.tex));
+          v.mtx[0] = input_.posmtx;
+          v.mtx[1] = input_.texmtx[0];
+          v.mtx[2] = input_.texmtx[1];
+          v.mtx[3] = input_.texmtx[2];
+          v.mtx2[0] = input_.texmtx[3];
+          v.mtx2[1] = v.mtx2[2] = v.mtx2[3] = 0;
+          if (input_.skip) [[unlikely]] {
+            if (!any_skip) {
+              skip_.assign(count, 0);
+              any_skip = true;
+            }
+            skip_[i] = 1;
+          }
+        }
+      }
+
+      bool flat_overlay = false;
+      if (side_ != 0) {
+        auto view_w = [&](const FullGpuVertex& v) {
+          const float* m = xf_.pos_matrix(v.mtx[0] & 63u);
+          return -(m[8] * v.pos[0] + m[9] * v.pos[1] + m[10] * v.pos[2] + m[11]);
+        };
+        const float w0 = view_w(vout[0]);
+        if (w0 > 0.0f) {
+          const float w1 = view_w(vout[count >> 1]);
+          if (std::abs(w1 - w0) <= w0 * 1e-5f) {
+            const float w2 = view_w(vout[count - 1]);
+            if (std::abs(w2 - w0) <= w0 * 1e-5f) flat_overlay = true;
+          }
+        }
+      }
+
+      if (!flat_overlay) {
+        const u32 first = static_cast<u32>(f.indices.size());
+        u32 added;
+        if (primitive == 3 && !any_skip && cull != 3) [[likely]] {
+          added = (count - 2u) * 3u;
+          f.indices.resize(first + added);
+          u32* out = f.indices.data() + first;
+          for (u32 i = 0; i + 3 <= count; ++i, out += 3) {
+            out[0] = base + i;
+            out[1] = base + i + 1u + (i & 1u);
+            out[2] = base + i + 2u - (i & 1u);
+          }
+        } else {
+          assemble_gpu(primitive, base, count, any_skip);
+          added = static_cast<u32>(f.indices.size()) - first;
+          if (added == 0) {
+            f.full_vertices.resize(base);
+            return;
+          }
+        }
+        run_.active = false;
+        efb_changed();
+
+        const u32 state = draw_state(VertexMode::Full, cull);
+        const u32 rgen = xf_.reg_gen();
+        u32 lu_idx;
+        if (lit_vu_idx_ < f.lit_vert_uniforms.size() && lit_vu_rgen_ == rgen && lit_vu_off_ == off) {
+          lu_idx = lit_vu_idx_;
+        } else {
+          const float vp0[4] = {vp.wd * (2.0f / vp.efb_width), vp.x0 * (2.0f / vp.efb_width) - 1.0f,
+                                -vp.ht * (2.0f / kEfbHeight), 1.0f - vp.y0 * (2.0f / kEfbHeight)};
+          const float vp1[4] = {vp.zrange * (1.0f / 16777216.0f), vp.farz * (1.0f / 16777216.0f), 0.0f, 0.0f};
+          LitVertUniforms lu;
+          xf_.fill_lit_uniforms(lu, vp0, vp1);
+          if (f.lit_vert_uniforms.empty() ||
+              std::memcmp(&f.lit_vert_uniforms.back(), &lu, sizeof(lu)) != 0)
+            f.lit_vert_uniforms.push_back(lu);
+          lu_idx = static_cast<u32>(f.lit_vert_uniforms.size() - 1);
+          lit_vu_rgen_ = rgen;
+          lit_vu_off_ = off;
+          lit_vu_idx_ = lu_idx;
+        }
+
+        if (palette_gen_ != xf_.pos_matrix_gen() || palette_index_ >= f.matrix_palettes.size()) {
+          f.matrix_palettes.emplace_back();
+          xf_.fill_matrix_palette(f.matrix_palettes.back());
+          palette_gen_ = xf_.pos_matrix_gen();
+          palette_index_ = static_cast<u32>(f.matrix_palettes.size() - 1);
+        }
+        emit_draw_cmd(f, state, first, added, VertexMode::Full, lu_idx, palette_index_);
+        return;
+      }
+      f.full_vertices.resize(base);
+      frame_vertices_ -= count;
+    }
+  }
+
+  // ---- CPU pre-transformed vertex path (2D, points/lines, emboss, overlays, tests) ----
+  const u32 state = draw_state(VertexMode::Pretransformed, 0);
+
   const u32 base = static_cast<u32>(f.vertices.size());
   f.vertices.resize(base + count);
-  clip_.resize(count);
-  skip_.resize(count);
-  const u32 mia = xf_.reg(XF_MATRIX_INDEX_A), mib = xf_.reg(XF_MATRIX_INDEX_B);
-  TransformedVertex t{};  // an emboss generator may read a later, not yet written coordinate
+  if (cull != 0 && primitive <= 4) clip_.resize(count);
+  if (may_skip) skip_.resize(count);
   timer.transform_starts();
-  add(stats_.vertices, count);
+  frame_vertices_ += count;
   xf_.prepare();
-  loader_.begin(mia, mib, input_);
-  xf_.begin(t);
-  for (u32 i = 0; i < count; ++i) {
-    loader_.load(vertices.data() + std::size_t{i} * stride, input_);
-    xf_.transform(input_, t);
-    Vertex& v = f.vertices[base + i];
-    vp.apply(t.clip, v.pos);
-    v.color[0] = t.color[0];
-    v.color[1] = t.color[1];
-    std::memcpy(v.tex, t.tex, sizeof(v.tex));
-    std::memcpy(clip_[i].data(), t.clip, sizeof(t.clip));
-    skip_[i] = input_.skip;
+
+  bool any_skip = false;
+  Vertex* const vout = f.vertices.data() + base;
+  std::array<float, 4>* const cout = (cull != 0 && primitive <= 4) ? clip_.data() : nullptr;
+
+  if (loader_.is_fast_idx16() && xf_.simple_unlit_tex0() && primitive <= 4) {
+    // Dominant GP 2 workload (81% of vertices): INDEX16 f32x3 pos, RGBA8 col0,
+    // f32x2 tex0, unlit perspective, 1 regular texgen from tex0. Runs directly
+    // into Frame::vertices with bit-identical IEEE arithmetic.
+    static constexpr float kDefaultTex[7][3] = {
+        {0, 0, 1}, {0, 0, 1}, {0, 0, 1}, {0, 0, 1}, {0, 0, 1}, {0, 0, 1}, {0, 0, 1}};
+    const float* const m = xf_.pos_matrix(bits(mia, 0, 6));
+    const float* const tm = xf_.pos_matrix(bits(mia, 6, 6));
+    const float* const p = xf_.projection();
+    const bool stq = xf_.texgen0_stq();
+    const bool dual = xf_.dual_tex();
+    const bool post_norm = xf_.texgen0_post_normalize();
+    const float* const pm = dual ? xf_.post_matrix(xf_.texgen0_post_row()) : nullptr;
+    const bool use_c0 = xf_.num_colors() >= 1;
+    const u32 mat0 = xf_.material0_packed();
+    const u32 col_vtx_mask =
+        (xf_.color0_mat_from_vtx() ? 0x00FFFFFFu : 0u) | (xf_.alpha0_mat_from_vtx() ? 0xFF000000u : 0u);
+    const u32 col_mat_bits = mat0 & ~col_vtx_mask;
+
+    float pos[3] = {input_.pos[0], input_.pos[1], input_.pos[2]};
+    for (u32 i = 0; i < count; ++i) {
+      float tex0[2];
+      u32 col0;
+      bool skip;
+      loader_.load_fast_idx16(vdata + std::size_t{i} * 6, pos, col0, tex0, skip);
+      skip_[i] = skip;
+      any_skip |= skip;
+
+      const float vx = m[0] * pos[0] + m[1] * pos[1] + m[2] * pos[2] + m[3];
+      const float vy = m[4] * pos[0] + m[5] * pos[1] + m[6] * pos[2] + m[7];
+      const float vz = m[8] * pos[0] + m[9] * pos[1] + m[10] * pos[2] + m[11];
+      const float clip[4] = {p[0] * vx + p[1] * vz, p[2] * vy + p[3] * vz, (p[4] * vz + p[5]) * (1.0f - 1e-7f), -vz};
+      Vertex& v = vout[i];
+      vp.apply(clip, v.pos);
+      if (cout) std::memcpy(cout[i].data(), clip, sizeof(clip));
+      v.color[0] = use_c0 ? ((col0 & col_vtx_mask) | col_mat_bits) : 0u;
+      v.color[1] = 0u;
+
+      float sx = std::isnan(tex0[0]) ? 1.0f : tex0[0];
+      float sy = std::isnan(tex0[1]) ? 1.0f : tex0[1];
+      float dx = tm[0] * sx + tm[1] * sy + tm[2] * 1.0f + tm[3];
+      float dy = tm[4] * sx + tm[5] * sy + tm[6] * 1.0f + tm[7];
+      float dz = stq ? (tm[8] * sx + tm[9] * sy + tm[10] * 1.0f + tm[11]) : 1.0f;
+      if (dual) {
+        if (post_norm) {
+          const float len = std::sqrt(dx * dx + dy * dy + dz * dz);
+          if (len != 0.0f) dx = dx / len, dy = dy / len, dz = dz / len;
+        }
+        const float px = pm[0] * dx + pm[1] * dy + pm[2] * dz + pm[3];
+        const float py = pm[4] * dx + pm[5] * dy + pm[6] * dz + pm[7];
+        const float pz = pm[8] * dx + pm[9] * dy + pm[10] * dz + pm[11];
+        dx = px, dy = py, dz = pz;
+      }
+      if (dz == 0.0f) {
+        dx = std::clamp(dx / 2.0f, -1.0f, 1.0f);
+        dy = std::clamp(dy / 2.0f, -1.0f, 1.0f);
+      }
+      v.tex[0][0] = dx, v.tex[0][1] = dy, v.tex[0][2] = dz;
+      std::memcpy(v.tex[1], kDefaultTex, sizeof(kDefaultTex));
+    }
+    input_.pos[0] = pos[0], input_.pos[1] = pos[1], input_.pos[2] = pos[2];
+  } else {
+    TransformedVertex t{};  // an emboss generator may read a later, not yet written coordinate
+    loader_.begin(mia, mib, input_, xf_.active_texgens());
+    xf_.begin(t);
+    for (u32 i = 0; i < count; ++i) {
+      loader_.load(vdata + std::size_t{i} * stride, input_);
+      xf_.transform(input_, t);
+      Vertex& v = vout[i];
+      vp.apply(t.clip, v.pos);
+      v.color[0] = t.color[0];
+      v.color[1] = t.color[1];
+      std::memcpy(v.tex, t.tex, sizeof(v.tex));
+      if (cout) std::memcpy(cout[i].data(), t.clip, sizeof(t.clip));
+      if (may_skip) {
+        skip_[i] = input_.skip;
+        any_skip |= input_.skip;
+      }
+    }
   }
 
   const u32 first = static_cast<u32>(f.indices.size());
-  assemble(primitive, base, count, vp);
+  assemble(primitive, base, count, vp, any_skip);
   if (side_ && f.indices.size() > first) {
     if (xf_.perspective()) {
       run_.active = false;
@@ -997,15 +1598,65 @@ void Frontend::draw(u8 primitive, u8 vat, u16 count, std::span<const u8> vertice
   efb_changed();
 
   // Extend the previous draw if nothing else happened in between.
-  if (!f.commands.empty() && f.commands.back().type == Command::Type::Draw) {
-    DrawCmd& last = f.draws[f.commands.back().index];
-    if (last.state == state && last.first_index + last.index_count == first) {
-      last.index_count += added;
-      return;
-    }
+  emit_draw_cmd(f, state, first, added, VertexMode::Pretransformed, 0, 0);
+}
+
+void Frontend::assemble_gpu(u8 primitive, u32 base, u16 count, bool any_skip) {
+  Frame& f = frame();
+  if (genmode_cull_mode(bp_[BP_GENMODE]) == 3) return;
+  u32 max_triangles = 0;
+  switch (primitive) {
+    case 0:
+    case 1: max_triangles = count / 4 * 2; break;
+    case 2: max_triangles = count / 3; break;
+    case 3:
+    case 4: max_triangles = count >= 3 ? count - 2u : 0u; break;
+    default: return;
   }
-  f.draws.push_back({state, first, added});
-  f.commands.push_back({Command::Type::Draw, static_cast<u32>(f.draws.size() - 1)});
+  if (!max_triangles) return;
+  const std::size_t first_index = f.indices.size();
+  f.indices.resize(first_index + std::size_t{max_triangles} * 3);
+  u32* out = f.indices.data() + first_index;
+  const u8* const skip = skip_.data();
+
+  auto emit = [&](auto&& tri) {
+    switch (primitive) {
+      case 0:
+      case 1:
+        for (u32 i = 0; i + 4 <= count; i += 4) {
+          tri(i, i + 1, i + 2);
+          tri(i, i + 2, i + 3);
+        }
+        break;
+      case 2:
+        for (u32 i = 0; i + 3 <= count; i += 3) tri(i, i + 1, i + 2);
+        break;
+      case 3:
+        for (u32 i = 0; i + 3 <= count; ++i) {
+          if (i & 1) tri(i, i + 2, i + 1);
+          else tri(i, i + 1, i + 2);
+        }
+        break;
+      case 4:
+        for (u32 i = 1; i + 2 <= count; ++i) tri(0, i, i + 1);
+        break;
+      default: break;
+    }
+  };
+
+  if (!any_skip) {
+    emit([&](u32 a, u32 b, u32 c) {
+      out[0] = base + a, out[1] = base + b, out[2] = base + c;
+      out += 3;
+    });
+  } else {
+    emit([&](u32 a, u32 b, u32 c) {
+      if (skip[a] | skip[b] | skip[c]) return;
+      out[0] = base + a, out[1] = base + b, out[2] = base + c;
+      out += 3;
+    });
+  }
+  f.indices.resize(static_cast<std::size_t>(out - f.indices.data()));
 }
 
 // Widescreen, for 2D (orthographic) draws: 2D that spans the game's whole
@@ -1162,7 +1813,7 @@ void Frontend::widen_overlay(u32 first_vertex, const DrawState& state) {
   }
 }
 
-void Frontend::assemble(u8 primitive, u32 base, u16 count, const Viewport& vp) {
+void Frontend::assemble(u8 primitive, u32 base, u16 count, const Viewport& vp, bool any_skip) {
   Frame& f = frame();
   const u32 cull = genmode_cull_mode(bp_[BP_GENMODE]);
   const bool flip = vp.ht > 0;  // a positive viewport height mirrors y, and with it the winding
@@ -1178,30 +1829,80 @@ void Frontend::assemble(u8 primitive, u32 base, u16 count, const Viewport& vp) {
     case 4: max_triangles = count >= 3 ? count - 2u : 0u; break;
     default: break;
   }
+  if (max_triangles && cull == 3) return;
   const std::size_t first_index = f.indices.size();
   f.indices.resize(first_index + std::size_t{max_triangles} * 3);
   u32* out = f.indices.data() + first_index;
+  const std::array<float, 4>* const clip = clip_.data();
+  const u8* const skip = skip_.data();
 
-  auto tri = [&](u32 a, u32 b, u32 c) {
-    if (skip_[a] || skip_[b] || skip_[c]) return;
-    if (cull != 0) {
-      if (cull == 3) return;
-      const float* p0 = clip_[a].data();
-      const float* p1 = clip_[b].data();
-      const float* p2 = clip_[c].data();
-      // Homogeneous orientation test (Dolphin's Clipper::IsBackface; Dolphin's
-      // Clipper.cpp has portions by Markus Trenkwalder, BSD-3-Clause, see
-      // THIRD-PARTY-NOTICES.md). Note the sense: GX "cull back" removes the
-      // triangles this calls front facing (see Dolphin's
-      // Clipper::ProcessTriangle).
-      const float nz = (p0[0] * p2[3] - p2[0] * p0[3]) * p1[1] + (p2[0] * p0[1] - p0[0] * p2[1]) * p1[3] +
-                       (p2[1] * p0[3] - p0[1] * p2[3]) * p1[0];
-      const bool back = (nz <= 0.0f) != flip;
-      if ((cull == 1 && !back) || (cull == 2 && back)) return;
+  auto emit_triangles = [&](auto&& emit) {
+    switch (primitive) {
+      case 0:
+      case 1:
+        for (u32 i = 0; i + 4 <= count; i += 4) {
+          emit(i, i + 1, i + 2);
+          emit(i, i + 2, i + 3);
+        }
+        break;
+      case 2:
+        for (u32 i = 0; i + 3 <= count; i += 3) emit(i, i + 1, i + 2);
+        break;
+      case 3:
+        for (u32 i = 0; i + 3 <= count; ++i) {
+          if (i & 1) emit(i, i + 2, i + 1);
+          else emit(i, i + 1, i + 2);
+        }
+        break;
+      case 4:
+        for (u32 i = 1; i + 2 <= count; ++i) emit(0, i, i + 1);
+        break;
+      default: break;
     }
-    out[0] = base + a, out[1] = base + b, out[2] = base + c;
-    out += 3;
   };
+
+  if (max_triangles) {
+    if (cull == 0) {
+      if (!any_skip) {
+        emit_triangles([&](u32 a, u32 b, u32 c) {
+          out[0] = base + a, out[1] = base + b, out[2] = base + c;
+          out += 3;
+        });
+      } else {
+        emit_triangles([&](u32 a, u32 b, u32 c) {
+          if (skip[a] | skip[b] | skip[c]) return;
+          out[0] = base + a, out[1] = base + b, out[2] = base + c;
+          out += 3;
+        });
+      }
+    } else {
+      const bool cull_back = (cull == 2);
+      auto tri_cull = [&](u32 a, u32 b, u32 c) {
+        const float* p0 = clip[a].data();
+        const float* p1 = clip[b].data();
+        const float* p2 = clip[c].data();
+        // Homogeneous orientation test (Dolphin's Clipper::IsBackface; Dolphin's
+        // Clipper.cpp has portions by Markus Trenkwalder, BSD-3-Clause, see
+        // THIRD-PARTY-NOTICES.md).
+        const float nz = (p0[0] * p2[3] - p2[0] * p0[3]) * p1[1] + (p2[0] * p0[1] - p0[0] * p2[1]) * p1[3] +
+                         (p2[1] * p0[3] - p0[1] * p2[3]) * p1[0];
+        const bool back = (nz <= 0.0f) != flip;
+        if (back == cull_back) return;
+        out[0] = base + a, out[1] = base + b, out[2] = base + c;
+        out += 3;
+      };
+      if (!any_skip) {
+        emit_triangles(tri_cull);
+      } else {
+        emit_triangles([&](u32 a, u32 b, u32 c) {
+          if (skip[a] | skip[b] | skip[c]) return;
+          tri_cull(a, b, c);
+        });
+      }
+    }
+    f.indices.resize(static_cast<std::size_t>(out - f.indices.data()));
+    return;
+  }
 
   // Lines and points become quads of the configured width (in 1/6 pixels).
   const u32 lp = bp_[BP_LINE_POINT_WIDTH];
@@ -1218,7 +1919,7 @@ void Frontend::assemble(u8 primitive, u32 base, u16 count, const Viewport& vp) {
     f.indices.insert(f.indices.end(), {q, q + 1, q + 2, q + 1, q + 3, q + 2});
   };
   auto line = [&](u32 a, u32 b) {
-    if (skip_[a] || skip_[b]) return;
+    if (any_skip && (skip[a] || skip[b])) return;
     const float width = static_cast<float>(bits(lp, 0, 8)) / 6.0f;
     const Vertex& va = f.vertices[base + a];
     const Vertex& vb = f.vertices[base + b];
@@ -1231,7 +1932,7 @@ void Frontend::assemble(u8 primitive, u32 base, u16 count, const Viewport& vp) {
     quad_from(a, dx, dy, b, dx, dy);
   };
   auto point = [&](u32 a) {
-    if (skip_[a]) return;
+    if (any_skip && skip[a]) return;
     const float size = static_cast<float>(bits(lp, 8, 8)) / 6.0f;
     const float dx = size / vp.efb_width, dy = size / kEfbHeight;
     // Top edge (a - dy) and bottom edge (a + dy), each spanning -dx..+dx.
@@ -1248,25 +1949,6 @@ void Frontend::assemble(u8 primitive, u32 base, u16 count, const Viewport& vp) {
   };
 
   switch (primitive) {
-    case 0:  // quads
-    case 1:  // quads (2)
-      for (u32 i = 0; i + 4 <= count; i += 4) {
-        tri(i, i + 1, i + 2);
-        tri(i, i + 2, i + 3);
-      }
-      break;
-    case 2:  // triangles
-      for (u32 i = 0; i + 3 <= count; i += 3) tri(i, i + 1, i + 2);
-      break;
-    case 3:  // triangle strip
-      for (u32 i = 0; i + 3 <= count; ++i) {
-        if (i & 1) tri(i, i + 2, i + 1);
-        else tri(i, i + 1, i + 2);
-      }
-      break;
-    case 4:  // triangle fan
-      for (u32 i = 1; i + 2 <= count; ++i) tri(0, i, i + 1);
-      break;
     case 5:  // lines
       for (u32 i = 0; i + 2 <= count; i += 2) line(i, i + 1);
       break;
@@ -1278,7 +1960,6 @@ void Frontend::assemble(u8 primitive, u32 base, u16 count, const Viewport& vp) {
       break;
     default: break;
   }
-  if (max_triangles) f.indices.resize(static_cast<std::size_t>(out - f.indices.data()));
 }
 
 }  // namespace gx

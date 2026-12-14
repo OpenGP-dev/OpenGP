@@ -9,6 +9,7 @@
 #include "sdk_hle.h"
 
 #include <algorithm>
+#include <bit>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -18,6 +19,7 @@
 #include "os/reboot.h"
 #include "os/threads.h"
 #include "os/verbose.h"
+#include "ppc/fp.h"
 #include "ppc/memory.h"
 #include "ppc_recomp_shared.h"
 
@@ -37,6 +39,58 @@ gekko::u8* ram(gekko::u8* base, gekko::u32 address, gekko::u32 size) {
   if (top != 0x8 && top != 0xC) return nullptr;
   if (gekko::u64{address & 0x0FFFFFFF} + size > ppc::g_mem1_size) return nullptr;
   return base + address;
+}
+
+inline gekko::u8* ram_or_lc(gekko::u8* base, gekko::u32 address, gekko::u32 size) {
+  const gekko::u32 top = address >> 28;
+  if (top == 0x8 || top == 0xC) {
+    if (gekko::u64{address & 0x0FFFFFFFu} + size <= ppc::g_mem1_size) return base + address;
+    return nullptr;
+  }
+  if (top == 0xE && gekko::u64{address & 0x0FFFFFFFu} + size <= ppc::LOCKED_CACHE_SIZE) return base + address;
+  return nullptr;
+}
+
+inline void write_gather_bytes(const gekko::u8* src, gekko::u32 n) {
+  while (n > 0) {
+    gekko::u32 pos = *ppc::g_gather_pos;
+    const gekko::u32 chunk = std::min(n, 32u - pos);
+    std::memcpy(ppc::g_gather_buf + pos, src, chunk);
+    pos += chunk;
+    *ppc::g_gather_pos = pos;
+    if (pos >= 32) ppc::g_gather_flush();
+    src += chunk;
+    n -= chunk;
+  }
+}
+
+// Replicates psq_l + psq_st (GQR0 = float) on a big-endian float word: flushes
+// subnormals to signed zero and leaves all other bit patterns unchanged.
+inline gekko::u32 psq_ftz_u32(gekko::u32 w) {
+  return (w & 0x7F800000u) == 0u ? (w & 0x80000000u) : w;
+}
+
+const bool g_check_hle = std::getenv("OPENGP_CHECK_HLE") != nullptr;
+
+PPC_COLD void check_psmtx_concat(const ppc::Context& ctx, gekko::u8* base, gekko::u8* pab, const gekko::u32* out) {
+  using gekko::u32;
+  using gekko::u8;
+  u8 orig[48];
+  std::memcpy(orig, pab, 48);
+  ppc::Context copy = ctx;
+  u8 stack_bak[64];
+  u8* sp = ram(base, ctx.gpr[1] - 64, 64);
+  if (sp) std::memcpy(stack_bak, sp, 64);
+  guest::__imp__PSMTXConcat(copy, base);
+  for (u32 i = 0; i < 12; ++i) {
+    const u32 want = ppc::load_be<u32>(pab + 4 * i);
+    if (want != out[i]) {
+      std::fprintf(stderr, "[hle] PSMTXConcat mismatch [%u]: got %08X want %08X\n", i, out[i], want);
+      break;
+    }
+  }
+  if (sp) std::memcpy(sp, stack_bak, 64);
+  std::memcpy(pab, orig, 48);
 }
 
 }  // namespace
@@ -148,6 +202,143 @@ PPC_FUNC(memset) {
     return;
   }
   std::memset(d, static_cast<int>(ctx.gpr[4] & 0xFF), ctx.gpr[5]);
+}
+
+// OSGetTime(): the SDK reads TBU, TBL, TBU in a loop (3 host clock queries) to
+// guard against 32-bit rollover. Reading the 64-bit time base once is atomic
+// and cuts clock overhead by 3x.
+PPC_FUNC(OSGetTime) {
+  const gekko::u64 tb = ppc::g_hooks.read_timebase();
+  ctx.gpr[3] = static_cast<gekko::u32>(tb >> 32);
+  ctx.gpr[4] = static_cast<gekko::u32>(tb);
+}
+
+// PSMTXConcat(a, b, ab): 3x4 single-precision matrix product. The recompiled
+// paired-single implementation is ~16 KiB of machine code and ~4.6% of race CPU.
+// Computing in exact double intermediates (since every float*float product has
+// <= 48 bits) and falling back on extreme exponents, cancellation to subnormal,
+// or the 1-in-5e8 single-rounding tie is bit-identical to the Gekko instructions.
+PPC_FUNC(PSMTXConcat) {
+  using gekko::u32;
+  using gekko::u64;
+  using gekko::u8;
+  if (ctx.spr[ppc::spr::GQR0] != 0 || (ctx.fpscr & ppc::fp::FPSCR_RN) != 0) [[unlikely]] {
+    __imp__PSMTXConcat(ctx, base);
+    return;
+  }
+  const u8* pa = ram_or_lc(base, ctx.gpr[3], 48);
+  const u8* pb = ram_or_lc(base, ctx.gpr[4], 48);
+  u8* pab = ram_or_lc(base, ctx.gpr[5], 48);
+  if (!pa || !pb || !pab) [[unlikely]] {
+    __imp__PSMTXConcat(ctx, base);
+    return;
+  }
+  double a[12], b[12];
+  u32 bad = 0;
+  for (u32 i = 0; i < 12; ++i) {
+    const u32 ua = ppc::load_be<u32>(pa + 4 * i);
+    const u32 ub = ppc::load_be<u32>(pb + 4 * i);
+    const u32 ma = ua & 0x7FFFFFFFu;
+    const u32 mb = ub & 0x7FFFFFFFu;
+    // Safe: exact +/-0.0 or any finite normal float (exponent in [1, 254]).
+    bad |= ma ? static_cast<u32>((ma - 0x00800000u) >= 0x7F000000u) : 0u;
+    bad |= mb ? static_cast<u32>((mb - 0x00800000u) >= 0x7F000000u) : 0u;
+    a[i] = static_cast<double>(std::bit_cast<float>(ua));
+    b[i] = static_cast<double>(std::bit_cast<float>(ub));
+  }
+  if (bad != 0u) [[unlikely]] {
+    __imp__PSMTXConcat(ctx, base);
+    return;
+  }
+  u32 bad_out = 0;
+  auto round_s = [&](double d) -> double {
+    const u64 bits = std::bit_cast<u64>(d);
+    const u64 mag = bits & 0x7FFFFFFFFFFFFFFFULL;
+    // Flag single-rounding tie, non-zero subnormal float (< 2^-126), or Inf/NaN.
+    bad_out |= static_cast<u32>((bits & 0x1FFFFFFFULL) == 0x10000000ULL) |
+               static_cast<u32>((mag - 1ULL) < 0x380FFFFFFFFFFFFFULL) |
+               static_cast<u32>(mag >= 0x47F0000000000000ULL);
+    return static_cast<double>(ppc::fp::keep_single(static_cast<float>(d)));
+  };
+  u32 out[12];
+  for (u32 r = 0; r < 3; ++r) {
+    const double a0 = a[r * 4 + 0], a1 = a[r * 4 + 1], a2 = a[r * 4 + 2], a3 = a[r * 4 + 3];
+    for (u32 c = 0; c < 4; ++c) {
+      double acc = round_s(b[c] * a0);
+      acc = round_s(b[4 + c] * a1 + acc);
+      acc = round_s(b[8 + c] * a2 + acc);
+      // Matches ps_madds1 f13/f15/f0, f31 (0.0, 1.0), f1/f3/f5, ...
+      if (c == 2) acc = round_s(0.0 * a3 + acc);
+      else if (c == 3) acc = round_s(1.0 * a3 + acc);
+      out[r * 4 + c] = std::bit_cast<u32>(static_cast<float>(acc));
+    }
+  }
+  if (bad_out != 0u) [[unlikely]] {
+    __imp__PSMTXConcat(ctx, base);
+    return;
+  }
+  if (g_check_hle) [[unlikely]] check_psmtx_concat(ctx, base, pab, out);
+  for (u32 i = 0; i < 12; ++i) ppc::store_be<u32>(pab + 4 * i, out[i]);
+}
+
+// GXLoadPosMtxImm(mtx, id), GXLoadNrmMtxImm(mtx, id), GXLoadTexMtxImm(mtx, id, type):
+// Stream the XF header + matrix floats straight into the gather pipe buffer.
+PPC_FUNC(GXLoadPosMtxImm) {
+  using gekko::u32;
+  using gekko::u8;
+  const u8* src = ram_or_lc(base, ctx.gpr[3], 48);
+  if (!src || ctx.spr[ppc::spr::GQR0] != 0 || !ppc::g_gather_buf) [[unlikely]] {
+    __imp__GXLoadPosMtxImm(ctx, base);
+    return;
+  }
+  u8 buf[5 + 48];
+  buf[0] = 0x10;
+  ppc::store_be<u32>(buf + 1, 0x000B0000u | ((ctx.gpr[4] << 2) & 0xFFFFFFFCu));
+  for (u32 i = 0; i < 12; ++i)
+    ppc::store_be<u32>(buf + 5 + 4 * i, psq_ftz_u32(ppc::load_be<u32>(src + 4 * i)));
+  write_gather_bytes(buf, sizeof(buf));
+}
+
+PPC_FUNC(GXLoadNrmMtxImm) {
+  using gekko::u32;
+  using gekko::u8;
+  const u8* src = ram_or_lc(base, ctx.gpr[3], 48);
+  if (!src || ctx.spr[ppc::spr::GQR0] != 0 || !ppc::g_gather_buf) [[unlikely]] {
+    __imp__GXLoadNrmMtxImm(ctx, base);
+    return;
+  }
+  u8 buf[5 + 36];
+  buf[0] = 0x10;
+  ppc::store_be<u32>(buf + 1, 0x00080000u | (ctx.gpr[4] * 3u + 0x400u));
+  u8* dst = buf + 5;
+  for (u32 r = 0; r < 3; ++r) {
+    ppc::store_be<u32>(dst + 0, psq_ftz_u32(ppc::load_be<u32>(src + r * 16 + 0)));
+    ppc::store_be<u32>(dst + 4, psq_ftz_u32(ppc::load_be<u32>(src + r * 16 + 4)));
+    // Column 2 uses lfs + stfs (no FTZ).
+    std::memcpy(dst + 8, src + r * 16 + 8, 4);
+    dst += 12;
+  }
+  write_gather_bytes(buf, sizeof(buf));
+}
+
+PPC_FUNC(GXLoadTexMtxImm) {
+  using gekko::u32;
+  using gekko::u8;
+  const u32 type = ctx.gpr[5];
+  const u32 count = type == 1u ? 8u : 12u;
+  const u8* src = ram_or_lc(base, ctx.gpr[3], count * 4u);
+  if (!src || type > 1u || ctx.spr[ppc::spr::GQR0] != 0 || !ppc::g_gather_buf) [[unlikely]] {
+    __imp__GXLoadTexMtxImm(ctx, base);
+    return;
+  }
+  const u32 id = ctx.gpr[4];
+  const u32 xf_addr = id >= 0x40u ? (((id - 0x40u) << 2) + 0x500u) : ((id << 2) & 0xFFFFFFFCu);
+  u8 buf[5 + 48];
+  buf[0] = 0x10;
+  ppc::store_be<u32>(buf + 1, ((count - 1u) << 16) | xf_addr);
+  for (u32 i = 0; i < count; ++i)
+    ppc::store_be<u32>(buf + 5 + 4 * i, psq_ftz_u32(ppc::load_be<u32>(src + 4 * i)));
+  write_gather_bytes(buf, 5u + count * 4u);
 }
 
 // RealMode(func) runs `func` with address translation off. The SDK only uses

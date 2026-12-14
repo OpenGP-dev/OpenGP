@@ -22,30 +22,45 @@
 #include "color_frag.h"
 #include "copy_frag.h"
 #include "fullscreen_vert.h"
+#include "read_depth_frag.h"
 #include "sample_frag.h"
+#include "tev_fast_vert.h"
 #include "tev_frag.h"
 #include "tev_frag_early.h"
+#include "tev_frag_simple.h"
+#include "tev_frag_simple_early.h"
+#include "tev_lit_vert.h"
 #include "tev_vert.h"
 
 // The same shaders in the Metal Shading Language and as DXBC (see
 // OPENGP_METAL_SHADERS and OPENGP_D3D12_SHADERS), embedded by cmake/embed.cmake.
-#define OPENGP_EMBEDDED_SHADERS(format)                      \
-  extern const unsigned char kTevVert##format[];             \
-  extern const std::size_t kTevVert##format##_size;          \
-  extern const unsigned char kTevFrag##format[];             \
-  extern const std::size_t kTevFrag##format##_size;          \
-  extern const unsigned char kTevFragEarly##format[];        \
-  extern const std::size_t kTevFragEarly##format##_size;     \
-  extern const unsigned char kFullscreenVert##format[];      \
-  extern const std::size_t kFullscreenVert##format##_size;   \
-  extern const unsigned char kCopyFrag##format[];            \
-  extern const std::size_t kCopyFrag##format##_size;         \
-  extern const unsigned char kColorFrag##format[];           \
-  extern const std::size_t kColorFrag##format##_size;        \
-  extern const unsigned char kBlitFrag##format[];            \
-  extern const std::size_t kBlitFrag##format##_size;         \
-  extern const unsigned char kSampleFrag##format[];          \
-  extern const std::size_t kSampleFrag##format##_size;
+#define OPENGP_EMBEDDED_SHADERS(format)                         \
+  extern const unsigned char kTevVert##format[];                \
+  extern const std::size_t kTevVert##format##_size;             \
+  extern const unsigned char kTevFastVert##format[];            \
+  extern const std::size_t kTevFastVert##format##_size;         \
+  extern const unsigned char kTevLitVert##format[];             \
+  extern const std::size_t kTevLitVert##format##_size;          \
+  extern const unsigned char kTevFrag##format[];                \
+  extern const std::size_t kTevFrag##format##_size;             \
+  extern const unsigned char kTevFragEarly##format[];           \
+  extern const std::size_t kTevFragEarly##format##_size;        \
+  extern const unsigned char kTevFragSimple##format[];          \
+  extern const std::size_t kTevFragSimple##format##_size;       \
+  extern const unsigned char kTevFragSimpleEarly##format[];     \
+  extern const std::size_t kTevFragSimpleEarly##format##_size;  \
+  extern const unsigned char kFullscreenVert##format[];         \
+  extern const std::size_t kFullscreenVert##format##_size;      \
+  extern const unsigned char kCopyFrag##format[];               \
+  extern const std::size_t kCopyFrag##format##_size;            \
+  extern const unsigned char kColorFrag##format[];              \
+  extern const std::size_t kColorFrag##format##_size;           \
+  extern const unsigned char kBlitFrag##format[];               \
+  extern const std::size_t kBlitFrag##format##_size;            \
+  extern const unsigned char kSampleFrag##format[];             \
+  extern const std::size_t kSampleFrag##format##_size;          \
+  extern const unsigned char kReadDepthFrag##format[];          \
+  extern const std::size_t kReadDepthFrag##format##_size;
 #ifdef OPENGP_METAL_SHADERS
 OPENGP_EMBEDDED_SHADERS(Msl)
 #define OPENGP_MSL(name) name##Msl, name##Msl_size
@@ -225,20 +240,25 @@ Renderer::Renderer() = default;
 Renderer::~Renderer() {
   if (!device_) return;
   SDL_WaitForGPUIdle(device_);
-  for (auto& [h, t] : textures_) SDL_ReleaseGPUTexture(device_, t.texture);
+  for (Texture& t : textures_)
+    if (t.texture) SDL_ReleaseGPUTexture(device_, t.texture);
   for (PooledTexture& t : texture_pool_) SDL_ReleaseGPUTexture(device_, t.texture);
   for (auto& [k, p] : tev_pipelines_) SDL_ReleaseGPUGraphicsPipeline(device_, p);
   for (auto& [k, p] : clear_pipelines_) SDL_ReleaseGPUGraphicsPipeline(device_, p);
   for (auto& [k, s] : samplers_) SDL_ReleaseGPUSampler(device_, s);
   for (SDL_GPUGraphicsPipeline* p : {copy_pipeline_, present_pipeline_, capture_pipeline_, read_color_pipeline_, read_depth_pipeline_})
     if (p) SDL_ReleaseGPUGraphicsPipeline(device_, p);
-  for (SDL_GPUShader* s : {tev_vs_, tev_fs_, tev_fs_early_, fullscreen_vs_, copy_fs_, color_fs_, blit_fs_, sample_fs_})
+  for (SDL_GPUShader* s :
+       {tev_vs_, tev_fast_vs_, tev_lit_vs_, tev_fs_, tev_fs_early_, tev_fs_simple_, tev_fs_simple_early_,
+        fullscreen_vs_, copy_fs_, color_fs_, blit_fs_, sample_fs_, read_depth_fs_})
     if (s) SDL_ReleaseGPUShader(device_, s);
   for (SDL_GPUSampler* s : {linear_, nearest_})
     if (s) SDL_ReleaseGPUSampler(device_, s);
   for (SDL_GPUTexture* t : {efb_color_, efb_depth_, white_, read_color_, read_depth_})
     if (t) SDL_ReleaseGPUTexture(device_, t);
   if (vertex_buffer_) SDL_ReleaseGPUBuffer(device_, vertex_buffer_);
+  if (fast_vertex_buffer_) SDL_ReleaseGPUBuffer(device_, fast_vertex_buffer_);
+  if (full_vertex_buffer_) SDL_ReleaseGPUBuffer(device_, full_vertex_buffer_);
   if (index_buffer_) SDL_ReleaseGPUBuffer(device_, index_buffer_);
   if (transfer_) SDL_ReleaseGPUTransferBuffer(device_, transfer_);
   poll_reads(true);
@@ -249,16 +269,39 @@ Renderer::~Renderer() {
 
 const char* Renderer::driver() const { return device_ ? SDL_GetGPUDeviceDriver(device_) : "none"; }
 
-u64 Renderer::live_texture_bytes() const {
+namespace {
+u64 calc_texture_bytes(u32 width, u32 height, u32 levels) {
   u64 bytes = 0;
-  for (const auto& [handle, t] : textures_) {
-    for (u32 l = 0, w = t.width, h = t.height; l < std::max(t.levels, 1u); ++l) {
-      bytes += u64{w} * h * 4;
-      w = std::max(1u, w / 2);
-      h = std::max(1u, h / 2);
-    }
+  for (u32 l = 0, w = width, h = height; l < std::max(levels, 1u); ++l) {
+    bytes += u64{w} * h * 4;
+    w = std::max(1u, w / 2);
+    h = std::max(1u, h / 2);
   }
   return bytes;
+}
+}  // namespace
+
+void Renderer::set_texture(u32 h, Texture t) {
+  if (h >= textures_.size()) textures_.resize(std::size_t{h} + 1);
+  Texture& slot = textures_[h];
+  if (slot.texture) {
+    live_texture_bytes_ -= calc_texture_bytes(slot.width, slot.height, slot.levels);
+    --live_texture_count_;
+    release_texture(slot);
+  }
+  slot = t;
+  if (slot.texture) {
+    live_texture_bytes_ += calc_texture_bytes(slot.width, slot.height, slot.levels);
+    ++live_texture_count_;
+  }
+}
+
+void Renderer::erase_texture(u32 h) {
+  if (h >= textures_.size() || !textures_[h].texture) return;
+  const Texture& slot = textures_[h];
+  live_texture_bytes_ -= calc_texture_bytes(slot.width, slot.height, slot.levels);
+  --live_texture_count_;
+  textures_[h] = {};
 }
 
 SDL_GPUShader* Renderer::shader(const ShaderCode& code, bool fragment, u32 samplers, u32 uniforms) {
@@ -378,14 +421,21 @@ bool Renderer::init(SDL_Window* window, u32 scale, std::string* error, const cha
   }
 
   tev_vs_ = shader(OPENGP_SHADER(kTevVert), false, 0, 0);
+  tev_fast_vs_ = shader(OPENGP_SHADER(kTevFastVert), false, 0, 1);
+  tev_lit_vs_ = shader(OPENGP_SHADER(kTevLitVert), false, 0, 2);
   tev_fs_ = shader(OPENGP_SHADER(kTevFrag), true, 8, 2);
   tev_fs_early_ = shader(OPENGP_SHADER(kTevFragEarly), true, 8, 2);
+  tev_fs_simple_ = shader(OPENGP_SHADER(kTevFragSimple), true, 1, 2);
+  tev_fs_simple_early_ = shader(OPENGP_SHADER(kTevFragSimpleEarly), true, 1, 2);
   fullscreen_vs_ = shader(OPENGP_SHADER(kFullscreenVert), false, 0, 1);
   copy_fs_ = shader(OPENGP_SHADER(kCopyFrag), true, 1, 1);
   color_fs_ = shader(OPENGP_SHADER(kColorFrag), true, 0, 1);
   blit_fs_ = shader(OPENGP_SHADER(kBlitFrag), true, 1, 0);
   sample_fs_ = shader(OPENGP_SHADER(kSampleFrag), true, 1, 0);
-  if (!tev_vs_ || !tev_fs_ || !tev_fs_early_ || !fullscreen_vs_ || !copy_fs_ || !color_fs_ || !blit_fs_ || !sample_fs_) {
+  read_depth_fs_ = shader(OPENGP_SHADER(kReadDepthFrag), true, 1, 0);
+  if (!tev_vs_ || !tev_fast_vs_ || !tev_lit_vs_ || !tev_fs_ || !tev_fs_early_ || !tev_fs_simple_ ||
+      !tev_fs_simple_early_ || !fullscreen_vs_ || !copy_fs_ || !color_fs_ || !blit_fs_ || !sample_fs_ ||
+      !read_depth_fs_) {
     *error = std::string("could not create shaders: ") + SDL_GetError();
     return false;
   }
@@ -416,7 +466,7 @@ bool Renderer::init(SDL_Window* window, u32 scale, std::string* error, const cha
   capture_pipeline_ = fullscreen_pipeline(blit_fs_, kColorFormat);
   if (window_) present_pipeline_ = fullscreen_pipeline(blit_fs_, SDL_GetGPUSwapchainTextureFormat(device_, window_));
   read_color_pipeline_ = fullscreen_pipeline(sample_fs_, kColorFormat);
-  read_depth_pipeline_ = fullscreen_pipeline(sample_fs_, SDL_GPU_TEXTUREFORMAT_R32_FLOAT);
+  read_depth_pipeline_ = fullscreen_pipeline(read_depth_fs_, kColorFormat);
   if (!copy_pipeline_ || !capture_pipeline_ || (window_ && !present_pipeline_) || !read_color_pipeline_ ||
       !read_depth_pipeline_) {
     *error = std::string("could not create pipelines: ") + SDL_GetError();
@@ -492,14 +542,41 @@ bool Renderer::resize_efb(u32 width) {
 SDL_GPUGraphicsPipeline* Renderer::tev_pipeline(gx::PipelineKey key) {
   if (auto it = tev_pipelines_.find(key.bits); it != tev_pipelines_.end()) return it->second;
   const u32 k = key.bits;
+  const auto vmode = static_cast<gx::VertexMode>(field(k, 25, 2));
+  const u32 cull = field(k, 23, 2);
 
-  SDL_GPUVertexBufferDescription vb{0, sizeof(gx::Vertex), SDL_GPU_VERTEXINPUTRATE_VERTEX, 0};
+  SDL_GPUVertexBufferDescription vb{};
   SDL_GPUVertexAttribute attrs[11];
-  attrs[0] = {0, 0, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT4, offsetof(gx::Vertex, pos)};
-  attrs[1] = {1, 0, SDL_GPU_VERTEXELEMENTFORMAT_UBYTE4_NORM, offsetof(gx::Vertex, color)};
-  attrs[2] = {2, 0, SDL_GPU_VERTEXELEMENTFORMAT_UBYTE4_NORM, offsetof(gx::Vertex, color) + 4};
-  for (u32 i = 0; i < 8; ++i)
-    attrs[3 + i] = {3 + i, 0, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT3, static_cast<u32>(offsetof(gx::Vertex, tex) + 12 * i)};
+  u32 num_attrs = 0;
+  SDL_GPUShader* vs = tev_vs_;
+  if (vmode == gx::VertexMode::Fast) {
+    vs = tev_fast_vs_;
+    vb = {0, sizeof(gx::FastGpuVertex), SDL_GPU_VERTEXINPUTRATE_VERTEX, 0};
+    attrs[0] = {0, 0, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT3, offsetof(gx::FastGpuVertex, pos)};
+    attrs[1] = {1, 0, SDL_GPU_VERTEXELEMENTFORMAT_UBYTE4_NORM, offsetof(gx::FastGpuVertex, color0)};
+    attrs[2] = {2, 0, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT2, offsetof(gx::FastGpuVertex, tex0)};
+    num_attrs = 3;
+  } else if (vmode == gx::VertexMode::Full) {
+    vs = tev_lit_vs_;
+    vb = {0, sizeof(gx::FullGpuVertex), SDL_GPU_VERTEXINPUTRATE_VERTEX, 0};
+    attrs[0] = {0, 0, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT3, offsetof(gx::FullGpuVertex, pos)};
+    attrs[1] = {1, 0, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT3, offsetof(gx::FullGpuVertex, normal)};
+    attrs[2] = {2, 0, SDL_GPU_VERTEXELEMENTFORMAT_UBYTE4_NORM, offsetof(gx::FullGpuVertex, color)};
+    attrs[3] = {3, 0, SDL_GPU_VERTEXELEMENTFORMAT_UBYTE4_NORM, offsetof(gx::FullGpuVertex, color) + 4};
+    attrs[4] = {4, 0, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT4, offsetof(gx::FullGpuVertex, tex)};
+    attrs[5] = {5, 0, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT4, offsetof(gx::FullGpuVertex, tex) + 16};
+    attrs[6] = {6, 0, SDL_GPU_VERTEXELEMENTFORMAT_UBYTE4, offsetof(gx::FullGpuVertex, mtx)};
+    attrs[7] = {7, 0, SDL_GPU_VERTEXELEMENTFORMAT_UBYTE4, offsetof(gx::FullGpuVertex, mtx2)};
+    num_attrs = 8;
+  } else {
+    vb = {0, sizeof(gx::Vertex), SDL_GPU_VERTEXINPUTRATE_VERTEX, 0};
+    attrs[0] = {0, 0, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT4, offsetof(gx::Vertex, pos)};
+    attrs[1] = {1, 0, SDL_GPU_VERTEXELEMENTFORMAT_UBYTE4_NORM, offsetof(gx::Vertex, color)};
+    attrs[2] = {2, 0, SDL_GPU_VERTEXELEMENTFORMAT_UBYTE4_NORM, offsetof(gx::Vertex, color) + 4};
+    for (u32 i = 0; i < 8; ++i)
+      attrs[3 + i] = {3 + i, 0, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT3, static_cast<u32>(offsetof(gx::Vertex, tex) + 12 * i)};
+    num_attrs = 11;
+  }
 
   SDL_GPUColorTargetDescription target{};
   target.format = kColorFormat;
@@ -516,12 +593,17 @@ SDL_GPUGraphicsPipeline* Renderer::tev_pipeline(gx::PipelineKey key) {
                        (field(k, 16, 1) ? SDL_GPU_COLORCOMPONENT_A : 0);
 
   SDL_GPUGraphicsPipelineCreateInfo p{};
-  p.vertex_shader = tev_vs_;
-  p.fragment_shader = field(k, 22, 1) ? tev_fs_early_ : tev_fs_;
-  p.vertex_input_state = {&vb, 1, attrs, 11};
+  const bool early = field(k, 22, 1) != 0;
+  const bool simple = field(k, 27, 1) != 0;
+  p.vertex_shader = vs;
+  p.fragment_shader = simple ? (early ? tev_fs_simple_early_ : tev_fs_simple_) : (early ? tev_fs_early_ : tev_fs_);
+  p.vertex_input_state = {&vb, 1, attrs, num_attrs};
   p.primitive_type = SDL_GPU_PRIMITIVETYPE_TRIANGLELIST;
   p.rasterizer_state.fill_mode = SDL_GPU_FILLMODE_FILL;
-  p.rasterizer_state.cull_mode = SDL_GPU_CULLMODE_NONE;  // culled on the CPU
+  p.rasterizer_state.front_face = SDL_GPU_FRONTFACE_COUNTER_CLOCKWISE;
+  p.rasterizer_state.cull_mode = cull == 1 ? SDL_GPU_CULLMODE_FRONT
+                                 : cull == 2 ? SDL_GPU_CULLMODE_BACK
+                                             : SDL_GPU_CULLMODE_NONE;
   p.rasterizer_state.enable_depth_clip = true;
   p.depth_stencil_state.enable_depth_test = field(k, 17, 1);
   p.depth_stencil_state.compare_op = static_cast<SDL_GPUCompareOp>(SDL_GPU_COMPAREOP_NEVER + field(k, 18, 3));
@@ -607,15 +689,22 @@ bool Renderer::grow_buffer(SDL_GPUBuffer*& buffer, u32& capacity, u32 needed, u3
 
 bool Renderer::upload(SDL_GPUCommandBuffer* cmd, const gx::Frame& f) {
   const u32 vbytes = static_cast<u32>(f.vertices.size() * sizeof(gx::Vertex));
+  const u32 fvbytes = static_cast<u32>(f.fast_vertices.size() * sizeof(gx::FastGpuVertex));
+  const u32 lvbytes = static_cast<u32>(f.full_vertices.size() * sizeof(gx::FullGpuVertex));
   const u32 ibytes = static_cast<u32>(f.indices.size() * sizeof(u32));
   const u32 tbytes = static_cast<u32>(f.texels.size());
   const u32 cbytes = static_cast<u32>(carried_texels_.size());
-  const u32 total = vbytes + ibytes + tbytes + cbytes;
+  const u32 fv_off = vbytes;
+  const u32 lv_off = fv_off + fvbytes;
+  const u32 i_off = lv_off + lvbytes;
+  const u32 t_off = i_off + ibytes;
+  const u32 c_off = t_off + tbytes;
+  const u32 total = c_off + cbytes;
   if (total == 0) return true;
 
   if (total > transfer_capacity_) {
     if (transfer_) SDL_ReleaseGPUTransferBuffer(device_, transfer_);
-  poll_reads(true);
+    poll_reads(true);
     const u32 size = std::max(total, transfer_capacity_ * 2);
     SDL_GPUTransferBufferCreateInfo info{SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD, size, 0};
     transfer_ = SDL_CreateGPUTransferBuffer(device_, &info);
@@ -623,14 +712,18 @@ bool Renderer::upload(SDL_GPUCommandBuffer* cmd, const gx::Frame& f) {
     if (!transfer_) return false;
   }
   if (vbytes && !grow_buffer(vertex_buffer_, vertex_capacity_, vbytes, SDL_GPU_BUFFERUSAGE_VERTEX)) return false;
+  if (fvbytes && !grow_buffer(fast_vertex_buffer_, fast_vertex_capacity_, fvbytes, SDL_GPU_BUFFERUSAGE_VERTEX)) return false;
+  if (lvbytes && !grow_buffer(full_vertex_buffer_, full_vertex_capacity_, lvbytes, SDL_GPU_BUFFERUSAGE_VERTEX)) return false;
   if (ibytes && !grow_buffer(index_buffer_, index_capacity_, ibytes, SDL_GPU_BUFFERUSAGE_INDEX)) return false;
 
   auto* dst = static_cast<u8*>(SDL_MapGPUTransferBuffer(device_, transfer_, true));
   if (!dst) return false;
-  std::memcpy(dst, f.vertices.data(), vbytes);
-  std::memcpy(dst + vbytes, f.indices.data(), ibytes);
-  std::memcpy(dst + vbytes + ibytes, f.texels.data(), tbytes);
-  if (cbytes) std::memcpy(dst + vbytes + ibytes + tbytes, carried_texels_.data(), cbytes);
+  if (vbytes) std::memcpy(dst, f.vertices.data(), vbytes);
+  if (fvbytes) std::memcpy(dst + fv_off, f.fast_vertices.data(), fvbytes);
+  if (lvbytes) std::memcpy(dst + lv_off, f.full_vertices.data(), lvbytes);
+  if (ibytes) std::memcpy(dst + i_off, f.indices.data(), ibytes);
+  if (tbytes) std::memcpy(dst + t_off, f.texels.data(), tbytes);
+  if (cbytes) std::memcpy(dst + c_off, carried_texels_.data(), cbytes);
   SDL_UnmapGPUTransferBuffer(device_, transfer_);
 
   SDL_GPUCopyPass* copy = SDL_BeginGPUCopyPass(cmd);
@@ -639,8 +732,18 @@ bool Renderer::upload(SDL_GPUCommandBuffer* cmd, const gx::Frame& f) {
     SDL_GPUBufferRegion region{vertex_buffer_, 0, vbytes};
     SDL_UploadToGPUBuffer(copy, &src, &region, true);
   }
+  if (fvbytes) {
+    SDL_GPUTransferBufferLocation src{transfer_, fv_off};
+    SDL_GPUBufferRegion region{fast_vertex_buffer_, 0, fvbytes};
+    SDL_UploadToGPUBuffer(copy, &src, &region, true);
+  }
+  if (lvbytes) {
+    SDL_GPUTransferBufferLocation src{transfer_, lv_off};
+    SDL_GPUBufferRegion region{full_vertex_buffer_, 0, lvbytes};
+    SDL_UploadToGPUBuffer(copy, &src, &region, true);
+  }
   if (ibytes) {
-    SDL_GPUTransferBufferLocation src{transfer_, vbytes};
+    SDL_GPUTransferBufferLocation src{transfer_, i_off};
     SDL_GPUBufferRegion region{index_buffer_, 0, ibytes};
     SDL_UploadToGPUBuffer(copy, &src, &region, true);
   }
@@ -677,10 +780,10 @@ bool Renderer::upload(SDL_GPUCommandBuffer* cmd, const gx::Frame& f) {
       w = std::max(1u, w / 2);
       h = std::max(1u, h / 2);
     }
-    textures_[up.handle] = {tex, up.width, up.height, up.levels, true};
+    set_texture(up.handle, {tex, up.width, up.height, up.levels, true});
   };
-  for (const gx::TextureUpload& up : carried_uploads_) make_texture(up, vbytes + ibytes + tbytes);
-  for (const gx::TextureUpload& up : f.uploads) make_texture(up, vbytes + ibytes);
+  for (const gx::TextureUpload& up : carried_uploads_) make_texture(up, c_off);
+  for (const gx::TextureUpload& up : f.uploads) make_texture(up, t_off);
   carried_uploads_.clear();
   carried_texels_.clear();
   SDL_EndGPUCopyPass(copy);
@@ -706,8 +809,14 @@ void Renderer::begin_efb(SDL_GPUCommandBuffer* cmd) {
   pass_ = SDL_BeginGPURenderPass(cmd, &color, 1, &depth);
   pass_is_efb_ = true;
   bound_pipeline_ = nullptr;
-  vertices_bound_ = false;
+  bound_vertex_mode_ = -1;
+  index_bound_ = false;
   pushed_uniforms_ = ~0u;
+  pushed_vmode_ = -1;
+  pushed_vu_ = ~0u;
+  pushed_palette_ = ~0u;
+  has_scissor_ = false;
+  bound_sampler_count_ = 0;
   SDL_GPUViewport vp{0, 0, static_cast<float>(efb_width_), static_cast<float>(efb_height_), 0.0f, 1.0f};
   SDL_SetGPUViewport(pass_, &vp);
   const float host[4] = {static_cast<float>(scale_), static_cast<float>((efb_logical_width_ - gx::kEfbWidth) / 2), 0, 0};
@@ -728,37 +837,81 @@ void Renderer::draw(const gx::Frame& f, const gx::DrawCmd& d) {
     SDL_BindGPUGraphicsPipeline(pass_, pipeline);
     bound_pipeline_ = pipeline;
   }
-  // SDL's Direct3D 12 backend (3.4) takes the vertex stride from the pipeline
-  // of the first draw after the vertex buffer is bound, and keeps it for the
-  // rest of the pass. A clear (no vertex input, stride 0) drawing first would
-  // collapse every later draw to one vertex, so the buffers are bound here,
-  // after a TEV pipeline, rather than when the pass begins. Reported as
-  // https://github.com/libsdl-org/SDL/issues/16873; once SDL is updated to a
-  // release with the fix, they can be bound in begin_efb again.
-  if (!vertices_bound_) {
-    if (vertex_buffer_) {
-      SDL_GPUBufferBinding vb{vertex_buffer_, 0};
+  // Bind the vertex buffer matching this draw's VertexMode after binding the
+  // pipeline (SDL's D3D12 backend takes the stride from the active pipeline;
+  // see https://github.com/libsdl-org/SDL/issues/16873).
+  const int vmode = static_cast<int>(d.mode);
+  if (bound_vertex_mode_ != vmode) {
+    SDL_GPUBuffer* vbuf = d.mode == gx::VertexMode::Fast ? fast_vertex_buffer_
+                          : d.mode == gx::VertexMode::Full ? full_vertex_buffer_
+                                                           : vertex_buffer_;
+    if (vbuf) {
+      SDL_GPUBufferBinding vb{vbuf, 0};
       SDL_BindGPUVertexBuffers(pass_, 0, &vb, 1);
     }
+    bound_vertex_mode_ = vmode;
+  }
+  if (!index_bound_) {
     if (index_buffer_) {
       SDL_GPUBufferBinding ib{index_buffer_, 0};
       SDL_BindGPUIndexBuffer(pass_, &ib, SDL_GPU_INDEXELEMENTSIZE_32BIT);
     }
-    vertices_bound_ = true;
+    index_bound_ = true;
   }
-  SDL_Rect scissor{s.scissor[0] * static_cast<int>(scale_), s.scissor[1] * static_cast<int>(scale_),
-                   s.scissor[2] * static_cast<int>(scale_), s.scissor[3] * static_cast<int>(scale_)};
-  SDL_SetGPUScissor(pass_, &scissor);
+  if (d.mode == gx::VertexMode::Fast) {
+    if (pushed_vmode_ != 1 || pushed_vu_ != d.vert_uniforms) {
+      SDL_PushGPUVertexUniformData(cmd_, 0, &f.fast_vert_uniforms[d.vert_uniforms], sizeof(gx::FastVertUniforms));
+      pushed_vmode_ = 1;
+      pushed_vu_ = d.vert_uniforms;
+    }
+  } else if (d.mode == gx::VertexMode::Full) {
+    if (pushed_vmode_ != 2 || pushed_vu_ != d.vert_uniforms) {
+      SDL_PushGPUVertexUniformData(cmd_, 0, &f.lit_vert_uniforms[d.vert_uniforms], sizeof(gx::LitVertUniforms));
+      pushed_vmode_ = 2;
+      pushed_vu_ = d.vert_uniforms;
+    }
+    if (pushed_palette_ != d.matrix_palette) {
+      SDL_PushGPUVertexUniformData(cmd_, 1, &f.matrix_palettes[d.matrix_palette], sizeof(gx::MatrixPalette));
+      pushed_palette_ = d.matrix_palette;
+    }
+  }
+  const int sx = s.scissor[0] * static_cast<int>(scale_);
+  const int sy = s.scissor[1] * static_cast<int>(scale_);
+  const int sw = s.scissor[2] * static_cast<int>(scale_);
+  const int sh = s.scissor[3] * static_cast<int>(scale_);
+  if (!has_scissor_ || last_scissor_[0] != sx || last_scissor_[1] != sy || last_scissor_[2] != sw ||
+      last_scissor_[3] != sh) {
+    SDL_Rect scissor{sx, sy, sw, sh};
+    SDL_SetGPUScissor(pass_, &scissor);
+    last_scissor_[0] = sx, last_scissor_[1] = sy, last_scissor_[2] = sw, last_scissor_[3] = sh;
+    has_scissor_ = true;
+  }
 
+  const u32 num_samplers = field(s.pipeline.bits, 27, 1) ? 1u : 8u;
   SDL_GPUTextureSamplerBinding bindings[8];
-  for (u32 i = 0; i < 8; ++i) {
+  bool same_samplers = (bound_sampler_count_ == num_samplers);
+  for (u32 i = 0; i < num_samplers; ++i) {
     const gx::TextureBinding& t = s.textures[i];
-    auto it = t.texture ? textures_.find(t.texture) : textures_.end();
-    bindings[i].texture = it != textures_.end() && it->second.texture ? it->second.texture : white_;
-    bindings[i].sampler = sampler(t.mode0, t.mode1, t.native_lod);
-    if (!bindings[i].sampler) bindings[i].sampler = linear_;
+    if (t.texture) {
+      const Texture* tex = find_texture(t.texture);
+      bindings[i].texture = tex ? tex->texture : white_;
+      SDL_GPUSampler* samp = sampler(t.mode0, t.mode1, t.native_lod);
+      bindings[i].sampler = samp ? samp : linear_;
+    } else {
+      bindings[i].texture = white_;
+      bindings[i].sampler = nearest_;
+    }
+    if (same_samplers && (bindings[i].texture != bound_tex_[i] || bindings[i].sampler != bound_samp_[i]))
+      same_samplers = false;
   }
-  SDL_BindGPUFragmentSamplers(pass_, 0, bindings, 8);
+  if (!same_samplers) {
+    SDL_BindGPUFragmentSamplers(pass_, 0, bindings, num_samplers);
+    for (u32 i = 0; i < num_samplers; ++i) {
+      bound_tex_[i] = bindings[i].texture;
+      bound_samp_[i] = bindings[i].sampler;
+    }
+    bound_sampler_count_ = num_samplers;
+  }
   if (s.uniforms != pushed_uniforms_) {
     SDL_PushGPUFragmentUniformData(cmd_, 0, &f.uniforms[s.uniforms],
                                    sizeof(gx::PixelUniforms));
@@ -772,12 +925,22 @@ void Renderer::clear(const gx::ClearCmd& c) {
   if (!pipeline) return;
   SDL_BindGPUGraphicsPipeline(pass_, pipeline);
   bound_pipeline_ = pipeline;
-  SDL_Rect scissor{static_cast<int>(c.x * scale_), static_cast<int>(c.y * scale_), static_cast<int>(c.width * scale_),
-                   static_cast<int>(c.height * scale_)};
-  SDL_SetGPUScissor(pass_, &scissor);
+  bound_vertex_mode_ = -1;
+  bound_sampler_count_ = 0;
+  const int sx = static_cast<int>(c.x * scale_), sy = static_cast<int>(c.y * scale_);
+  const int sw = static_cast<int>(c.width * scale_), sh = static_cast<int>(c.height * scale_);
+  if (!has_scissor_ || last_scissor_[0] != sx || last_scissor_[1] != sy || last_scissor_[2] != sw ||
+      last_scissor_[3] != sh) {
+    SDL_Rect scissor{sx, sy, sw, sh};
+    SDL_SetGPUScissor(pass_, &scissor);
+    last_scissor_[0] = sx, last_scissor_[1] = sy, last_scissor_[2] = sw, last_scissor_[3] = sh;
+    has_scissor_ = true;
+  }
   SDL_GPUCommandBuffer* cmd = cmd_;
   const FullscreenUniforms vs{{0, 0, 1, 1}, {c.z, 0, 0, 0}};
   SDL_PushGPUVertexUniformData(cmd, 0, &vs, sizeof(vs));
+  pushed_vmode_ = -1;
+  pushed_vu_ = ~0u;
   const float color[4] = {static_cast<float>(c.rgba & 0xFF) / 255.0f, static_cast<float>((c.rgba >> 8) & 0xFF) / 255.0f,
                           static_cast<float>((c.rgba >> 16) & 0xFF) / 255.0f, static_cast<float>(c.rgba >> 24) / 255.0f};
   SDL_PushGPUFragmentUniformData(cmd, 0, color, sizeof(color));
@@ -788,9 +951,12 @@ void Renderer::clear(const gx::ClearCmd& c) {
 void Renderer::copy(SDL_GPUCommandBuffer* cmd, const gx::CopyCmd& c) {
   end_pass();
   const u32 w = c.width * scale_, h = c.height * scale_;
-  Texture& dst = textures_[c.dest];
-  if (!dst.texture || dst.width != w || dst.height != h) {
-    if (dst.texture) SDL_ReleaseGPUTexture(device_, dst.texture);
+  Texture* dst = find_texture(c.dest);
+  if (!dst || dst->width != w || dst->height != h) {
+    if (dst) {
+      SDL_ReleaseGPUTexture(device_, dst->texture);
+      erase_texture(c.dest);
+    }
     SDL_GPUTextureCreateInfo t{};
     t.type = SDL_GPU_TEXTURETYPE_2D;
     t.format = kColorFormat;
@@ -799,15 +965,14 @@ void Renderer::copy(SDL_GPUCommandBuffer* cmd, const gx::CopyCmd& c) {
     t.height = h;
     t.layer_count_or_depth = 1;
     t.num_levels = 1;
-    dst = {SDL_CreateGPUTexture(device_, &t), w, h};
-    if (!dst.texture) {  // out of GPU memory: draws that read the copy get white
-      textures_.erase(c.dest);
-      return;
-    }
+    SDL_GPUTexture* tex = SDL_CreateGPUTexture(device_, &t);
+    if (!tex) return;  // out of GPU memory: draws that read the copy get white
+    set_texture(c.dest, {tex, w, h, 1, false});
+    dst = find_texture(c.dest);
   }
 
   SDL_GPUColorTargetInfo target{};
-  target.texture = dst.texture;
+  target.texture = dst->texture;
   target.load_op = SDL_GPU_LOADOP_DONT_CARE;
   target.store_op = SDL_GPU_STOREOP_STORE;
   SDL_GPURenderPass* pass = SDL_BeginGPURenderPass(cmd, &target, 1, nullptr);
@@ -872,8 +1037,8 @@ u64 Renderer::redraw(u64 at_ns) {
   if (!window_) return 0;
   SDL_GPUCommandBuffer* cmd = SDL_AcquireGPUCommandBuffer(device_);
   if (!cmd) return 0;
-  const auto xfb = last_xfb_ ? textures_.find(last_xfb_) : textures_.end();
-  present(cmd, xfb != textures_.end() && xfb->second.texture ? &xfb->second : nullptr, last_aspect_);
+  const Texture* xfb = last_xfb_ ? find_texture(last_xfb_) : nullptr;
+  present(cmd, xfb, last_aspect_);
   // The window's image is ours by now (getting it may have waited for the
   // display): only the submit, which presents it, waits for `at_ns`.
   u64 waited = 0;
@@ -947,15 +1112,15 @@ void Renderer::finish_capture(Image* image) {
 }
 
 void Renderer::read_efb(SDL_GPUCommandBuffer* cmd, std::shared_ptr<gx::EfbReadback> request) {
-  // Sample the EFB at native resolution into a colour target (depth goes to
-  // .r of an R32F target), then download it. The request completes once the
-  // command buffer has run (poll_reads()).
+  // Sample the EFB at native resolution into an RGBA8 target (read_depth.frag
+  // packs 24-bit depth into little-endian RGB8 so CPU readback is a memcpy),
+  // then download it. The request completes once the command buffer has run.
   const u32 w = gx::kEfbWidth, h = gx::kEfbHeight;
   SDL_GPUTexture*& target = request->depth ? read_depth_ : read_color_;
   if (!target) {
     SDL_GPUTextureCreateInfo t{};
     t.type = SDL_GPU_TEXTURETYPE_2D;
-    t.format = request->depth ? SDL_GPU_TEXTUREFORMAT_R32_FLOAT : kColorFormat;
+    t.format = kColorFormat;
     t.usage = SDL_GPU_TEXTUREUSAGE_COLOR_TARGET;
     t.width = w;
     t.height = h;
@@ -1020,17 +1185,13 @@ void Renderer::poll_reads(bool wait_all) {
       os::g_main_activity.set("drawing a frame");
     }
     gx::EfbReadback& r = *it->request;
-    r.pixels.assign(std::size_t{gx::kEfbWidth} * gx::kEfbHeight, 0);
+    constexpr std::size_t kPixels = std::size_t{gx::kEfbWidth} * gx::kEfbHeight;
+    if (r.pixels.size() != kPixels) r.pixels.resize(kPixels);
     if (const void* p = SDL_MapGPUTransferBuffer(device_, it->transfer, false)) {
-      std::memcpy(r.pixels.data(), p, r.pixels.size() * 4);
+      std::memcpy(r.pixels.data(), p, kPixels * 4);
       SDL_UnmapGPUTransferBuffer(device_, it->transfer);
-      if (r.depth) {
-        for (u32& v : r.pixels) {
-          float d;
-          std::memcpy(&d, &v, 4);
-          v = static_cast<u32>(std::clamp(d * 16777216.0f, 0.0f, 16777215.0f));
-        }
-      }
+    } else {
+      std::memset(r.pixels.data(), 0, kPixels * 4);
     }
     if (read_buffers_.size() < 4) read_buffers_.push_back(it->transfer);
     else SDL_ReleaseGPUTransferBuffer(device_, it->transfer);
@@ -1060,9 +1221,9 @@ void Renderer::abandon(const gx::Frame& f, const char* why) {
     carried_uploads_.push_back(carried);
   }
   for (u32 h : f.releases) {
-    if (auto it = textures_.find(h); it != textures_.end()) {
-      release_texture(it->second);
-      textures_.erase(it);
+    if (Texture* t = find_texture(h)) {
+      release_texture(*t);
+      erase_texture(h);
     }
     std::erase_if(carried_uploads_, [h](const gx::TextureUpload& up) { return up.handle == h; });
   }
@@ -1099,10 +1260,10 @@ void Renderer::render(const gx::Frame& f, Image* capture_image, bool present_xfb
   }
   end_pass();
 
-  const auto xfb = f.xfb ? textures_.find(f.xfb) : textures_.end();
-  if (xfb != textures_.end() && xfb->second.texture) {
-    if (window_ && present_xfb) present(cmd, &xfb->second, f.xfb_aspect);
-    if (capture_image) capture(cmd, xfb->second);
+  const Texture* xfb = f.xfb ? find_texture(f.xfb) : nullptr;
+  if (xfb) {
+    if (window_ && present_xfb) present(cmd, xfb, f.xfb_aspect);
+    if (capture_image) capture(cmd, *xfb);
     last_xfb_ = f.xfb;
     last_aspect_ = f.xfb_aspect;
   }
@@ -1130,9 +1291,9 @@ void Renderer::render(const gx::Frame& f, Image* capture_image, bool present_xfb
   poll_reads(false);
 
   for (u32 h : f.releases) {
-    if (auto it = textures_.find(h); it != textures_.end()) {
-      release_texture(it->second);
-      textures_.erase(it);
+    if (Texture* t = find_texture(h)) {
+      release_texture(*t);
+      erase_texture(h);
     }
   }
   ++frames_rendered_;

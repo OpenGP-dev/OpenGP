@@ -161,7 +161,14 @@ Hardware::~Hardware() {
 }
 
 void Hardware::map(u32 block_base, u32 size, std::unique_ptr<Device> device) {
-  mappings_.push_back({block_base, size, device.get()});
+  const Mapping m{block_base, size, device.get()};
+  mappings_.push_back(m);
+  if ((block_base & 0x3FFu) == 0 && block_base < kIoTableSlots * 0x400u) {
+    const u32 first = block_base >> 10;
+    const u32 last = std::min<u32>(kIoTableSlots, (block_base + size + 0x3FFu) >> 10);
+    for (u32 slot = first; slot < last; ++slot)
+      if (!io_table_[slot].device) io_table_[slot] = m;
+  }
   devices_.push_back(std::move(device));
 }
 
@@ -194,6 +201,8 @@ Hardware::ClockMap Hardware::clock() const {
 }
 
 u64 Hardware::ticks_at(u64 steady_ns) const {
+  // Fast path while set_clock_rate() has never been called (rate == 1.0, anchor == 0).
+  if (clock_seq_.load(std::memory_order_acquire) == 0) return ns_to_ticks(steady_ns);
   const ClockMap c = clock();
   if (c.rate == 1.0) return ns_to_ticks(steady_ns) - ns_to_ticks(c.anchor_ns) + c.anchor_ticks;
   if (steady_ns >= c.anchor_ns)
@@ -402,6 +411,9 @@ void Hardware::start() {
   ppc::g_hooks.mmio_read = [](u32 addr, u32 size) { return g_hw->mmio_read(addr, size); };
   ppc::g_hooks.mmio_write = [](u32 addr, u32 value, u32 size) { g_hw->mmio_write(addr, value, size); };
   ppc::g_hooks.gather_pipe_write = [](const u8* bytes, u32 size) { g_hw->gather_write(bytes, size); };
+  ppc::g_gather_buf = gather_buffer_.data();
+  ppc::g_gather_pos = &gather_count_;
+  ppc::g_gather_flush = [] { g_hw->flush_gather_burst(); };
   ppc::g_hooks.read_timebase = [] { return g_hw->timebase(); };
   ppc::g_hooks.write_timebase = [](u64 v) { g_hw->set_timebase(v); };
   ppc::g_hooks.read_decrementer = [] { return g_hw->decrementer(); };
@@ -427,7 +439,12 @@ void Hardware::stop() {
 #ifdef _WIN32
   timeEndPeriod(1);
 #endif
-  if (g_hw == this) g_hw = nullptr;
+  if (g_hw == this) {
+    ppc::g_gather_buf = nullptr;
+    ppc::g_gather_pos = nullptr;
+    ppc::g_gather_flush = nullptr;
+    g_hw = nullptr;
+  }
 }
 
 u32 Hardware::mmio_read(u32 addr, u32 size) {
@@ -443,6 +460,10 @@ u32 Hardware::mmio_read(u32 addr, u32 size) {
   }
   std::lock_guard lock(mutex_);
   const u32 off = addr - kIoBase;
+  if (const u32 slot = off >> 10; slot < kIoTableSlots) {
+    const Mapping& m = io_table_[slot];
+    if (m.device && off >= m.base && off < m.base + m.size) return m.device->read(off - m.base, size);
+  }
   for (const Mapping& m : mappings_)
     if (off >= m.base && off < m.base + m.size) return m.device->read(off - m.base, size);
   if (os::verbose()) std::fprintf(stderr, "[hw] unmapped read%u %08X\n", size * 8, addr);
@@ -456,6 +477,13 @@ void Hardware::mmio_write(u32 addr, u32 value, u32 size) {
   }
   std::lock_guard lock(mutex_);
   const u32 off = addr - kIoBase;
+  if (const u32 slot = off >> 10; slot < kIoTableSlots) {
+    const Mapping& m = io_table_[slot];
+    if (m.device && off >= m.base && off < m.base + m.size) {
+      m.device->write(off - m.base, value, size);
+      return;
+    }
+  }
   for (const Mapping& m : mappings_) {
     if (off >= m.base && off < m.base + m.size) {
       m.device->write(off - m.base, value, size);
@@ -467,17 +495,21 @@ void Hardware::mmio_write(u32 addr, u32 value, u32 size) {
 
 // The gather pipe is only ever written by the thread running guest code, and
 // its state is only touched from that thread, so it needs no lock.
-void Hardware::gather_write(const u8* bytes, u32 size) {
-  std::memcpy(gather_buffer_.data() + gather_count_, bytes, size);
-  gather_count_ += size;
-  if (gather_count_ < 32) return;
+void Hardware::flush_gather_burst() {
   u8* dst = ram(fifo_wptr_, 32);
   if (dst) std::memcpy(dst, gather_buffer_.data(), 32);
   if (fifo_wptr_ == fifo_end_) fifo_wptr_ = fifo_base_;
   else fifo_wptr_ += 32;
   gather_count_ -= 32;
-  std::memmove(gather_buffer_.data(), gather_buffer_.data() + 32, gather_count_);
+  if (gather_count_) std::memmove(gather_buffer_.data(), gather_buffer_.data() + 32, gather_count_);
   if (on_gather_burst) on_gather_burst();
+}
+
+void Hardware::gather_write(const u8* bytes, u32 size) {
+  std::memcpy(gather_buffer_.data() + gather_count_, bytes, size);
+  gather_count_ += size;
+  if (gather_count_ < 32) return;
+  flush_gather_burst();
 }
 
 }  // namespace hw

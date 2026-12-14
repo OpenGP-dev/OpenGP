@@ -56,6 +56,76 @@ struct Vertex {
 };
 static_assert(sizeof(Vertex) == 120);
 
+// How a draw's vertices are laid out and transformed.
+enum class VertexMode : u8 {
+  Pretransformed = 0,  // Vertex (120 B): transformed on CPU (2D, points/lines, emboss, overlays)
+  Fast = 1,            // FastGpuVertex (24 B): unlit single-matrix 3D, 0-1 regular texgen
+  Full = 2,            // FullGpuVertex (72 B): lit/skinned/multi-tex 3D (up to 4 texgens, 8 lights)
+};
+
+// Compact GPU vertex for unlit single-matrix 3D draws (81%+ of GP 2 vertices).
+struct FastGpuVertex {
+  float pos[3];
+  u32 color0;  // RGBA8 (red in the lowest byte)
+  float tex0[2];
+};
+static_assert(sizeof(FastGpuVertex) == 24);
+
+// Full GPU vertex for lit, normal-mapped, skinned, and multi-tex 3D draws.
+struct FullGpuVertex {
+  float pos[3];
+  float normal[3];
+  u32 color[2];
+  float tex[4][2];
+  u8 mtx[4];   // posmtx, texmtx[0], texmtx[1], texmtx[2]
+  u8 mtx2[4];  // texmtx[3], 0, 0, 0
+};
+static_assert(sizeof(FullGpuVertex) == 72);
+
+// Uniforms for tev_fast.vert (std140, 208 bytes).
+struct FastVertUniforms {
+  float mvp[4][4];
+  float tex_mtx[3][4];
+  float post_mtx[3][4];
+  float mat_color[4];
+  float color_mask[4];
+  u32 flags[4];
+};
+static_assert(sizeof(FastVertUniforms) == 208);
+
+// Per-light data inside LitVertUniforms (std140, 80 bytes).
+struct GpuLight {
+  float color[4];
+  float cosatt[4];
+  float distatt[4];
+  float pos[4];
+  float dir[4];
+};
+static_assert(sizeof(GpuLight) == 80);
+
+// Uniforms for tev_lit.vert slot 0 (std140, 864 bytes).
+struct LitVertUniforms {
+  float proj0[4];
+  float proj1[4];
+  float vp0[4];
+  float vp1[4];
+  u32 counts[4];
+  u32 chan_ctrl[4];
+  float material[2][4];
+  float ambient[2][4];
+  u32 texgen[4][4];
+  GpuLight lights[8];
+};
+static_assert(sizeof(LitVertUniforms) == 864);
+
+// XF matrix palette for tev_lit.vert slot 1 (std140, 2752 bytes).
+struct MatrixPalette {
+  float pos_mtx[68][4];
+  float norm_mtx[36][4];
+  float post_mtx[68][4];
+};
+static_assert(sizeof(MatrixPalette) == 2752);
+
 // Uniforms of the TEV ubershader (std140: every member is 16-byte aligned).
 // Field meanings follow Dolphin's pixel shader constants.
 struct PixelUniforms {
@@ -85,6 +155,9 @@ struct PipelineKey {
   //        13 subtract, 14 subtract alpha, 15 colour write, 16 alpha write
   // depth: bit 17 test, 18-20 function, 21 write
   // bit 22: early depth test (depth is tested and written before the alpha test)
+  // bits 23-24: hardware cull mode (0 none, 1 front, 2 back; always 0 for Pretransformed)
+  // bits 25-26: VertexMode (0 pretransformed, 1 fast GPU, 2 full GPU)
+  // bit 27: simplified TEV fragment shader (<=2 stages, <=1 texgen, no indirect/logic ops)
   //
   // Blend factors use the GX encoding: 0 zero, 1 one, 2 other colour, 3
   // inverse other colour, 4 src alpha, 5 inverse src alpha, 6 dst alpha, 7
@@ -114,6 +187,9 @@ struct DrawState {
 struct DrawCmd {
   u32 state;  // index into Frame::states
   u32 first_index, index_count;
+  VertexMode mode = VertexMode::Pretransformed;
+  u32 vert_uniforms = 0;   // into Frame::fast_vert_uniforms or lit_vert_uniforms
+  u32 matrix_palette = 0;  // into Frame::matrix_palettes (VertexMode::Full only)
 };
 
 // Clears a rectangle of the EFB (after a copy with the clear bit set).
@@ -157,7 +233,8 @@ struct Command {
 // thread is waiting for them).
 class EfbReadback {
  public:
-  EfbReadback(bool depth, bool urgent) : depth(depth), urgent(urgent) {}
+  EfbReadback(bool depth, bool urgent, std::vector<u32> storage = {})
+      : depth(depth), urgent(urgent), pixels(std::move(storage)) {}
   const bool depth, urgent;
   // kEfbWidth * kEfbHeight values (the game's EFB, without the widescreen
   // sides): RGBA8 colours (red in the lowest byte) or 24-bit depths. Filled
@@ -207,8 +284,13 @@ struct UninitAllocator : std::allocator<T> {
 
 struct Frame {
   std::vector<Vertex, UninitAllocator<Vertex>> vertices;
+  std::vector<FastGpuVertex, UninitAllocator<FastGpuVertex>> fast_vertices;
+  std::vector<FullGpuVertex, UninitAllocator<FullGpuVertex>> full_vertices;
   std::vector<u32, UninitAllocator<u32>> indices;
   std::vector<PixelUniforms> uniforms;
+  std::vector<FastVertUniforms> fast_vert_uniforms;
+  std::vector<LitVertUniforms> lit_vert_uniforms;
+  std::vector<MatrixPalette> matrix_palettes;
   std::vector<DrawState> states;
   std::vector<DrawCmd> draws;
   std::vector<ClearCmd> clears;
@@ -228,8 +310,13 @@ struct Frame {
   // Empties the frame for reuse, keeping the buffers' capacity.
   void clear() {
     vertices.clear();
+    fast_vertices.clear();
+    full_vertices.clear();
     indices.clear();
     uniforms.clear();
+    fast_vert_uniforms.clear();
+    lit_vert_uniforms.clear();
+    matrix_palettes.clear();
     states.clear();
     draws.clear();
     clears.clear();
@@ -252,6 +339,13 @@ class FrameOutput {
   virtual ~FrameOutput() = default;
   // Takes a frame; never blocks.
   virtual void submit(std::unique_ptr<Frame> frame) = 0;
+  // Fast lock-free check before wait_for_room(); returning true skips timing
+  // and wait overhead on every 32-byte gather-pipe burst.
+  virtual bool has_room() const { return true; }
+  // Whether the consumer handles GPU-transformed vertices (FastGpuVertex /
+  // FullGpuVertex) and hardware backface culling. False keeps all vertices in
+  // Frame::vertices (used by test_vertex_pipeline).
+  virtual bool supports_gpu_vertices() const { return false; }
   // Blocks while the renderer is too far behind, which paces the game. Called
   // on the game's thread with no lock held.
   virtual void wait_for_room() {}

@@ -229,21 +229,34 @@ constexpr u32 kVolatileGprs = 0x00001FF9;  // r0, r3-r12
 struct RegState {
   std::array<u32, 32> value{};
   u32 known = 0;  // bit n: r<n> holds a known constant
+  u32 ram = 0;    // bit n: r<n> is proven to point into RAM
 
   bool is_known(u32 r) const { return (known >> r) & 1; }
+  bool is_ram(u32 r) const { return (ram >> r) & 1; }
   void set(u32 r, u32 v) {
     value[r] = v;
     known |= 1u << r;
+    if (classify_address(v) == AccessKind::Ram) ram |= 1u << r;
+    else ram &= ~(1u << r);
   }
-  void clobber(u32 mask) { known &= ~mask; }
+  void set_ram(u32 r) {
+    known &= ~(1u << r);
+    ram |= 1u << r;
+  }
+  void clobber(u32 mask) {
+    known &= ~mask;
+    ram &= ~mask;
+  }
 
-  // Meet: keep only constants both states agree on. Returns true if changed.
+  // Meet: keep only constants and RAM provenance both states agree on.
   bool meet(const RegState& o) {
     u32 agree = known & o.known;
     for (u32 r = 0; r < 32; ++r)
       if ((agree >> r & 1) && value[r] != o.value[r]) agree &= ~(1u << r);
-    const bool changed = agree != known;
+    const u32 agree_ram = ram & o.ram;
+    const bool changed = agree != known || agree_ram != ram;
     known = agree;
+    ram = agree_ram;
     return changed;
   }
 };
@@ -273,6 +286,7 @@ void transfer(RegState& s, u32 raw, Op op) {
                                      : static_cast<u32>(f::simm::get(raw)) << 16;
       if (ra == 0) s.set(rd, imm);
       else if (s.is_known(ra)) s.set(rd, s.value[ra] + imm);
+      else if (op == Op::addi && s.is_ram(ra)) s.set_ram(rd);  // ±32 KiB offset stays in RAM
       else s.clobber(1u << rd);
       return;
     }
@@ -294,6 +308,7 @@ void transfer(RegState& s, u32 raw, Op op) {
     case Op::or_: {
       const u32 rs = rd;
       if (s.is_known(rs) && s.is_known(rb)) s.set(ra, s.value[rs] | s.value[rb]);
+      else if (rs == rb && s.is_ram(rs)) s.set_ram(ra);  // mr rA, rS
       else s.clobber(1u << ra);
       return;
     }
@@ -318,7 +333,27 @@ void transfer(RegState& s, u32 raw, Op op) {
     s.clobber(kVolatileGprs);
     return;
   }
-  s.clobber(gekko::gpr_writes(raw, op));
+  const u32 writes = gekko::gpr_writes(raw, op);
+  const gekko::OpInfo& info = gekko::op_info(op);
+  // D-form update loads/stores advance rA by a signed 16-bit (or 12-bit psq)
+  // displacement: preserve both known constants (e.g. GatherPipe base via stwu)
+  // and RAM pointer provenance.
+  const bool d_update =
+      (info.flags & gekko::F_UPD) &&
+      (info.sig == gekko::Sig::D_LOAD || info.sig == gekko::Sig::D_STORE ||
+       info.sig == gekko::Sig::D_FLOAD || info.sig == gekko::Sig::D_FSTORE ||
+       info.sig == gekko::Sig::PSQ_D) &&
+      !(info.sig == gekko::Sig::D_LOAD && rd == ra);
+  const bool ra_known = d_update && s.is_known(ra);
+  const bool ra_ram = d_update && !ra_known && s.is_ram(ra);
+  u32 ra_new = 0;
+  if (ra_known) {
+    const s32 disp = info.sig == gekko::Sig::PSQ_D ? f::psq_d::get(raw) : f::d::get(raw);
+    ra_new = s.value[ra] + static_cast<u32>(disp);
+  }
+  s.clobber(writes);
+  if (ra_known) s.set(ra, ra_new);
+  else if (ra_ram) s.set_ram(ra);
 }
 
 bool is_stack_or_sda(u32 r) { return r == 1 || r == 2 || r == 13; }
@@ -345,7 +380,7 @@ AccessKind classify_access(const RegState& s, u32 raw, Op op) {
       if (info.sig == gekko::Sig::PSQ_D) disp = f::psq_d::get(raw);
       else if (info.sig != gekko::Sig::X_LSWI && info.sig != gekko::Sig::X_STSWI) disp = f::d::get(raw);
       if (base_known) return classify_address(base_value + static_cast<u32>(disp));
-      if (is_stack_or_sda(ra)) return AccessKind::Ram;
+      if (is_stack_or_sda(ra) || (!base_zero && s.is_ram(ra))) return AccessKind::Ram;
       return AccessKind::Checked;
     }
     default: {
@@ -354,9 +389,7 @@ AccessKind classify_access(const RegState& s, u32 raw, Op op) {
       if ((!base_zero && is_stack_or_sda(ra)) || is_stack_or_sda(rb)) return AccessKind::Ram;
       // A known RAM address plus an unknown index (array or jump-table access)
       // stays in RAM: reaching the I/O page would need an index near 0x4C000000.
-      if ((!base_zero && base_known && classify_address(base_value) == AccessKind::Ram) ||
-          (s.is_known(rb) && classify_address(s.value[rb]) == AccessKind::Ram))
-        return AccessKind::Ram;
+      if ((!base_zero && s.is_ram(ra)) || s.is_ram(rb)) return AccessKind::Ram;
       return AccessKind::Checked;
     }
   }
@@ -390,6 +423,7 @@ FunctionAnalysis Program::analyze(const Function& fn) const {
   };
 
   RegState entry;
+  entry.ram = (1u << 1) | (1u << 2) | (1u << 13);
   if (config_->sda_base) entry.set(13, *config_->sda_base);
   if (config_->sda2_base) entry.set(2, *config_->sda2_base);
 

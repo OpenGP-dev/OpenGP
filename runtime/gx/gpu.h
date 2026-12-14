@@ -76,6 +76,8 @@ class Gpu : public Sink {
   Decoder decoder_;
   bool running_ = false;       // guards against re-entry while decoding
   std::vector<u8> pending_;    // FIFO bytes not yet forming a complete command
+  std::size_t pending_pos_ = 0;
+  std::size_t needed_bytes_ = 0;
 
   // CP registers
   u16 cp_ctrl_ = 0x0010;  // linked, reads disabled
