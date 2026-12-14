@@ -405,7 +405,8 @@ in `recomp.toml` and one patched function.
 - Matching functions between the two games by their code (with relocated fields masked, and the
   same size) pairs up 3,367 of them one to one (`tools/crossmatch.py`). That is how most of the
   addresses below were found, and how 2,520 functions and 1,464 objects got GP 2's names from
-  the decomp.
+  the decomp. `tools/alignmatch.py` pairs 440 more by where they are between those; 4,449 of
+  the 7,504 functions have names.
 
 ### What it needed
 

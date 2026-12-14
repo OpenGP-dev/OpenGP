@@ -27,10 +27,10 @@ PPC_FUNC(AmCoin_Init) {
   arcade::on_coin_setup(base, addr::g_amCoinState);
 }
 
-// Start-up (GP 2's GameBoot_Init): reads the settings (g_backupData) from the
-// backup, or sets their defaults (80079048), before the device check.
-PPC_FUNC(fn_8007A5CC) {
-  __imp__fn_8007A5CC(ctx, base);
+// Start-up (as in GP 2): reads the settings (g_backupData) from the backup, or
+// sets their defaults (Backup_LoadFromMemoryOrInit), before the device check.
+PPC_FUNC(GameBoot_Init) {
+  __imp__GameBoot_Init(ctx, base);
   camera_use::on_settings_loaded(base, addr::g_backupData);
   cabinet::on_settings_loaded(base, addr::g_backupData);
 }
