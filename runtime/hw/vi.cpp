@@ -9,10 +9,21 @@ namespace hw {
 
 namespace {
 
+constexpr u32 VI_VTR = 0x00;     // vertical timing: equalisation, active lines
+constexpr u32 VI_HTR0_LO = 0x06;  // half-line width (HLW)
+constexpr u32 VI_VTO_HI = 0x0C;   // odd field: post-blanking; pre-blanking at 0x0E
+constexpr u32 VI_VTE_HI = 0x10;   // even field: post-blanking; pre-blanking at 0x12
 constexpr u32 VI_BEAM_V = 0x2C;
 constexpr u32 VI_BEAM_H = 0x2E;
 constexpr u32 VI_DI0 = 0x30;  // DI0..DI3: 32-bit each at 0x30, 0x34, 0x38, 0x3C
 constexpr u32 VI_FB_LEFT_TOP_HI = 0x1C;
+constexpr u32 VI_CLOCK = 0x6C;  // bit 0: the 54 MHz clock (progressive scan)
+
+// Registers that set the frame's timing.
+constexpr bool is_timing_register(u32 offset) {
+  return offset == VI_VTR || offset == VI_HTR0_LO || (offset >= VI_VTO_HI && offset < VI_VTE_HI + 4) ||
+         offset == VI_CLOCK;
+}
 
 // Fields of the high half of a display interrupt register.
 constexpr u16 DI_INT = 0x8000;   // interrupt status (bit 31)
@@ -44,12 +55,12 @@ u16 ViDevice::read16(u32 offset) {
   const u64 t = hw_.timebase() - origin_;
   switch (offset) {
     case VI_BEAM_V: {
-      const u32 half_line = static_cast<u32>((t / kTicksPerHalfLine) % kHalfLinesPerFrame);
+      const u32 half_line = static_cast<u32>((2 * t / half_line_) % half_lines_);
       return static_cast<u16>(1 + half_line / 2);
     }
     case VI_BEAM_H: {
-      const u64 in_line = t % (2 * kTicksPerHalfLine);
-      return static_cast<u16>(1 + in_line * 858 / (2 * kTicksPerHalfLine));
+      const u64 in_line = 2 * t % (2 * half_line_);
+      return static_cast<u16>(1 + in_line * samples_ / half_line_);
     }
     default: return regs_[(offset / 2) % regs_.size()];
   }
@@ -59,6 +70,7 @@ void ViDevice::write16(u32 offset, u16 value) {
   offset %= regs_.size() * 2;
   if (offset == VI_BEAM_V || offset == VI_BEAM_H) return;  // read-only
   regs_[offset / 2] = value;
+  if (is_timing_register(offset)) update_timing();
   if (offset >= VI_DI0 && offset < VI_DI0 + 16) {
     const int index = static_cast<int>((offset - VI_DI0) / 4);
     if (!(offset & 2)) {  // high half: status, enable, line
@@ -68,15 +80,42 @@ void ViDevice::write16(u32 offset, u16 value) {
   }
 }
 
+void ViDevice::update_timing() {
+  // Each field: three equalisation pulses' worth, two half-lines a line of
+  // active video, and the blanking before and after it.
+  const u32 vtr = regs_[VI_VTR / 2];
+  const u32 equ = vtr & 0xF, acv = (vtr >> 4) & 0x3FF;
+  auto field = [&](u32 hi) { return 3 * equ + 2 * acv + (regs_[hi / 2] & 0x3FF) + (regs_[hi / 2 + 1] & 0x3FF); };
+  u32 half_lines = field(VI_VTO_HI) + field(VI_VTE_HI);
+  u32 samples = regs_[VI_HTR0_LO / 2] & 0x1FF;
+  // A 27 MHz sample is 3 time-base ticks; a 54 MHz one, 1.5.
+  u64 half_line = u64{samples} * ((regs_[VI_CLOCK / 2] & 1) ? 3 : 6);
+  // Until the SDK sets the registers up, and for anything far from NTSC's
+  // frame (half-way through rewriting them), keep 480i's.
+  const u64 frame = half_line * half_lines, ntsc = 2 * kTicksPerFrame;
+  if (frame < ntsc / 2 || frame > ntsc * 2) {
+    half_lines = kHalfLinesPerFrame;
+    samples = 429;
+    half_line = 2 * kTicksPerHalfLine;
+  }
+  if (half_line == half_line_ && half_lines == half_lines_ && samples == samples_) return;
+  half_line_ = half_line;
+  half_lines_ = half_lines;
+  samples_ = samples;
+  for (int i = 0; i < 4; ++i) reschedule(i);
+}
+
 u64 ViDevice::next_interrupt(int index, u64 timebase) const {
   const u16 hi = regs_[(VI_DI0 + 4 * index) / 2];
   const u32 vct = hi & DI_VCT;
-  if (!(hi & DI_MASK) || vct == 0 || vct > kHalfLinesPerFrame / 2) return 0;
-  const u64 target = u64{2 * (vct - 1)} * kTicksPerHalfLine;  // offset within a frame
-  const u64 now = timebase - origin_;
-  u64 when = (now / kTicksPerFrame) * kTicksPerFrame + target;
-  if (when <= now) when += kTicksPerFrame;
-  return origin_ + when;
+  if (!(hi & DI_MASK) || vct == 0 || vct > half_lines_ / 2) return 0;
+  // In half time-base ticks: the line's start within a frame, and now.
+  const u64 frame = half_line_ * half_lines_;
+  const u64 target = u64{2 * (vct - 1)} * half_line_;
+  const u64 now = 2 * (timebase - origin_);
+  u64 when = (now / frame) * frame + target;
+  if (when <= now) when += frame;
+  return origin_ + (when + 1) / 2;
 }
 
 u64 ViDevice::next_retrace_ns(u64 after_ns) {

@@ -4,8 +4,12 @@
 // display interrupts (DI0-DI3, which the SDK uses for retrace), and the
 // external framebuffer (XFB) addresses the display scans out.
 //
-// Timing is fixed NTSC 480i (the Triforce always runs NTSC): 525 lines per
-// frame at 30000/1001 Hz, i.e. 1050 half-lines of 1287 time-base ticks each.
+// Timing comes from the game's VI registers, as in Dolphin: a frame is both
+// fields' half-lines, each HLW samples of the 27 or 54 MHz video clock. The
+// Triforce always runs NTSC, so a frame lasts 1001/30000 s: 480i's 1050
+// half-lines of 1287 time-base ticks (Mario Kart), or progressive scan's
+// 2100 of 643.5 (480p, which some Triforce games run). Until the SDK sets the
+// registers up, it is 480i's.
 //
 // Based on Dolphin's VideoInterface.cpp (Copyright Dolphin Emulator Project,
 // GPL-2.0-or-later).
@@ -35,6 +39,7 @@ class ViDevice : public Device {
   // paused. Thread-safe.
   u64 next_retrace_ns(u64 after_ns);
 
+  // NTSC 480i's timing, which the registers give by default.
   static constexpr u64 kTicksPerHalfLine = 1287;
   static constexpr u32 kHalfLinesPerFrame = 1050;
   static constexpr u64 kTicksPerFrame = kTicksPerHalfLine * kHalfLinesPerFrame;  // 1351350
@@ -47,6 +52,15 @@ class ViDevice : public Device {
   u64 next_interrupt(int index, u64 timebase) const;
   void reschedule(int index);
   void update_interrupts();
+  // Reads the frame's timing from the registers; reschedules the display
+  // interrupts if it changed.
+  void update_timing();
+
+  // Half-line length in half time-base ticks (a 54 MHz sample is 1.5 ticks),
+  // half-lines in a frame (both fields), and samples in a half-line.
+  u64 half_line_ = 2 * kTicksPerHalfLine;
+  u32 half_lines_ = kHalfLinesPerFrame;
+  u32 samples_ = 429;
 
   std::array<u16, 0x80> regs_{};
   u64 origin_ = 0;  // time base at the start of frame 0

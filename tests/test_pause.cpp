@@ -134,6 +134,35 @@ TEST_CASE("retraces on the host's clock") {
   CHECK(vi.next_retrace_ns(steady_ns()) != 0);
 }
 
+TEST_CASE("progressive scan: two fields a frame, each half of it") {
+  Rig rig;
+  hw::Hardware& h = *rig.hw;
+  h.map(0x2000, 0x100, std::make_unique<hw::ViDevice>(h));
+  hw::ViDevice& vi = *h.device<hw::ViDevice>();
+  // 480p as a Triforce game sets it up: 448 active lines, the 54 MHz clock,
+  // and fields of 1050 half-lines; DI1 at line 1 and DI0 at line 526, the
+  // second field's first.
+  vi.write(0x00, 0x1C0C, 2);  // VTR
+  vi.write(0x0C, 0x0026, 2);  // VTO: post- and pre-blanking
+  vi.write(0x0E, 0x0050, 2);
+  vi.write(0x10, 0x0026, 2);  // VTE
+  vi.write(0x12, 0x0050, 2);
+  vi.write(0x06, 0x01AD, 2);  // HTR0: 429 samples a half-line
+  vi.write(0x6C, 0x0001, 2);  // 54 MHz
+  vi.write(0x30, 0x120E, 2);
+  vi.write(0x34, 0x1001, 2);
+  const u64 frame_ns = hw::ViDevice::kTicksPerFrame * 2000 / 81;
+  const auto about = [](u64 a, u64 b) { return (a > b ? a - b : b - a) <= 1; };
+  const u64 now = static_cast<u64>(
+      std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch())
+          .count());
+  const u64 r1 = vi.next_retrace_ns(now);
+  const u64 r2 = vi.next_retrace_ns(r1);
+  const u64 r3 = vi.next_retrace_ns(r2);
+  CHECK(about(r2 - r1, frame_ns / 2));
+  CHECK(about(r3 - r2, frame_ns / 2));
+}
+
 TEST_CASE("the time base can be set while paused") {
   Rig rig;
   hw::Hardware& h = *rig.hw;
