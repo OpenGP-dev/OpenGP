@@ -1,3 +1,8 @@
+## Unreleased
+
+- Hang reports name about 1,000 more of GP 1's functions
+- For contributors: `tools/alignmatch.py` gives GP 1 GP 2's names for functions in the same place whose code differs
+
 ## 1.1.2 (13/12/2026)
 
 Safer sign-in, a fix for Steam on Linux, and clearer hang reports.
