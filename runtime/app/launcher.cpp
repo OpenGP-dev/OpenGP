@@ -276,37 +276,6 @@ std::string first_run_hint(const input::HostInput* in, bool free_play) {
   return text;
 }
 
-// What to save: the settings file's values, except those changed (in the
-// menu, or by resizing the window) since start-up. Command-line options stay
-// out of the file.
-Settings settings_to_save(const Settings& file, const Settings& start, const Settings& now) {
-  Settings s = file;
-#define OPENGP_KEEP_CHANGE(field) \
-  if (now.field != start.field) s.field = now.field
-  OPENGP_KEEP_CHANGE(fullscreen);
-  OPENGP_KEEP_CHANGE(window_width);
-  OPENGP_KEEP_CHANGE(window_height);
-  OPENGP_KEEP_CHANGE(aspect);
-  OPENGP_KEEP_CHANGE(internal_resolution);
-  OPENGP_KEEP_CHANGE(vsync);
-  OPENGP_KEEP_CHANGE(even_pacing);
-  OPENGP_KEEP_CHANGE(graphics_api);
-  OPENGP_KEEP_CHANGE(volume);
-  OPENGP_KEEP_CHANGE(free_play);
-  OPENGP_KEEP_CHANGE(pause_in_menu);
-  OPENGP_KEEP_CHANGE(pause_in_background);
-  OPENGP_KEEP_CHANGE(card);
-  OPENGP_KEEP_CHANGE(first_run_hint);
-  OPENGP_KEEP_CHANGE(camera);
-  OPENGP_KEEP_CHANGE(webcam);
-  OPENGP_KEEP_CHANGE(rich_presence);
-  OPENGP_KEEP_CHANGE(cabinet);
-  OPENGP_KEEP_CHANGE(lan);
-  OPENGP_KEEP_CHANGE(link_port);
-#undef OPENGP_KEEP_CHANGE
-  return s;
-}
-
 // The machine's network, so that the other cabinets hear when this one stops:
 // the process ends with std::_Exit, without destructors.
 triforce::Network* g_network = nullptr;

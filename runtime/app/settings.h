@@ -98,6 +98,11 @@ struct Settings {
 // and is described in `error`, with true returned.
 bool load_settings(const std::string& path, Settings* settings, std::string* error);
 
+// What to save: the settings file's values, except those changed (in the
+// menu, or by resizing the window) since start-up. Command-line options stay
+// out of the file. A setting the menu changes must be listed in it.
+Settings settings_to_save(const Settings& file, const Settings& start, const Settings& now);
+
 // Writes `settings` to `path` (replacing it only once written in full).
 bool save_settings(const std::string& path, const Settings& settings, std::string* error);
 

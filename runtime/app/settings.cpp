@@ -189,6 +189,37 @@ bool load_settings(const std::string& path, Settings* settings, std::string* err
   return true;
 }
 
+Settings settings_to_save(const Settings& file, const Settings& start, const Settings& now) {
+  Settings s = file;
+#define OPENGP_KEEP_CHANGE(field) \
+  if (now.field != start.field) s.field = now.field
+  OPENGP_KEEP_CHANGE(fullscreen);
+  OPENGP_KEEP_CHANGE(window_width);
+  OPENGP_KEEP_CHANGE(window_height);
+  OPENGP_KEEP_CHANGE(aspect);
+  OPENGP_KEEP_CHANGE(internal_resolution);
+  OPENGP_KEEP_CHANGE(vsync);
+  OPENGP_KEEP_CHANGE(even_pacing);
+  OPENGP_KEEP_CHANGE(graphics_api);
+  OPENGP_KEEP_CHANGE(volume);
+  OPENGP_KEEP_CHANGE(free_play);
+  OPENGP_KEEP_CHANGE(pause_in_menu);
+  OPENGP_KEEP_CHANGE(pause_in_background);
+  OPENGP_KEEP_CHANGE(brake_goes_back);
+  OPENGP_KEEP_CHANGE(card);
+  OPENGP_KEEP_CHANGE(first_run_hint);
+  OPENGP_KEEP_CHANGE(camera);
+  OPENGP_KEEP_CHANGE(webcam);
+  OPENGP_KEEP_CHANGE(rich_presence);
+  OPENGP_KEEP_CHANGE(ghost);
+  OPENGP_KEEP_CHANGE(send_times);
+  OPENGP_KEEP_CHANGE(cabinet);
+  OPENGP_KEEP_CHANGE(lan);
+  OPENGP_KEEP_CHANGE(link_port);
+#undef OPENGP_KEEP_CHANGE
+  return s;
+}
+
 bool save_settings(const std::string& path, const Settings& s, std::string* error) {
   std::ostringstream out;
   out << "# OpenGP settings. The menu (Esc) changes them too.\n"

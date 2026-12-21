@@ -61,6 +61,46 @@ TEST_CASE("settings: save and load round trip") {
   CHECK(loaded == s);
 }
 
+TEST_CASE("settings: every setting the menu changes is saved") {
+  const app::Settings start;
+  app::Settings now;
+  now.fullscreen = true;
+  now.window_width = 1600;
+  now.window_height = 900;
+  now.aspect = app::AspectRatio::Wide21x9;
+  now.internal_resolution = 3;
+  now.vsync = false;
+  now.even_pacing = true;
+  now.graphics_api = app::GraphicsApi::Direct3D12;
+  now.volume = 42;
+  now.free_play = true;
+  now.pause_in_menu = false;
+  now.pause_in_background = true;
+  now.brake_goes_back = false;
+  now.card = "Card 2";
+  now.first_run_hint = false;
+  now.camera = app::CameraSource::TestPattern;
+  now.webcam = "Webcam";
+  now.rich_presence = false;
+  now.ghost = app::GhostChoice::Off;
+  now.send_times = false;
+  now.cabinet = 3;
+  now.lan = true;
+  now.link_port = 30000;
+  CHECK(app::settings_to_save(start, start, now) == now);
+}
+
+TEST_CASE("settings: command-line options stay out of the file") {
+  const app::Settings file;
+  app::Settings start;
+  start.fullscreen = true;  // --fullscreen
+  app::Settings now = start;
+  now.send_times = false;  // switched off in the menu
+  const app::Settings saved = app::settings_to_save(file, start, now);
+  CHECK_FALSE(saved.fullscreen);
+  CHECK_FALSE(saved.send_times);
+}
+
 TEST_CASE("settings: the default online server isn't written, so a new version's default applies") {
   const fs::path path = temp_dir("online_default") / "settings.toml";
   app::Settings s;
