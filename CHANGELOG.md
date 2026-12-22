@@ -5,6 +5,7 @@ A welcome page for new players, and beta builds for anyone who wants to help tes
 - The launcher opens with a welcome page on a new install: add your disc images, choose your video settings and sign in to the Internet Ranking. **Settings > Launcher > Welcome page** opens it again ([opengp-launcher#7](https://github.com/OpenGP-dev/opengp-launcher/pull/7))
 - **Settings > Launcher > Beta builds** offers test builds with fixes that need trying on more PCs. It's off unless you turn it on, and turning it off offers the way back to the normal release ([opengp-launcher#13](https://github.com/OpenGP-dev/opengp-launcher/pull/13))
 - The update prompt is clearer about pressing **Update** on each game after OpenGP restarts
+- RecompLauncher: from its next version, your Discord profile shows only OpenGP's status, not RecompLauncher's as well ([#83](https://github.com/OpenGP-dev/OpenGP/pull/83)). Thank you to Xarishark
 - Hang reports name about 1,000 more of GP 1's functions
 - For contributors: `tools/alignmatch.py` gives GP 1 GP 2's names for functions in the same place whose code differs
 
