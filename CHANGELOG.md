@@ -1,5 +1,6 @@
 ## Unreleased
 
+- **Ghost**, **Send Time Attack times** and **Brake goes back** now stay as you set them in the in-game menu. Before, they went back to their old values at the next launch
 - Hang reports name about 1,000 more of GP 1's functions
 - For contributors: `tools/alignmatch.py` gives GP 1 GP 2's names for functions in the same place whose code differs
 
