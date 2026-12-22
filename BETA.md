@@ -4,8 +4,8 @@ A test build, with fixes that need hardware we don't have. They may not work, or
 something else. Say in the fix's issue whether it worked, with your system and the version the
 launcher shows.
 
-With a launcher newer than 1.1.2, turn on **Beta builds** in **Settings > Launcher**. It then
-offers each beta and installs it in place of your OpenGP, with your settings and saves kept. When
+With OpenGP 1.1.3 or newer, turn on **Beta builds** in **Settings > Launcher**. It then offers
+each beta and installs it in place of your OpenGP, with your settings and saves kept. When
 the next normal release is out it offers that instead, and if you turn **Beta builds** off, it
 takes you back to the latest normal release.
 
@@ -31,7 +31,7 @@ linked.
 
 For Intel CPUs before Haswell (2nd and 3rd generation Core and older), Pentiums and Celerons
 before Alder Lake, and older AMD ones. There is nothing to turn on. With **Slow PC mode** off,
-compare the speed of a race with 1.1.2's. The game should do exactly what it did before, linked
+compare the speed of a race with 1.1.3's. The game should do exactly what it did before, linked
 races with other PCs included.
 
 ### Radeon cards of the first GCN generation on Linux ([#81](https://github.com/OpenGP-dev/OpenGP/issues/81))

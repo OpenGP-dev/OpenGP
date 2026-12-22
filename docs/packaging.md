@@ -364,10 +364,9 @@ To make a build for testers:
    folder, so their own OpenGP and its saves stay as they are.
 
 `LAUNCHER_REF` in `package.yml` on `beta` must name a launcher that has the **Beta builds** setting:
-the first release after 1.1.2, or later. A beta brings its own launcher, and one without the
+v1.1.3 or later. A beta brings its own launcher, and one without the
 setting (1.1.2's) only compares versions of three numbers, so it would offer neither the next beta
-nor the next normal release, and testers would be stuck on the build. Until `LAUNCHER_REF` is such
-a launcher, make no beta for testers to install over their OpenGP.
+nor the next normal release, and testers would be stuck on the build.
 
 Leave step 8 of [Releasing](#releasing) out: the launcher finds normal releases in its own
 repository and betas in this one's pre-releases, and offers a beta only to players who have the
