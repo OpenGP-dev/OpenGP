@@ -358,10 +358,18 @@ To make a build for testers:
    version changes, and the number shows in reports which build a tester has.
 2. Tag that commit `v<version>` and push the tag. The workflow makes a draft pre-release with the
    packages. Check it, then publish it, leaving **Set as a pre-release** ticked.
-3. Give testers the release's link in the issue. They unpack it into a new folder, so their own
-   OpenGP and its saves stay as they are.
+3. Tell testers in the issue. With **Beta builds** on in their launcher (**Settings > Launcher**),
+   it offers them the build and installs it in place of their OpenGP. 1.1.2's launcher doesn't have
+   the setting: with that one or an older one, give them the release's link, to unpack into a new
+   folder, so their own OpenGP and its saves stay as they are.
 
-Leave step 8 of [Releasing](#releasing) out: the launcher updates from its own repository's
-release, so players are never offered a beta. The launcher in a beta offers no updates either, not
-even the next normal release, as it only compares versions of three numbers: testers download the
-next one by hand.
+`LAUNCHER_REF` in `package.yml` on `beta` must name a launcher that has the **Beta builds** setting:
+the first release after 1.1.2, or later. A beta brings its own launcher, and one without the
+setting (1.1.2's) only compares versions of three numbers, so it would offer neither the next beta
+nor the next normal release, and testers would be stuck on the build. Until `LAUNCHER_REF` is such
+a launcher, make no beta for testers to install over their OpenGP.
+
+Leave step 8 of [Releasing](#releasing) out: the launcher finds normal releases in its own
+repository and betas in this one's pre-releases, and offers a beta only to players who have the
+setting on. The newest version wins, so testers get the next normal release when it is out, and
+turning the setting off on a beta offers the latest normal release.
