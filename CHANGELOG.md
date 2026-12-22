@@ -4,8 +4,17 @@
 - Linux: OpenGP now runs on AMD's first GCN cards (Radeon HD 7000, R7 240 and others) with Mesa's Vulkan driver, which doesn't claim to conform to Vulkan there and was skipped. Such a GPU is used only when no other works, and the console says it is untested. Thank you to ArnaldoPinto for the report and for finding the cause ([#81](https://github.com/OpenGP-dev/OpenGP/issues/81))
 - Windows: a PC whose only Vulkan driver draws with the processor now uses Direct3D 12 instead
 - Faster on older CPUs without FMA3 (Intel before Haswell, Pentiums and Celerons before Alder Lake, older AMD): the games' multiply-adds no longer go through the C library's slow software routine there. ArnaldoPinto measured it at about 40% of the game's CPU time in races on a Core i3-3210. The results are the same to the bit, so linked races are unaffected ([#20](https://github.com/OpenGP-dev/OpenGP/issues/20), [#80](https://github.com/OpenGP-dev/OpenGP/issues/80))
-- Hang reports name about 1,000 more of GP 1's functions
-- For contributors: `tools/alignmatch.py` gives GP 1 GP 2's names for functions in the same place whose code differs
+
+## 1.1.3 (22/12/2026)
+
+A welcome page for first-time setup and a **Beta builds** setting in the launcher for players who want to help test fixes. No gameplay changes.
+
+- New installs now open on a welcome page where you can add your disc images, choose full screen, resolution and aspect ratio (and the graphics API on Windows), and sign in to the Internet Ranking with Discord if you want. Updating from an earlier version skips it, and you can open it any time in Settings > Launcher > **Welcome page** ([opengp-launcher#7](https://github.com/OpenGP-dev/opengp-launcher/pull/7))
+- Added a **Beta builds** setting in Settings > Launcher (off by default) so the launcher can also offer test builds with fixes that need trying on more PCs. Turning it off again offers a way back to the normal release ([opengp-launcher#13](https://github.com/OpenGP-dev/opengp-launcher/pull/13))
+- The launcher's update prompt now explains more clearly that after OpenGP restarts, you press **Update** on each installed game before playing, which takes a few minutes per game. Updating to 1.1.3 still shows the old prompt, and the new one appears from the next update on ([opengp-launcher#13](https://github.com/OpenGP-dev/opengp-launcher/pull/13))
+- RecompLauncher: OpenGP now tells RecompLauncher that the game shows its own Discord status, so from RecompLauncher's next version Discord will no longer show two statuses at once. Thank you to Xarishark ([#83](https://github.com/OpenGP-dev/OpenGP/pull/83))
+- Hang reports (written when a game stops responding) now name about 1,000 more of GP 1's functions, which makes reported hangs easier to find
+- For contributors: `tools/alignmatch.py` applies GP 2's function names to GP 1 when functions are in the same place but their code differs
 
 ## 1.1.2 (13/12/2026)
 

@@ -3,6 +3,7 @@
   "format": 1,
   "name": "OpenGP",
   "repo": "OpenGP-dev/OpenGP",
+  "handles_discord_presence": true,
   "game": {
     "kind": "iso",
     "label": "Your disc image (.iso or .gcm) of Mario Kart Arcade GP 2, the USA release (GGPE02). A compressed image (.rvz, .gcz, .ciso) must be converted to .iso in Dolphin first.",
