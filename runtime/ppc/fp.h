@@ -169,6 +169,55 @@ inline double ni_div(double a, double b) {
   return r;
 }
 
+// Whether this build's std::fma is always one instruction. x86-64 builds
+// without -mfma (the installer builds the games that way, for any x86-64 CPU)
+// call the C library's fma instead: one instruction when the CPU has FMA3,
+// but a software routine of 12-27 ns when it doesn't. Intel CPUs before
+// Haswell, Pentiums and Celerons before Alder Lake, and older AMD CPUs (before
+// Piledriver, and the Jaguar-based ones) have no FMA3.
+#if defined(__FMA__) || defined(__aarch64__) || defined(_M_ARM64)
+#define PPC_HARDWARE_FMA 1
+#else
+#define PPC_HARDWARE_FMA 0
+// Whether the CPU has FMA3 and the OS saves the AVX registers, so the C
+// library's fma uses the instruction (fp.cpp, set before main). Tests clear
+// it to run soft_fused_madd.
+extern bool g_cpu_fma3;
+#endif
+
+// Whether a * c is exact in double precision: the two significands fit in 53
+// bits together and the product can neither overflow nor be subnormal, or one
+// factor is zero and the other finite. Then a * c + b rounds once, exactly as
+// std::fma(a, c, b) does.
+inline bool exact_product(double a, double c) {
+  const u64 ab = std::bit_cast<u64>(a);
+  const u64 cb = std::bit_cast<u64>(c);
+  const u32 ea = static_cast<u32>(ab >> 52) & 0x7FF;
+  const u32 ec = static_cast<u32>(cb >> 52) & 0x7FF;
+  // Both exponents from -511 to 511: the product is from 2^-1022 up to below
+  // 2^1024, so it is normal and finite.
+  if (ea - 512u < 1023u && ec - 512u < 1023u) {
+    constexpr u64 IMPLICIT = 1ULL << 52;
+    return std::countr_zero(ab | IMPLICIT) + std::countr_zero(cb | IMPLICIT) >= 53;
+  }
+  return ((ab << 1) == 0 && ec != 0x7FF) || ((cb << 1) == 0 && ea != 0x7FF);
+}
+
+// (a * c) + b, rounded once, without an FMA instruction: a product that is
+// exact needs only a multiply and an add. That is the common case for the
+// games' single-precision values (24-bit significands, frC rounded to 25
+// bits), which then cost about 3 ns instead of the C library's 12-27. Not
+// inline (fp.cpp), so that the multiply-adds stay small enough to inline.
+double soft_fused_madd(double a, double c, double b);
+
+// (a * c) + b, rounded once.
+inline double fused_madd(double a, double c, double b) {
+#if !PPC_HARDWARE_FMA
+  if (!g_cpu_fma3) return soft_fused_madd(a, c, b);
+#endif
+  return std::fma(a, c, b);
+}
+
 // (a * c) +/- b. For single precision, frC is rounded to 25 bits and the
 // result is corrected so that it rounds to single only once (see Dolphin's
 // NI_madd_msub for the full derivation).
@@ -176,11 +225,11 @@ template <bool sub, bool single>
 inline double ni_madd_msub(double a, double c, double b) {
   double result;
   if constexpr (!single) {
-    result = std::fma(a, c, sub ? -b : b);
+    result = fused_madd(a, c, sub ? -b : b);
   } else {
     const double c_round = force_25bit(c);
     const double b_sign = sub ? -b : b;
-    result = std::fma(a, c_round, b_sign);
+    result = fused_madd(a, c_round, b_sign);
 
     const u64 result_bits = std::bit_cast<u64>(result);
     constexpr u64 D_MASK = 0x000000001fffffff;
@@ -190,7 +239,7 @@ inline double ni_madd_msub(double a, double c, double b) {
       // (2Sum) to decide the direction a single rounding would have taken.
       const double a_prime = b_sign - result;
       const double b_prime = result + a_prime;
-      const double delta_a = std::fma(a, c_round, a_prime);
+      const double delta_a = fused_madd(a, c_round, a_prime);
       const double delta_b = b_sign - b_prime;
       const double error = delta_a + delta_b;
       if (error != 0.0) {

@@ -233,9 +233,15 @@ Linked cabinets each run the race themselves and exchange only their controls (t
 is a lockstep relayed by the host cabinet), so every cabinet must compute the same guest results
 to the bit, whatever its OS, CPU or compiler. What keeps them the same: the generated code is
 built with `-ffp-contract=off` (no fused multiply-adds the guest didn't ask for), NaNs are chosen
-explicitly as above, guest FMAs use a correctly rounded `fma`, and the host's floating-point
-environment stays at its defaults. A change that breaks this breaks linked races between
-platforms.
+explicitly as above, guest FMAs are correctly rounded, and the host's floating-point environment
+stays at its defaults. A change that breaks this breaks linked races between platforms.
+
+Guest FMAs go through `fp::fused_madd`. It calls `std::fma`, except on an x86-64 CPU without
+FMA3, where the C library's `fma` is a slow software routine (12-27 ns). There
+`fp::soft_fused_madd` does a plain multiply and add when the product is exact in double
+precision, which gives the same result: always for finite single-precision operands, since
+their 24-bit significands times a 25-bit `frC` fit in 53 bits. Other products still take `std::fma`.
+`tests/test_fma.cpp` compares both paths with `std::fma` bit for bit.
 
 ### Interpreter
 

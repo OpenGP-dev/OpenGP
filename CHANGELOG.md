@@ -1,5 +1,6 @@
 ## Unreleased
 
+- Faster on older CPUs without FMA3 (Intel before Haswell, Pentiums and Celerons before Alder Lake, older AMD): the games' multiply-adds no longer go through the C library's slow software routine there. ArnaldoPinto measured it at about 40% of the game's CPU time in races on a Core i3-3210. The results are the same to the bit, so linked races are unaffected ([#20](https://github.com/OpenGP-dev/OpenGP/issues/20), [#80](https://github.com/OpenGP-dev/OpenGP/issues/80))
 - Hang reports name about 1,000 more of GP 1's functions
 - For contributors: `tools/alignmatch.py` gives GP 1 GP 2's names for functions in the same place whose code differs
 
