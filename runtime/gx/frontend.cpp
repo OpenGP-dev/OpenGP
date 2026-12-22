@@ -252,45 +252,51 @@ void Frontend::end_frame(bool present) {
     f.finished_ns = static_cast<u64>(
         std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch())
             .count());
-    ++frames_;
     new_display_frame_ = true;
-    peeks_[0].requested = peeks_[1].requested = false;
-    if (frames_ % 600 == 0) tick_rate().measure();
-    // Evict textures not used for a while.
-    for (auto it = textures_.begin(); it != textures_.end();) {
-      if (it->second.last_used + 120 < frames_) {
-        f.releases.push_back(it->second.handle);
-        it = textures_.erase(it);
-      } else {
-        ++it;
-      }
-    }
-    // Release EFB copies whose memory the game has written over since: a
-    // texture lookup there no longer finds them (bind_texture), so they are
-    // dead. GP 2 makes its shadow light map at a new address each race (64 MB
-    // at 8x). A copy that is merely not sampled for a while stays.
-    if (frames_ % 60 == 0) {
-      for (auto it = copies_.begin(); it != copies_.end();) {
-        const CopiedTexture& c = it->second;
-        bool dead = false;
-        if (!c.xfb && c.last_used + 300 < frames_) {
-          const u32 size = texture_level_size(c.format, c.width, c.height);
-          const u8* mem = read_(context_, it->first, size);
-          dead = !mem || hash_bytes(mem, size) != c.memory_hash;
-        }
-        if (dead) {
-          f.releases.push_back(c.handle);
-          it = copies_.erase(it);
-        } else {
-          ++it;
-        }
-      }
-    }
+    next_frame(f);
   } else {
     f.xfb = 0;
   }
   if (output_) output_->submit(std::move(frame_));
   frame_.reset();
+}
+
+// Counts a displayed frame, and releases into `f` what hasn't been used for a
+// while.
+void Frontend::next_frame(Frame& f) {
+  ++frames_;
+  peeks_[0].requested = peeks_[1].requested = false;
+  if (frames_ % 600 == 0) tick_rate().measure();
+  // Evict textures not used for a while.
+  for (auto it = textures_.begin(); it != textures_.end();) {
+    if (it->second.last_used + 120 < frames_) {
+      f.releases.push_back(it->second.handle);
+      it = textures_.erase(it);
+    } else {
+      ++it;
+    }
+  }
+  // Release EFB copies whose memory the game has written over since: a
+  // texture lookup there no longer finds them (bind_texture), so they are
+  // dead. GP 2 makes its shadow light map at a new address each race (64 MB
+  // at 8x). A copy that is merely not sampled for a while stays.
+  if (frames_ % 60 == 0) {
+    for (auto it = copies_.begin(); it != copies_.end();) {
+      const CopiedTexture& c = it->second;
+      bool dead = false;
+      if (!c.xfb && c.last_used + 300 < frames_) {
+        const u32 size = texture_level_size(c.format, c.width, c.height);
+        const u8* mem = read_(context_, it->first, size);
+        dead = !mem || hash_bytes(mem, size) != c.memory_hash;
+      }
+      if (dead) {
+        f.releases.push_back(c.handle);
+        it = copies_.erase(it);
+      } else {
+        ++it;
+      }
+    }
+  }
 }
 
 // ---- CPU access to the EFB -----------------------------------------------------------------------
@@ -323,7 +329,7 @@ u32 Frontend::efb_read(u32 address, u32 alpha_mode) {
   } else {
     // Read back once per frame, at the first peek, without waiting; peeks
     // see the newest readback that has completed (usually last frame's).
-    if (!peeks.requested) {
+    if (!peeks.requested && !skipping_) {
       peeks.requested = true;
       peeks.pending.push_back(request(false));
     }
@@ -462,7 +468,7 @@ void Frontend::efb_copy(u32 trigger) {
   w = std::min(w, kEfbWidth - x);
   h = std::min(h, kEfbHeight - y);
 
-  if (output_) {
+  if (output_ && !skipping_) {
     Frame& f = frame();
     const u32 dest = (bp_[BP_EFB_ADDR] << 5) & kPhysicalMask;
     // Widescreen: a copy of the whole width copies the wide EFB, and its
@@ -543,13 +549,20 @@ void Frontend::efb_copy(u32 trigger) {
       static u64 last_draw = 0, last_vertices = 0;
       const auto now = std::chrono::steady_clock::now();
       const u64 draw = stats_.draw_ns.load(), vertices = stats_.vertices.load();
-      std::fprintf(stderr, "[frame] %llu: %.2f ms, draws %.2f ms, %llu vertices\n",
+      std::fprintf(stderr, "[frame] %llu: %.2f ms, draws %.2f ms, %llu vertices%s\n",
                    static_cast<unsigned long long>(frames_),
                    std::chrono::duration<double, std::milli>(now - last).count(), (draw - last_draw) * 1e-6,
-                   static_cast<unsigned long long>(vertices - last_vertices));
+                   static_cast<unsigned long long>(vertices - last_vertices), skipping_ ? ", left out" : "");
       last = now, last_draw = draw, last_vertices = vertices;
     }
-    end_frame(true);
+    if (skipping_) {
+      // Only its clears are left, for the next frame, which starts here.
+      next_frame(frame());
+      dumping_ = frames_ == dump_frame_;
+      state_dirty_ = textures_dirty_ = true;
+    } else {
+      end_frame(true);
+    }
   }
 }
 
@@ -891,7 +904,7 @@ u64 Frontend::memory_hash(const u8* data, u32 address, u32 size) {
 // ---- Draws ---------------------------------------------------------------------------------------
 
 void Frontend::draw(u8 primitive, u8 vat, u16 count, std::span<const u8> vertices, const u32* cp) {
-  if (!output_ || count == 0) return;
+  if (!output_ || skipping_ || count == 0) return;
   DrawTimer timer(stats_);
   Frame& f = frame();
 

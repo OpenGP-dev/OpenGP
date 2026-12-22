@@ -694,6 +694,7 @@ void Menu::page_video(MenuModel& m) {
 
   w::row_toggle({"VSync", "Lock the frame rate to your monitor. Stops screen tearing, but may add input delay."}, &s.vsync);
   w::row_toggle({"Frame pacing (experimental)", "Syncs frame times to those of the original cabinet: smoother with FreeSync or G-Sync, but introduces a slight delay."}, &s.even_pacing);
+  w::row_toggle({"Slow PC mode (experimental)", "Keeps the game at full speed on a slow PC by drawing fewer frames. Off while linked to other cabinets."}, &s.slow_pc_mode);
   w::row_text({"Renderer", ""}, m.video_info.c_str());
 
   // Only Windows builds have a choice (Vulkan and Direct3D 12).

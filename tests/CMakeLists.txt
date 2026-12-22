@@ -88,6 +88,11 @@ target_include_directories(test_menu_back PRIVATE ../games/common)
 target_link_libraries(test_menu_back PRIVATE ppc_runtime doctest opengp_warnings)
 add_test(NAME menu_back COMMAND test_menu_back)
 
+add_executable(test_catch_up test_catch_up.cpp)
+target_include_directories(test_catch_up PRIVATE ../games/common)
+target_link_libraries(test_catch_up PRIVATE ppc_runtime doctest opengp_warnings)
+add_test(NAME catch_up COMMAND test_catch_up)
+
 add_executable(test_ghosts test_ghosts.cpp ../games/common/ghosts.cpp)
 target_include_directories(test_ghosts PRIVATE ../games/common)
 target_link_libraries(test_ghosts PRIVATE opengp_settings doctest opengp_warnings)

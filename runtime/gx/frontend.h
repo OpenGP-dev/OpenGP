@@ -51,7 +51,7 @@ class Frontend {
   void set_output(FrameOutput* output) { output_ = output; }
   // Waits while the output is too far behind (see FrameOutput::wait_for_room).
   void wait_for_output() {
-    if (!output_) return;
+    if (!output_ || skipping_) return;
     const auto start = std::chrono::steady_clock::now();
     output_->wait_for_room();
     stats_.wait_ns.fetch_add(static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -74,6 +74,15 @@ class Frontend {
   // The side asked for last, for game code that needs the picture's shape
   // (games/*/patches.cpp).
   static inline std::atomic<u32> g_widescreen_side{0};
+
+  // Leaves video out (Slow PC mode, games/common/catch_up.h): while on, draws
+  // and EFB copies do nothing, so the picture and the textures copied from the
+  // EFB stay as they are, and EFB peeks see the last frame read back. The
+  // registers are kept, clears are done, and a copy to the XFB still ends the
+  // frame; the next one that is drawn takes its number after it. Does nothing
+  // with OPENGP_EFB_SYNC, whose peeks need every frame. Called on the game's
+  // thread, at the start and the end of a frame.
+  void set_skipping(bool on) { skipping_ = on && !efb_sync_; }
 
   // Command stream input (see gx::Decoder). `cp` is the CP register file.
   void bp_write(u8 reg, u32 value);
@@ -103,6 +112,7 @@ class Frontend {
 
   Frame& frame();
   void end_frame(bool present);
+  void next_frame(Frame& f);
 
   void efb_copy(u32 trigger);
   void clear(u32 x, u32 y, u32 width, u32 height);
@@ -137,6 +147,7 @@ class Frontend {
   std::atomic<u32> requested_side_{0};
   u32 side_ = 0;
   bool new_display_frame_ = true;
+  bool skipping_ = false;
   // The latest run of 2D draws that may make up a full-width background, in
   // game pixels (see widen_2d()), and where its vertices start.
   struct Run {

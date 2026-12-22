@@ -376,6 +376,14 @@ window's image first and waits only to submit (`Renderer::redraw(at_ns)`). The g
 take more or less time, but its retraces are evenly spaced, so a display with a variable refresh
 rate shows the frames evenly; it costs half a frame of latency on average.
 
+**Slow PC mode** (`[video] slow_pc_mode`, `games/common/catch_up.h`) hooks the end of the games'
+frames. A frame that ends after its retrace doesn't wait for another, and when the game is more
+than half a frame behind, the next frame's video is left out: the game runs it in full, but the
+front end skips its draws and EFB copies (`Frontend::set_skipping`). Clears are kept for the next
+frame, and the frame still counts, so input scripts and frame numbers stay the same. Never two in
+a row, nor in a scene's first frames, where the games may draw a texture they use for the whole
+scene.
+
 **Widescreen** (`Frontend::set_widescreen`) widens the EFB by the same number of pixels on each
 side (107 for 16:9), with the game's 640 pixels in the middle:
 - The front end maps the game's clip space onto the wide EFB without changing a draw's scale or
