@@ -28,7 +28,7 @@ OpenGP is developed with AI. Most of the code is written by Claude through
 [Claude Code](https://claude.com/claude-code), and those commits end with a
 `Co-Authored-By: Claude` line. Everything is tested on Windows, Linux and macOS on every push.
 
-**TLDR, i check through most commits before committing. i use Claude to commit. so some human commits made by me are also co-authored by Claude.** 
+**TLDR, i check through most commits before committing. i use Claude/T3 to commit. so some human commits made by me are also co-authored by Claude.** 
 
 ## For developers
 
