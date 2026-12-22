@@ -47,9 +47,11 @@ namespace guest {
 using namespace catch_up;
 
 PPC_FUNC(Frame_Begin) {
+  // Off again too, if the last frame was left out and never came to its end:
+  // the picture would stay as it is for good.
+  if (g_skipped || g_skip_next) g_setup.skip_video(g_skip_next);
   g_skipped = g_skip_next;
   g_skip_next = false;
-  if (g_skipped) g_setup.skip_video(true);
   __imp__Frame_Begin(ctx, base);
 }
 
