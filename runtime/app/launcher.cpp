@@ -290,6 +290,7 @@ Settings settings_to_save(const Settings& file, const Settings& start, const Set
   OPENGP_KEEP_CHANGE(internal_resolution);
   OPENGP_KEEP_CHANGE(vsync);
   OPENGP_KEEP_CHANGE(even_pacing);
+  OPENGP_KEEP_CHANGE(slow_pc_mode);
   OPENGP_KEEP_CHANGE(graphics_api);
   OPENGP_KEEP_CHANGE(volume);
   OPENGP_KEEP_CHANGE(free_play);
@@ -685,6 +686,16 @@ int run(const Game& game, int argc, char** argv) {
     game.set_menu_back([] { return brake_goes_back.load() && !machine.network().linked() && machine.controls().brake >= 0.5f; },
                        [] { return machine.controls().gas >= 0.5f; });
   }
+  static std::atomic<bool> slow_pc_mode{settings.slow_pc_mode};
+  if (game.set_catch_up) {
+    CatchUp catch_up;
+    // Linked cabinets keep each other in step.
+    catch_up.on = [] { return slow_pc_mode.load(std::memory_order_relaxed) && !machine.network().linked(); };
+    catch_up.now = [] { return machine.hardware().timebase(); };
+    catch_up.next_retrace = [vi = machine.hardware().device<hw::ViDevice>()](u64 time) { return vi->next_retrace(time); };
+    catch_up.skip_video = [](bool on) { machine.gpu().frontend().set_skipping(on); };
+    game.set_catch_up(catch_up);
+  }
   // The Internet Ranking (online/client.h), for a game whose Ranking Passwords
   // OpenGP hears, while a server is set. It talks to the server only once the
   // player has signed in.
@@ -941,6 +952,7 @@ int run(const Game& game, int argc, char** argv) {
       if (game.set_free_play && settings.free_play != applied.free_play) game.set_free_play(machine.base(), settings.free_play);
       if (settings.card != applied.card) machine.cards().hold(settings.card);
       brake_goes_back = settings.brake_goes_back;
+      slow_pc_mode = settings.slow_pc_mode;
       ghost_choice = settings.ghost;
       if (online_client) online_client->set_sending(settings.send_times);
       machine.gpu().frontend().set_widescreen(widescreen_side(settings.aspect, pw, ph));

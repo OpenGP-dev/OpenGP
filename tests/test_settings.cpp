@@ -43,6 +43,7 @@ TEST_CASE("settings: save and load round trip") {
   s.internal_resolution = 3;
   s.vsync = false;
   s.even_pacing = true;
+  s.slow_pc_mode = true;
   s.graphics_api = app::GraphicsApi::Direct3D12;
   s.volume = 42;
   s.free_play = true;

@@ -354,7 +354,9 @@ With a coin, start and the menus, the game goes from attract mode into a race, a
   frame, so any delay in resuming the game thread after a retrace costs a whole frame. The idle
   loop in `SelectThread` takes interrupts at its back-edge and jumps straight back to the idle
   hook, which then waited again for the next interrupt with the game thread already runnable;
-  races ran at 40-50 fps until the hook took the interrupt itself (`os/threads.cpp`).
+  races ran at 40-50 fps until the hook took the interrupt itself (`os/threads.cpp`). Slow PC mode
+  (`games/common/catch_up.h`) leaves that wait out after a late frame. The other place a frame
+  waits is `HSD_VICopyXFBAsync`: the games have two XFBs, and one is free only after a retrace.
 - **Clock**: the game reads the date from `OSGetTime()` (the time base, which SegaBoot sets), so
   the time base starts at the local time (`os::boot_time_base()`). Among other things, the game
   asks for the card reader to be cleaned when a week (168 hours) has passed since the last

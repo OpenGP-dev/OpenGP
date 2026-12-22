@@ -82,11 +82,16 @@ u64 ViDevice::next_interrupt(int index, u64 timebase) const {
 u64 ViDevice::next_retrace_ns(u64 after_ns) {
   std::lock_guard lock(hw_.mutex());
   if (hw_.paused()) return 0;
-  const u64 timebase = hw_.timebase_at(after_ns);
+  const u64 next = next_retrace(hw_.timebase_at(after_ns));
+  return next ? hw_.steady_ns_at(next) : 0;
+}
+
+u64 ViDevice::next_retrace(u64 timebase) {
+  std::lock_guard lock(hw_.mutex());
   u64 next = 0;
   for (int index = 0; index < 2; ++index)
     if (const u64 when = next_interrupt(index, timebase); when && (!next || when < next)) next = when;
-  return next ? hw_.steady_ns_at(next) : 0;
+  return next;
 }
 
 void ViDevice::reschedule(int index) {

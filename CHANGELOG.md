@@ -1,5 +1,6 @@
 ## Unreleased
 
+- **Slow PC mode** (menu, Video tab; experimental, off by default): on a PC too slow to draw every frame, the game keeps its speed, or gets nearer to it, by drawing fewer of them, instead of dropping to half speed. Off while linked. Thank you to ArnaldoPinto for the report and the approach ([#80](https://github.com/OpenGP-dev/OpenGP/issues/80))
 - Hang reports name about 1,000 more of GP 1's functions
 - For contributors: `tools/alignmatch.py` gives GP 1 GP 2's names for functions in the same place whose code differs
 

@@ -116,6 +116,27 @@ class Test {
 
   u64 vertices() const { return vertices_; }
 
+  // A game frame: draws, a depth peek, a copy to a texture and one to the XFB,
+  // each with a clear; its video left out or not (Slow PC mode).
+  void whole_frame(bool left_out) {
+    frontend_.set_skipping(left_out);
+    random_xf();
+    bp(BP_GENMODE, 0);
+    for (u32 d = 0; d < 20; ++d) random_draw();
+    frontend_.efb_read(0x00400000, 0);
+    bp(BP_EFB_TL, 0);
+    bp(BP_EFB_WH, 255u | (255u << 10));
+    bp(BP_EFB_ADDR, 0x00E00000 >> 5);
+    bp(BP_TRIGGER_EFB_COPY, 1u << 11);
+    bp(BP_EFB_WH, 639u | (479u << 10));
+    bp(BP_COPY_Y_SCALE, 256);
+    bp(BP_EFB_ADDR, 0x00F00000 >> 5);
+    bp(BP_TRIGGER_EFB_COPY, 1u << 14 | 1u << 11);
+    frontend_.set_skipping(false);
+  }
+  const Output& output() const { return output_; }
+  const Frontend& frontend() const { return frontend_; }
+
   // The benchmark's workload: what the busiest courses draw most (81% of
   // Arena Stadium's vertices): indexed float positions, an RGBA8 colour and
   // a float texture coordinate, unlit, one texture coordinate generator with
@@ -402,6 +423,35 @@ TEST_CASE("the vertex pipeline's output does not change") {
 }
 
 // Not run by default: test_vertex_pipeline -tc=benchmark --no-skip
+TEST_CASE("a frame whose video is left out leaves only its clears, to the next one") {
+  Test test(2026);
+  test.whole_frame(false);
+  test.whole_frame(true);
+  test.whole_frame(false);
+  CHECK(test.frontend().frames() == 3);
+  const auto& frames = test.output().frames;
+  REQUIRE(frames.size() == 2);
+  const Frame &first = *frames[0], &next = *frames[1];
+  CHECK(first.number == 0);
+  CHECK(next.number == 2);
+  CHECK(!first.draws.empty());
+  CHECK(!next.draws.empty());
+  CHECK(first.clears.size() == 2);
+  CHECK(next.clears.size() == 4);
+  REQUIRE(next.commands.size() > 2);
+  CHECK(next.commands[0].type == Command::Type::Clear);
+  CHECK(next.commands[1].type == Command::Type::Clear);
+  CHECK(next.commands[2].type != Command::Type::Clear);
+  for (const Frame* f : {&first, &next}) {
+    CHECK(f->copies.size() == 2);
+    CHECK(f->readbacks.size() == 1);
+    CHECK(f->xfb != 0);
+  }
+  // The same textures and frame buffer as before.
+  CHECK(next.copies[0].dest == first.copies[0].dest);
+  CHECK(next.xfb == first.xfb);
+}
+
 TEST_CASE("benchmark" * doctest::skip()) {
   Test t(7);
   std::printf("%.1f ns per vertex\n", t.benchmark(4000, 30));

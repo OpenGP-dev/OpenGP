@@ -38,6 +38,16 @@ struct GhostSetup {
   std::function<void(const std::string& message)> notify;  // a notice over the game, from the game's thread
 };
 
+// Slow PC mode (games/common/catch_up.h): whether it is on, the machine's
+// clock and retraces (in time-base ticks), and leaving video out. Called on
+// the game's thread.
+struct CatchUp {
+  std::function<bool()> on;
+  std::function<u64()> now;
+  std::function<u64(u64 time)> next_retrace;  // the first after `time`, or 0
+  std::function<void(bool on)> skip_video;
+};
+
 struct Game {
   const char* id = "";     // disc ID, e.g. "GGPE02"
   const char* title = "";  // e.g. "Mario Kart Arcade GP 2"
@@ -69,6 +79,8 @@ struct Game {
   // Going back through the game's menus: `back` says whether the player wants
   // to go back now, `decide` whether they are pressing the games' "Decide".
   std::function<void(std::function<bool()> back, std::function<bool()> decide)> set_menu_back;
+  // Slow PC mode, before the game runs.
+  std::function<void(const CatchUp&)> set_catch_up;
   // The Internet Ranking: the game's rankings on the server ("gp2"; "" if its
   // Ranking Passwords aren't heard), its courses' names by their number
   // there, and who hears the passwords the game shows after Time Attack runs
