@@ -1,10 +1,10 @@
 name: CI
 
-# Builds and tests every push to main and every pull request, and checks that
-# no game data is committed.
+# Builds and tests every push to main and beta and every pull request, and
+# checks that no game data is committed.
 on:
   push:
-    branches: [main]
+    branches: [main, beta]
   pull_request:
   workflow_dispatch:
 

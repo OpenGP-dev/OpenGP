@@ -336,3 +336,32 @@ Some settings must change together:
 
 An internal release is tagged like any other, but its draft release is left unpublished, or
 deleted.
+
+## Beta builds
+
+The `beta` branch is `main` plus fixes that need someone else's hardware to check, such as a
+particular wheel, graphics card or CPU. `BETA.md`, which is only on that branch, lists them and
+is the notes of each beta build.
+
+- **Adding a fix:** make it on its own branch from `main`, as any other. Merge that branch into
+  `beta`, and add a line to `BETA.md` with its issue and what to test.
+- **When a tester confirms it:** open a pull request from the fix's own branch into `main`, and
+  take its line out of `BETA.md`. If it doesn't work, fix it on its branch and merge that again,
+  or revert the merge on `beta`.
+- **Never merge `beta` into `main`:** that would bring every unconfirmed fix with it. Merge `main`
+  into `beta` after each release, and when a fix needs it.
+
+To make a build for testers:
+
+1. On `beta`, set the version in `CMakeLists.txt` to the last release's with a fourth number,
+   counting up from 1: `1.1.2.1`, then `1.1.2.2`. The installer rebuilds the games only when the
+   version changes, and the number shows in reports which build a tester has.
+2. Tag that commit `v<version>` and push the tag. The workflow makes a draft pre-release with the
+   packages. Check it, then publish it, leaving **Set as a pre-release** ticked.
+3. Give testers the release's link in the issue. They unpack it into a new folder, so their own
+   OpenGP and its saves stay as they are.
+
+Leave step 8 of [Releasing](#releasing) out: the launcher updates from its own repository's
+release, so players are never offered a beta. The launcher in a beta offers no updates either, not
+even the next normal release, as it only compares versions of three numbers: testers download the
+next one by hand.
