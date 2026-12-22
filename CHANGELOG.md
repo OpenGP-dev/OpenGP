@@ -1,5 +1,7 @@
 ## Unreleased
 
+- Linux: OpenGP now runs on AMD's first GCN cards (Radeon HD 7000, R7 240 and others) with Mesa's Vulkan driver, which doesn't claim to conform to Vulkan there and was skipped. Such a GPU is used only when no other works, and the console says it is untested. Thank you to ArnaldoPinto for the report and for finding the cause ([#81](https://github.com/OpenGP-dev/OpenGP/issues/81))
+- Windows: a PC whose only Vulkan driver draws with the processor now uses Direct3D 12 instead
 - Hang reports name about 1,000 more of GP 1's functions
 - For contributors: `tools/alignmatch.py` gives GP 1 GP 2's names for functions in the same place whose code differs
 

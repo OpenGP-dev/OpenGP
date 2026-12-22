@@ -175,6 +175,55 @@ class GpuWarnings {
   std::string text_;
 };
 
+// Which GPUs an attempt to create a device may use. SDL ranks a real GPU
+// above software rendering, but skips the ones whose Vulkan driver doesn't
+// claim to conform to Vulkan (Mesa's, for AMD's first GCN cards).
+enum class Accept {
+  kHardware,       // no software Vulkan
+  kNonconformant,  // the same, and GPUs without a conformant Vulkan driver
+  kAny,            // as SDL chooses: software Vulkan too
+};
+
+// While it exists, SDL's Vulkan backend takes GPUs whose driver isn't
+// conformant. Only our copy of SDL knows this hint (cmake/patch_sdl3.cmake).
+class AllowNonconformant {
+ public:
+  explicit AllowNonconformant(bool on) : on_(on) {
+    if (on_) SDL_SetHint(kHint, "1");
+  }
+  ~AllowNonconformant() {
+    if (on_) SDL_ResetHint(kHint);
+  }
+  AllowNonconformant(const AllowNonconformant&) = delete;
+  AllowNonconformant& operator=(const AllowNonconformant&) = delete;
+
+ private:
+  static constexpr const char* kHint = "OPENGP_VULKAN_ALLOW_NONCONFORMANT";
+  bool on_;
+};
+
+SDL_GPUDevice* create_gpu_device(const Backend& backend, bool debug, Accept accept) {
+  SDL_PropertiesID props = SDL_CreateProperties();
+  SDL_SetStringProperty(props, SDL_PROP_GPU_DEVICE_CREATE_NAME_STRING, backend.name);
+  SDL_SetBooleanProperty(props, SDL_PROP_GPU_DEVICE_CREATE_DEBUGMODE_BOOLEAN, debug);
+  SDL_SetBooleanProperty(props, SDL_PROP_GPU_DEVICE_CREATE_SHADERS_SPIRV_BOOLEAN,
+                         (kShaderFormats & SDL_GPU_SHADERFORMAT_SPIRV) != 0);
+  SDL_SetBooleanProperty(props, SDL_PROP_GPU_DEVICE_CREATE_SHADERS_MSL_BOOLEAN,
+                         (kShaderFormats & SDL_GPU_SHADERFORMAT_MSL) != 0);
+  SDL_SetBooleanProperty(props, SDL_PROP_GPU_DEVICE_CREATE_SHADERS_DXBC_BOOLEAN,
+                         (kShaderFormats & SDL_GPU_SHADERFORMAT_DXBC) != 0);
+  // The shaders use no storage buffers or textures, so Direct3D 12's
+  // resource binding tier 1 is enough: Intel Haswell and Broadwell have
+  // only that.
+  SDL_SetBooleanProperty(props, SDL_PROP_GPU_DEVICE_CREATE_D3D12_ALLOW_FEWER_RESOURCE_SLOTS_BOOLEAN, true);
+  SDL_SetBooleanProperty(props, SDL_PROP_GPU_DEVICE_CREATE_VULKAN_REQUIRE_HARDWARE_ACCELERATION_BOOLEAN,
+                         accept != Accept::kAny);
+  const AllowNonconformant allow(accept == Accept::kNonconformant);
+  SDL_GPUDevice* device = SDL_CreateGPUDeviceWithProperties(props);
+  SDL_DestroyProperties(props);
+  return device;
+}
+
 }  // namespace
 
 // ---- FrameQueue ------------------------------------------------------------------------------
@@ -293,34 +342,21 @@ bool Renderer::create_device(SDL_Window* window, bool debug, const char* preferr
   // overrides the name), and the device says which one it takes.
   const char* forced = std::getenv("OPENGP_GPU_DRIVER");
   if (forced && !*forced) forced = nullptr;
-  std::vector<const Backend*> order;
+  struct Candidate {
+    const Backend* backend;
+    std::string why;          // why it can't be used
+    bool had_device = false;  // it gave a device, which couldn't draw in the window
+  };
+  std::vector<Candidate> order;
   for (const Backend& backend : kBackends)
-    if (preferred && SDL_strcasecmp(preferred, backend.name) == 0) order.push_back(&backend);
+    if (preferred && SDL_strcasecmp(preferred, backend.name) == 0) order.push_back({&backend, {}});
   for (const Backend& backend : kBackends)
-    if (order.empty() || order.front() != &backend) order.push_back(&backend);
-  std::string tried, reasons;
-  GpuWarnings warnings;
-  for (const Backend* b : order) {
-    const Backend& backend = *b;
-    if (forced && SDL_strcasecmp(forced, backend.name) != 0) continue;
-    tried += tried.empty() ? "" : " or ";
-    tried += backend.title;
-    SDL_PropertiesID props = SDL_CreateProperties();
-    SDL_SetStringProperty(props, SDL_PROP_GPU_DEVICE_CREATE_NAME_STRING, backend.name);
-    SDL_SetBooleanProperty(props, SDL_PROP_GPU_DEVICE_CREATE_DEBUGMODE_BOOLEAN, debug);
-    SDL_SetBooleanProperty(props, SDL_PROP_GPU_DEVICE_CREATE_SHADERS_SPIRV_BOOLEAN,
-                           (kShaderFormats & SDL_GPU_SHADERFORMAT_SPIRV) != 0);
-    SDL_SetBooleanProperty(props, SDL_PROP_GPU_DEVICE_CREATE_SHADERS_MSL_BOOLEAN,
-                           (kShaderFormats & SDL_GPU_SHADERFORMAT_MSL) != 0);
-    SDL_SetBooleanProperty(props, SDL_PROP_GPU_DEVICE_CREATE_SHADERS_DXBC_BOOLEAN,
-                           (kShaderFormats & SDL_GPU_SHADERFORMAT_DXBC) != 0);
-    // The shaders use no storage buffers or textures, so Direct3D 12's
-    // resource binding tier 1 is enough: Intel Haswell and Broadwell have
-    // only that.
-    SDL_SetBooleanProperty(props, SDL_PROP_GPU_DEVICE_CREATE_D3D12_ALLOW_FEWER_RESOURCE_SLOTS_BOOLEAN, true);
-    device_ = SDL_CreateGPUDeviceWithProperties(props);
-    SDL_DestroyProperties(props);
+    if (order.empty() || order.front().backend != &backend) order.push_back({&backend, {}});
+  if (forced) std::erase_if(order, [&](const Candidate& c) { return SDL_strcasecmp(forced, c.backend->name) != 0; });
 
+  GpuWarnings warnings;
+  auto attempt = [&](Candidate& c, Accept accept) {
+    device_ = create_gpu_device(*c.backend, debug, accept);
     std::string why = warnings.take();
     if (device_) {
       const SDL_GPUShaderFormat formats = SDL_GetGPUShaderFormats(device_) & kShaderFormats;
@@ -331,23 +367,49 @@ bool Renderer::create_device(SDL_Window* window, bool debug, const char* preferr
       why = std::string("could not use the window: ") + SDL_GetError();
       SDL_DestroyGPUDevice(device_);
       device_ = nullptr;
+      if (!c.had_device) c.why.clear();
+      c.had_device = true;
     } else if (why.empty()) {
       // Nothing logged and SDL's "unsupported" error: SDL found no driver.
       why = std::strstr(SDL_GetError(), "unsupported") ? "no driver found" : SDL_GetError();
     }
-    reasons += std::string(reasons.empty() ? "" : ". ") + backend.title + ": " + why;
-  }
-  if (forced) {
-    if (tried.empty()) {
-      *error = std::string("OPENGP_GPU_DRIVER is \"") + forced + "\"; this build has ";
-      for (const Backend& backend : kBackends)
-        *error += std::string(&backend == kBackends ? "" : ", ") + backend.name;
-    } else {
-      *error = std::string("could not create a GPU device with OPENGP_GPU_DRIVER=") + forced + ". " + reasons;
+    // One reason for each backend: the first, or the window's, which says more.
+    if (c.why.empty()) c.why = std::move(why);
+    return false;
+  };
+
+  for (Candidate& c : order)
+    if (attempt(c, Accept::kHardware)) return true;
+  // No GPU the usual way. Before Vulkan drawn by the CPU (Mesa's llvmpipe,
+  // which most Linux systems have), a GPU whose driver isn't conformant.
+  for (Candidate& c : order) {
+    if (std::strcmp(c.backend->name, "vulkan") != 0) continue;
+    if (attempt(c, Accept::kNonconformant)) {
+      const SDL_PropertiesID device = SDL_GetGPUDeviceProperties(device_);
+      std::fprintf(stderr,
+                   "[video] %s (%s %s): this graphics driver doesn't claim to conform to Vulkan. OpenGP is untested "
+                   "with it, and the picture may have errors.\n",
+                   SDL_GetStringProperty(device, SDL_PROP_GPU_DEVICE_NAME_STRING, "Unknown GPU"),
+                   SDL_GetStringProperty(device, SDL_PROP_GPU_DEVICE_DRIVER_NAME_STRING, "unknown driver"),
+                   SDL_GetStringProperty(device, SDL_PROP_GPU_DEVICE_DRIVER_INFO_STRING, ""));
+      return true;
     }
+    if (attempt(c, Accept::kAny)) return true;
+  }
+
+  if (forced && order.empty()) {
+    *error = std::string("OPENGP_GPU_DRIVER is \"") + forced + "\"; this build has ";
+    for (const Backend& backend : kBackends)
+      *error += std::string(&backend == kBackends ? "" : ", ") + backend.name;
     return false;
   }
-  *error = "could not create a GPU device (" + tried + " is required). " + reasons;
+  std::string tried, reasons;
+  for (const Candidate& c : order) {
+    tried += std::string(tried.empty() ? "" : " or ") + c.backend->title;
+    reasons += std::string(reasons.empty() ? "" : ". ") + c.backend->title + ": " + c.why;
+  }
+  *error = forced ? std::string("could not create a GPU device with OPENGP_GPU_DRIVER=") + forced + ". " + reasons
+                  : "could not create a GPU device (" + tried + " is required). " + reasons;
   return false;
 }
 
