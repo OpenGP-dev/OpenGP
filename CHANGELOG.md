@@ -1,3 +1,7 @@
+## Unreleased
+
+- Heavy GP 1 and GP 2 scenes now hold ~60 FPS on slower CPUs: the GPU command processor and GX front end run on a worker thread alongside the game's CPU, and common unlit/lit vertex layouts use fused transform paths that output bit-identical vertices and indices
+
 ## 1.1.3 (22/12/2026)
 
 A welcome page for first-time setup and a **Beta builds** setting in the launcher for players who want to help test fixes. No gameplay changes.

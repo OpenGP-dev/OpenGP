@@ -28,7 +28,31 @@ namespace gx {
 
 namespace {
 
+u16 be16(const u8* p) { return static_cast<u16>((p[0] << 8) | p[1]); }
 u32 be32(const u8* p) { return (u32{p[0]} << 24) | (u32{p[1]} << 16) | (u32{p[2]} << 8) | p[3]; }
+
+struct FVec3 {
+  float x, y, z;
+  FVec3 operator+(const FVec3& o) const { return {x + o.x, y + o.y, z + o.z}; }
+  FVec3 operator-(const FVec3& o) const { return {x - o.x, y - o.y, z - o.z}; }
+  FVec3 operator*(float s) const { return {x * s, y * s, z * s}; }
+  float dot(const FVec3& o) const { return x * o.x + y * o.y + z * o.z; }
+  float length_sq() const { return dot(*this); }
+  FVec3 normalized() const {
+    const float len = std::sqrt(length_sq());
+    return len != 0.0f ? FVec3{x / len, y / len, z / len} : *this;
+  }
+  bool is_zero() const { return x == 0.0f && y == 0.0f && z == 0.0f; }
+};
+inline float f_safe_divide(float n, float d) { return d == 0.0f ? (n > 0.0f ? 1.0f : 0.0f) : n / d; }
+inline u8 f_modulate(u8 material, float light) {
+  const int l = std::clamp(static_cast<int>(light), 0, 255);
+  return static_cast<u8>((material * (l + (l >> 7))) >> 8);
+}
+inline FVec3 f_mul33(const float* nm, const FVec3& v) {
+  return {nm[0] * v.x + nm[1] * v.y + nm[2] * v.z, nm[3] * v.x + nm[4] * v.y + nm[5] * v.z,
+          nm[6] * v.x + nm[7] * v.y + nm[8] * v.z};
+}
 
 // Physical addresses the GPU takes from the game (textures, TLUTs, preloads,
 // EFB copies): MEM1 is up to 64 MiB (48 for GP 2, 24 for GP), as for the
@@ -923,16 +947,432 @@ void Frontend::draw(u8 primitive, u8 vat, u16 count, std::span<const u8> vertice
   xf_.prepare();
   loader_.begin(mia, mib, input_);
   xf_.begin(t);
-  for (u32 i = 0; i < count; ++i) {
-    loader_.load(vertices.data() + std::size_t{i} * stride, input_);
-    xf_.transform(input_, t);
-    Vertex& v = f.vertices[base + i];
-    vp.apply(t.clip, v.pos);
-    v.color[0] = t.color[0];
-    v.color[1] = t.color[1];
-    std::memcpy(v.tex, t.tex, sizeof(v.tex));
-    std::memcpy(clip_[i].data(), t.clip, sizeof(t.clip));
-    skip_[i] = input_.skip;
+  if (xf_.fast_unlit_tex1()) {
+    const u32 load_mode = loader_.fast_common_layout();
+    static constexpr float kDefaultTex[8][3] = {{0, 0, 1}, {0, 0, 1}, {0, 0, 1}, {0, 0, 1},
+                                                 {0, 0, 1}, {0, 0, 1}, {0, 0, 1}, {0, 0, 1}};
+    if (load_mode != 0) {
+      // Fused loader + transform: the loader's fast layout has no matrix
+      // indices, so every vertex of the draw uses the same position and
+      // texture matrix rows. Hoist the matrices, projection, post matrix and
+      // material colours out of the per-vertex loop.
+      const u8* const ram = loader_.fast_ram_ptr();
+      const u32 ram_size = loader_.fast_ram_size_v();
+      const u32 pos_base = loader_.fast_pos_base(), pos_stride = loader_.fast_pos_stride();
+      const u32 col_base = loader_.fast_color_base(), col_stride = loader_.fast_color_stride();
+      const u32 tex_base = loader_.fast_tex_base(), tex_stride = loader_.fast_tex_stride();
+      const float* const m = xf_.fast_matrix_row(loader_.fast_default_posmtx());
+      const float* const tm = xf_.fast_matrix_row(loader_.fast_default_texmtx(0));
+      const float* const pp = xf_.fast_proj();
+      const float* const post = xf_.fast_post_row();
+      const bool src_pos = xf_.fast_src_pos(), dual = xf_.fast_dual_tex(), post_norm = xf_.fast_post_normalize();
+      const u32 ncolors = std::min(xf_.fast_num_colors(), 2u);
+      const bool c0_from = xf_.fast_color_from_vertex(0), a0_from = xf_.fast_alpha_from_vertex(0);
+      const bool c1_from = xf_.fast_color_from_vertex(1), a1_from = xf_.fast_alpha_from_vertex(1);
+      const u32 mat0 = xf_.fast_material_packed(0), mat1 = xf_.fast_material_packed(1);
+      const float m0 = m[0], m1 = m[1], m2 = m[2], m3 = m[3], m4 = m[4], m5 = m[5], m6 = m[6], m7 = m[7],
+                  m8 = m[8], m9 = m[9], m10 = m[10], m11 = m[11];
+      const float t0 = tm[0], t1 = tm[1], t2 = tm[2], t3 = tm[3], t4 = tm[4], t5 = tm[5], t6 = tm[6], t7 = tm[7];
+      const float p0 = pp[0], p1 = pp[1], p2 = pp[2], p3 = pp[3], p4 = pp[4], p5 = pp[5];
+      const float q0 = post[0], q1 = post[1], q2 = post[2], q3 = post[3], q4 = post[4], q5 = post[5], q6 = post[6],
+                  q7 = post[7], q8 = post[8], q9 = post[9], q10 = post[10], q11 = post[11];
+      const float wd = vp.wd, ht = vp.ht, zrange = vp.zrange, farz = vp.farz, vx0 = vp.x0, vy0 = vp.y0;
+      const float xs = 2.0f / vp.efb_width, ys = 2.0f / kEfbHeight, zs = 1.0f / 16777216.0f;
+      const bool need_col0 = c0_from || a0_from;
+      const bool need_col1 = ncolors >= 2 && (c1_from || a1_from);
+      const bool need_col = need_col0 || need_col1;
+      auto run_fused = [&](auto cm) __attribute__((always_inline)) {
+        constexpr int CM = decltype(cm)::value;
+        constexpr bool HT = true;
+        for (u32 i = 0; i < count; ++i) {
+          const u8* src = vertices.data() + std::size_t{i} * stride;
+          // Position: INDEX16 into the float3 array.
+          const u16 pi = be16(src);
+          src += 2;
+          bool skip = pi == 0xFFFF;
+          const u32 pa = (pos_base + u32{pi} * pos_stride) & 0x1FFFFFFF;
+          float x = 0.0f, y = 0.0f, z = 0.0f;
+          if (u64{pa} + 12 <= ram_size) {
+            const u8* p = ram + pa;
+            x = std::bit_cast<float>(be32(p));
+            y = std::bit_cast<float>(be32(p + 4));
+            z = std::bit_cast<float>(be32(p + 8));
+          } else {
+            skip = true;
+          }
+          // Colour 0: absent (white), direct RGBA8, or INDEX16 RGBA8.
+          u32 vcol0 = 0xFFFFFFFFu;
+          if constexpr (CM == 2) {
+            if (need_col) std::memcpy(&vcol0, src, 4);
+            src += 4;
+          } else if constexpr (CM == 3) {
+            const u16 ci = be16(src);
+            src += 2;
+            if (need_col) {
+              const u32 ca = (col_base + u32{ci} * col_stride) & 0x1FFFFFFF;
+              if (u64{ca} + 4 <= ram_size) std::memcpy(&vcol0, ram + ca, 4);
+            }
+          }
+          // Texture coordinate 0 (INDEX16 float2).
+          float tu = 0.0f, tv = 0.0f;
+          if constexpr (HT) {
+            const u16 ti = be16(src);
+            src += 2;
+            if (!src_pos) {
+              const u32 ta = (tex_base + u32{ti} * tex_stride) & 0x1FFFFFFF;
+              if (u64{ta} + 8 <= ram_size) {
+                const u8* p = ram + ta;
+                tu = std::bit_cast<float>(be32(p));
+                tv = std::bit_cast<float>(be32(p + 4));
+              }
+            }
+          }
+          const float vx = m0 * x + m1 * y + m2 * z + m3;
+          const float vy = m4 * x + m5 * y + m6 * z + m7;
+          const float vz = m8 * x + m9 * y + m10 * z + m11;
+          const float c0 = p0 * vx + p1 * vz;
+          const float c1 = p2 * vy + p3 * vz;
+          const float c2 = (p4 * vz + p5) * (1.0f - 1e-7f);
+          const float c3 = -vz;
+          u32 col0 = ncolors >= 1 ? mat0 : 0u;
+          if (ncolors >= 1) {
+            if (c0_from) col0 = (col0 & 0xFF000000u) | (vcol0 & 0x00FFFFFFu);
+            if (a0_from) col0 = (col0 & 0x00FFFFFFu) | (vcol0 & 0xFF000000u);
+          }
+          u32 col1 = ncolors >= 2 ? mat1 : 0u;
+          if (ncolors >= 2) {
+            if (c1_from) col1 = (col1 & 0xFF000000u) | 0x00FFFFFFu;
+            if (a1_from) col1 = (col1 & 0x00FFFFFFu) | 0xFF000000u;
+          }
+          float sx = src_pos ? x : tu, sy = src_pos ? y : tv;
+          if (std::isnan(sx)) sx = 1.0f;
+          if (std::isnan(sy)) sy = 1.0f;
+          float dx = t0 * sx + t1 * sy + t2 + t3;
+          float dy = t4 * sx + t5 * sy + t6 + t7;
+          float dz = 1.0f;
+          if (dual) {
+            if (post_norm) {
+              const float len = std::sqrt(dx * dx + dy * dy + dz * dz);
+              if (len != 0.0f) dx = dx / len, dy = dy / len, dz = dz / len;
+            }
+            const float px = q0 * dx + q1 * dy + q2 * dz + q3;
+            const float py = q4 * dx + q5 * dy + q6 * dz + q7;
+            const float pz = q8 * dx + q9 * dy + q10 * dz + q11;
+            dx = px, dy = py, dz = pz;
+          }
+          if (dz == 0.0f) {
+            dx = std::clamp(dx / 2.0f, -1.0f, 1.0f);
+            dy = std::clamp(dy / 2.0f, -1.0f, 1.0f);
+          }
+          Vertex& v = f.vertices[base + i];
+          const float w = c3;
+          v.pos[0] = (c0 * wd + vx0 * w) * xs - w;
+          v.pos[1] = w - (c1 * ht + vy0 * w) * ys;
+          v.pos[2] = (c2 * zrange + farz * w) * zs;
+          v.pos[3] = w;
+          v.color[0] = col0;
+          v.color[1] = col1;
+          v.tex[0][0] = dx, v.tex[0][1] = dy, v.tex[0][2] = dz;
+          std::memcpy(&v.tex[1][0], kDefaultTex, sizeof(kDefaultTex) - 12);
+          clip_[i] = std::array<float, 4>{c0, c1, c2, c3};
+          skip_[i] = skip;
+        }
+      };
+      if (load_mode == 5) run_fused(std::integral_constant<int, 1>{});
+      else if (load_mode == 6) run_fused(std::integral_constant<int, 2>{});
+      else if (load_mode == 7) run_fused(std::integral_constant<int, 3>{});
+      else {
+        for (u32 i = 0; i < count; ++i) {
+          loader_.load(vertices.data() + std::size_t{i} * stride, input_);
+          float clip[4], tex[3];
+          u32 color[2];
+          xf_.transform_unlit_tex1(input_, clip, color, tex);
+          Vertex& v = f.vertices[base + i];
+          vp.apply(clip, v.pos);
+          v.color[0] = color[0];
+          v.color[1] = color[1];
+          v.tex[0][0] = tex[0], v.tex[0][1] = tex[1], v.tex[0][2] = tex[2];
+          std::memcpy(&v.tex[1][0], kDefaultTex, sizeof(kDefaultTex) - 12);
+          std::memcpy(clip_[i].data(), clip, sizeof(clip));
+          skip_[i] = input_.skip;
+        }
+      }
+    } else {
+      for (u32 i = 0; i < count; ++i) {
+        loader_.load(vertices.data() + std::size_t{i} * stride, input_);
+        float clip[4], tex[3];
+        u32 color[2];
+        xf_.transform_unlit_tex1(input_, clip, color, tex);
+        Vertex& v = f.vertices[base + i];
+        vp.apply(clip, v.pos);
+        v.color[0] = color[0];
+        v.color[1] = color[1];
+        v.tex[0][0] = tex[0], v.tex[0][1] = tex[1], v.tex[0][2] = tex[2];
+        std::memcpy(&v.tex[1][0], kDefaultTex, sizeof(kDefaultTex) - 12);
+        std::memcpy(clip_[i].data(), clip, sizeof(clip));
+        skip_[i] = input_.skip;
+      }
+    }
+  } else if (xf_.fast_lit_ok() && loader_.fast_lit_layout()) {
+    const u8* const ram = loader_.fast_ram_ptr();
+    const u32 ram_size = loader_.fast_ram_size_v();
+    const u32 pos_base = loader_.fast_pos_base(), pos_stride = loader_.fast_pos_stride();
+    const u32 norm_base = loader_.fast_norm_base(), norm_stride = loader_.fast_norm_stride();
+    const bool norm16 = loader_.fast_norm_type() == 3;
+    const u32 col_base = loader_.fast_color_base(), col_stride = loader_.fast_color_stride();
+    const u32 col_type = loader_.fast_color_type();
+    const bool has_tex = loader_.fast_has_tex();
+    const u32 tex_base = loader_.fast_tex_base(), tex_stride = loader_.fast_tex_stride();
+    const float* const mptr = xf_.fast_matrix_row(loader_.fast_default_posmtx());
+    const float* const nmptr = xf_.fast_normal_matrix(loader_.fast_default_posmtx());
+    const float* const pp = xf_.fast_proj();
+    const u32 ncolors = xf_.fast_lit_ncolors();
+    const u32 ntex = xf_.fast_lit_ntexgens();
+    const bool dual = xf_.fast_dual_tex();
+    // Per-texgen state (0-2 texture coordinate generators, each a regular
+    // matrix times position, normal or texture coordinate 0).
+    u32 tg_src[2] = {0, 0};
+    bool tg_abc1[2] = {false, false}, tg_stq[2] = {false, false}, tg_post_norm[2] = {false, false};
+    const float* tg_mat[2] = {xf_.fast_matrix_row(loader_.fast_default_texmtx(0)),
+                              xf_.fast_matrix_row(loader_.fast_default_texmtx(1))};
+    const float* tg_post[2] = {xf_.fast_tg_post_row(0), xf_.fast_tg_post_row(0)};
+    for (u32 i = 0; i < ntex; ++i) {
+      tg_src[i] = xf_.fast_tg_source(i);
+      tg_abc1[i] = xf_.fast_tg_abc1(i);
+      tg_stq[i] = xf_.fast_tg_stq(i);
+      tg_post_norm[i] = xf_.fast_tg_post_norm(i);
+      tg_post[i] = xf_.fast_tg_post_row(i);
+    }
+    // Channel data, unrolled for the two colour channels.
+    const bool cl0 = xf_.fast_color_lighting(0), cl1 = ncolors > 1 && xf_.fast_color_lighting(1);
+    const u32 diff0 = xf_.fast_color_diffuse(0), att0 = xf_.fast_color_attenuation(0);
+    const u32 diff1 = ncolors > 1 ? xf_.fast_color_diffuse(1) : 0;
+    const u32 att1 = ncolors > 1 ? xf_.fast_color_attenuation(1) : 0;
+    const u32 mask0 = xf_.fast_color_mask(0);
+    const u32 mask1 = ncolors > 1 ? xf_.fast_color_mask(1) : 0u;
+    const u32 mat0 = xf_.fast_material_packed(0), mat1 = xf_.fast_material_packed(1);
+    const u32 amb0 = xf_.fast_ambient_packed(0), amb1 = xf_.fast_ambient_packed(1);
+    const bool c0_from = xf_.fast_color_from_vertex(0), a0_from = xf_.fast_alpha_from_vertex(0);
+    const bool c1_from = xf_.fast_color_from_vertex(1), a1_from = xf_.fast_alpha_from_vertex(1);
+    const bool am0_from = xf_.fast_color_amb_from_vertex(0), am1_from = xf_.fast_color_amb_from_vertex(1);
+    static constexpr float kDefaultTex[8][3] = {{0, 0, 1}, {0, 0, 1}, {0, 0, 1}, {0, 0, 1},
+                                                 {0, 0, 1}, {0, 0, 1}, {0, 0, 1}, {0, 0, 1}};
+    const float wd = vp.wd, ht = vp.ht, zrange = vp.zrange, farz = vp.farz, vx0 = vp.x0, vy0 = vp.y0;
+    const float xs = 2.0f / vp.efb_width, ys = 2.0f / kEfbHeight, zs = 1.0f / 16777216.0f;
+    const u32 col_idx_bytes = col_type == 2 ? 1u : col_type == 3 ? 2u : 0u;  // INDEX8=2, INDEX16=3
+    const bool need_vcol = (ncolors > 0 && (c0_from || a0_from || (cl0 && am0_from))) ||
+                           (ncolors > 1 && (c1_from || a1_from || (cl1 && am1_from)));
+    for (u32 i = 0; i < count; ++i) {
+      const u8* src = vertices.data() + std::size_t{i} * stride;
+      const u16 pi = be16(src);
+      src += 2;
+      bool skip = pi == 0xFFFF;
+      const u32 pa = (pos_base + u32{pi} * pos_stride) & 0x1FFFFFFF;
+      float x = 0.0f, y = 0.0f, z = 0.0f;
+      if (u64{pa} + 12 <= ram_size) {
+        const u8* p = ram + pa;
+        x = std::bit_cast<float>(be32(p));
+        y = std::bit_cast<float>(be32(p + 4));
+        z = std::bit_cast<float>(be32(p + 8));
+      } else {
+        skip = true;
+      }
+      // Normal 0 (INDEX16/INDEX8 float3); tangent/binormal are not used by
+      // the supported texgens.
+      u32 ni;
+      if (norm16) {
+        ni = be16(src);
+        src += 2;
+      } else {
+        ni = *src++;
+      }
+      FVec3 n0{0.0f, 0.0f, 0.0f};
+      const u32 na = (norm_base + u32{ni} * norm_stride) & 0x1FFFFFFF;
+      if (u64{na} + 12 <= ram_size) {
+        const u8* p = ram + na;
+        n0.x = std::bit_cast<float>(be32(p));
+        n0.y = std::bit_cast<float>(be32(p + 4));
+        n0.z = std::bit_cast<float>(be32(p + 8));
+      }
+      // Colour 0 (optional); channel 1 has no vertex attribute in this layout.
+      u32 vcol0 = 0xFFFFFFFFu;
+      if (col_type == 1) {
+        if (need_vcol) std::memcpy(&vcol0, src, 4);
+        src += 4;
+      } else if (col_type == 2 || col_type == 3) {
+        const u32 ci = col_type == 2 ? *src : be16(src);
+        src += col_idx_bytes;
+        if (need_vcol) {
+          const u32 ca = (col_base + ci * col_stride) & 0x1FFFFFFF;
+          if (u64{ca} + 4 <= ram_size) std::memcpy(&vcol0, ram + ca, 4);
+        }
+      }
+      // Texture coordinate 0 (INDEX16 float2).
+      float tu = 0.0f, tv = 0.0f;
+      if (has_tex) {
+        const u16 ti = be16(src);
+        src += 2;
+        const u32 ta = (tex_base + u32{ti} * tex_stride) & 0x1FFFFFFF;
+        if (u64{ta} + 8 <= ram_size) {
+          const u8* p = ram + ta;
+          tu = std::bit_cast<float>(be32(p));
+          tv = std::bit_cast<float>(be32(p + 4));
+        }
+      }
+      // Position and projection.
+      const float vx = mptr[0] * x + mptr[1] * y + mptr[2] * z + mptr[3];
+      const float vy = mptr[4] * x + mptr[5] * y + mptr[6] * z + mptr[7];
+      const float vz = mptr[8] * x + mptr[9] * y + mptr[10] * z + mptr[11];
+      const float c0 = pp[0] * vx + pp[1] * vz;
+      const float c1 = pp[2] * vy + pp[3] * vz;
+      const float c2 = (pp[4] * vz + pp[5]) * (1.0f - 1e-7f);
+      const float c3 = -vz;
+      // Normal matrix, normalised.
+      FVec3 nw = f_mul33(nmptr, n0).normalized();
+      // Colour channels: material/ambient constants or vertex bytes, lit by
+      // at most one light each.
+      auto channel = [&](u32 c, const u32 mat, const u32 amb, bool from_v, bool alpha_v, bool amb_v,
+                         bool lighting, u32 diff, u32 att, u32 mask)
+                        __attribute__((always_inline)) -> u32 {
+        const u32 vc = c == 0 ? vcol0 : 0xFFFFFFFFu;
+        u8 rgb[3];
+        if (from_v) {
+          rgb[0] = static_cast<u8>(vc), rgb[1] = static_cast<u8>(vc >> 8), rgb[2] = static_cast<u8>(vc >> 16);
+        } else {
+          rgb[0] = static_cast<u8>(mat), rgb[1] = static_cast<u8>(mat >> 8), rgb[2] = static_cast<u8>(mat >> 16);
+        }
+        const u8 a = alpha_v ? static_cast<u8>(vc >> 24) : static_cast<u8>(mat >> 24);
+        if (!lighting) {
+          return u32{rgb[0]} | (u32{rgb[1]} << 8) | (u32{rgb[2]} << 16) | (u32{a} << 24);
+        }
+        float lit[3];
+        if (amb_v) {
+          lit[0] = static_cast<float>(static_cast<u8>(vc));
+          lit[1] = static_cast<float>(static_cast<u8>(vc >> 8));
+          lit[2] = static_cast<float>(static_cast<u8>(vc >> 16));
+        } else {
+          lit[0] = static_cast<float>(static_cast<u8>(amb));
+          lit[1] = static_cast<float>(static_cast<u8>(amb >> 8));
+          lit[2] = static_cast<float>(static_cast<u8>(amb >> 16));
+        }
+        for (u32 msk = mask; msk; msk &= msk - 1) {
+          const u32 li = static_cast<u32>(std::countr_zero(msk));
+          const float* lc = xf_.fast_light_color(li);
+          const float* lca = xf_.fast_light_cosatt(li);
+          const float* lda = xf_.fast_light_distatt(li);
+          const float* lp = xf_.fast_light_pos(li);
+          const float* ld = xf_.fast_light_dir(li);
+          FVec3 ldir{lp[0] - vx, lp[1] - vy, lp[2] - vz};
+          float attn = 1.0f;
+          switch (att) {
+            case 0:
+            case 2:
+              ldir = ldir.normalized();
+              if (ldir.is_zero()) ldir = nw;
+              break;
+            case 1: {
+              ldir = ldir.normalized();
+              attn = ldir.dot(nw) >= 0.0f ? std::max(0.0f, FVec3{ld[0], ld[1], ld[2]}.dot(nw)) : 0.0f;
+              const FVec3 vec_att{1.0f, attn, attn * attn};
+              FVec3 dist{lda[0], lda[1], lda[2]};
+              if (diff != 0) dist = dist.normalized();
+              attn = f_safe_divide(std::max(0.0f, vec_att.dot(FVec3{lca[0], lca[1], lca[2]})),
+                                   vec_att.dot(dist));
+              break;
+            }
+            default: {
+              const float dist2 = ldir.length_sq();
+              const float dist = std::sqrt(dist2);
+              ldir = FVec3{ldir.x / dist, ldir.y / dist, ldir.z / dist};
+              attn = std::max(0.0f, ldir.dot(FVec3{ld[0], ld[1], ld[2]}));
+              const float cos_att = lca[0] + lca[1] * attn + lca[2] * attn * attn;
+              const float dist_att = lda[0] + lda[1] * dist + lda[2] * dist2;
+              attn = f_safe_divide(std::max(0.0f, cos_att), dist_att);
+              break;
+            }
+          }
+          const float dif = ldir.dot(nw);
+          float s;
+          switch (diff) {
+            case 0: s = attn; break;
+            case 1: s = attn * dif; break;
+            default: s = attn * std::max(0.0f, dif); break;
+          }
+          lit[0] += lc[0] * s;
+          lit[1] += lc[1] * s;
+          lit[2] += lc[2] * s;
+        }
+        const u8 r = f_modulate(rgb[0], lit[0]);
+        const u8 g = f_modulate(rgb[1], lit[1]);
+        const u8 b = f_modulate(rgb[2], lit[2]);
+        return u32{r} | (u32{g} << 8) | (u32{b} << 16) | (u32{a} << 24);
+      };
+      const u32 col0 = channel(0, mat0, amb0, c0_from, a0_from, am0_from, cl0, diff0, att0, mask0);
+      const u32 col1 = ncolors > 1 ? channel(1, mat1, amb1, c1_from, a1_from, am1_from, cl1, diff1, att1, mask1)
+                                   : 0u;
+      auto texgen = [&](u32 idx) __attribute__((always_inline)) -> FVec3 {
+        const u32 src = tg_src[idx];
+        float sx, sy, sz;
+        if (src == 1) {
+          sx = nw.x, sy = nw.y, sz = nw.z;
+        } else if (src == 5) {
+          sx = tu, sy = tv, sz = 1.0f;
+        } else {
+          sx = x, sy = y, sz = z;
+        }
+        if (std::isnan(sx)) sx = 1.0f;
+        if (std::isnan(sy)) sy = 1.0f;
+        if (std::isnan(sz)) sz = 1.0f;
+        if (!tg_abc1[idx]) sz = 1.0f;
+        const float* tm = tg_mat[idx];
+        float dx = tm[0] * sx + tm[1] * sy + tm[2] * sz + tm[3];
+        float dy = tm[4] * sx + tm[5] * sy + tm[6] * sz + tm[7];
+        float dz = tg_stq[idx] ? tm[8] * sx + tm[9] * sy + tm[10] * sz + tm[11] : 1.0f;
+        if (dual) {
+          if (tg_post_norm[idx]) {
+            const float len = std::sqrt(dx * dx + dy * dy + dz * dz);
+            if (len != 0.0f) dx = dx / len, dy = dy / len, dz = dz / len;
+          }
+          const float* post = tg_post[idx];
+          const float px = post[0] * dx + post[1] * dy + post[2] * dz + post[3];
+          const float py = post[4] * dx + post[5] * dy + post[6] * dz + post[7];
+          const float pz = post[8] * dx + post[9] * dy + post[10] * dz + post[11];
+          dx = px, dy = py, dz = pz;
+        }
+        if (dz == 0.0f) {
+          dx = std::clamp(dx / 2.0f, -1.0f, 1.0f);
+          dy = std::clamp(dy / 2.0f, -1.0f, 1.0f);
+        }
+        return {dx, dy, dz};
+      };
+      const FVec3 tg0 = ntex > 0 ? texgen(0) : FVec3{0.0f, 0.0f, 1.0f};
+      const FVec3 tg1 = ntex > 1 ? texgen(1) : FVec3{0.0f, 0.0f, 1.0f};
+      Vertex& v = f.vertices[base + i];
+      const float w = c3;
+      v.pos[0] = (c0 * wd + vx0 * w) * xs - w;
+      v.pos[1] = w - (c1 * ht + vy0 * w) * ys;
+      v.pos[2] = (c2 * zrange + farz * w) * zs;
+      v.pos[3] = w;
+      v.color[0] = col0;
+      v.color[1] = col1;
+      if (ntex > 0) v.tex[0][0] = tg0.x, v.tex[0][1] = tg0.y, v.tex[0][2] = tg0.z;
+      if (ntex > 1) v.tex[1][0] = tg1.x, v.tex[1][1] = tg1.y, v.tex[1][2] = tg1.z;
+      std::memcpy(&v.tex[ntex][0], kDefaultTex, sizeof(kDefaultTex) - 12 * ntex);
+      clip_[i] = std::array<float, 4>{c0, c1, c2, c3};
+      skip_[i] = skip;
+    }
+  } else {
+    for (u32 i = 0; i < count; ++i) {
+      loader_.load(vertices.data() + std::size_t{i} * stride, input_);
+      xf_.transform(input_, t);
+      Vertex& v = f.vertices[base + i];
+      vp.apply(t.clip, v.pos);
+      v.color[0] = t.color[0];
+      v.color[1] = t.color[1];
+      std::memcpy(v.tex, t.tex, sizeof(v.tex));
+      std::memcpy(clip_[i].data(), t.clip, sizeof(t.clip));
+      skip_[i] = input_.skip;
+    }
   }
 
   const u32 first = static_cast<u32>(f.indices.size());
