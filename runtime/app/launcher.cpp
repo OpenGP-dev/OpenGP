@@ -693,7 +693,7 @@ int run(const Game& game, int argc, char** argv) {
     catch_up.on = [] { return slow_pc_mode.load(std::memory_order_relaxed) && !machine.network().linked(); };
     catch_up.now = [] { return machine.hardware().timebase(); };
     catch_up.next_retrace = [vi = machine.hardware().device<hw::ViDevice>()](u64 time) { return vi->next_retrace(time); };
-    catch_up.skip_video = [](bool on) { machine.gpu().frontend().set_skipping(on); };
+    catch_up.skip_video = [](bool on) { machine.gpu().set_skipping(on); };
     game.set_catch_up(catch_up);
   }
   // The Internet Ranking (online/client.h), for a game whose Ranking Passwords

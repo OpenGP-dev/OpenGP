@@ -64,6 +64,68 @@ class XfUnit {
   // to inline: it runs for every vertex.
   GX_INLINE void transform(const InputVertex& in, TransformedVertex& out) const;
 
+  // Fast path for the common layout: unlit, perspective, one regular
+  // position/texcoord texgen without abc1/stq (the first texture coordinate
+  // only).
+  bool fast_unlit_tex1() const {
+    return !lighting_ && !normals_ && perspective_ && num_texgens_ == 1 && texgens_[0].type == 0 &&
+           (texgens_[0].source == 0 || texgens_[0].source == 5) && !texgens_[0].abc1 && !texgens_[0].stq;
+  }
+  u32 fast_num_colors() const { return num_colors_; }
+  bool fast_color_from_vertex(u32 c) const { return color_[c].material_from_vertex; }
+  bool fast_alpha_from_vertex(u32 c) const { return alpha_[c].material_from_vertex; }
+  u32 fast_material_packed(u32 c) const {
+    return u32{material_[c][0]} | (u32{material_[c][1]} << 8) | (u32{material_[c][2]} << 16) |
+           (u32{material_[c][3]} << 24);
+  }
+  bool fast_src_pos() const { return texgens_[0].source == 0; }
+  bool fast_dual_tex() const { return dual_tex_; }
+  bool fast_post_normalize() const { return texgens_[0].post_normalize; }
+  const float* fast_proj() const { return proj_; }
+  const float* fast_matrix_row(u32 row) const { return &fmem_[XF_POS_MATRICES + row * 4]; }
+  const float* fast_post_row() const { return &fmem_[XF_POST_MATRICES + texgens_[0].post_row * 4]; }
+
+  // Fused-transform preconditions for the common lit layouts: perspective,
+  // normals, at most two regular texgens (from the position, the normal or
+  // texture coordinate 0) and unlit alpha channels.
+  bool fast_lit_ok() const {
+    if (!lighting_ || !normals_ || !perspective_) return false;
+    if (num_colors_ < 1 || num_colors_ > 2) return false;
+    if (num_texgens_ > 2) return false;
+    for (u32 i = 0; i < num_texgens_; ++i) {
+      const TexGen& t = texgens_[i];
+      if (t.type != 0) return false;
+      // Position, normal or texture coordinate 0; tangent/binormal unused.
+      if (t.source != 0 && t.source != 1 && t.source != 5) return false;
+    }
+    for (u32 c = 0; c < 2; ++c)
+      if (alpha_[c].lighting) return false;
+    return true;
+  }
+  u32 fast_lit_ncolors() const { return num_colors_; }
+  u32 fast_lit_ntexgens() const { return num_texgens_; }
+  u32 fast_tg_source(u32 i) const { return texgens_[i].source; }
+  bool fast_tg_abc1(u32 i) const { return texgens_[i].abc1; }
+  bool fast_tg_stq(u32 i) const { return texgens_[i].stq; }
+  bool fast_tg_post_norm(u32 i) const { return texgens_[i].post_normalize; }
+  const float* fast_tg_post_row(u32 i) const { return &fmem_[XF_POST_MATRICES + texgens_[i].post_row * 4]; }
+  bool fast_color_lighting(u32 c) const { return color_[c].lighting; }
+  bool fast_color_amb_from_vertex(u32 c) const { return color_[c].ambient_from_vertex; }
+  u32 fast_color_diffuse(u32 c) const { return color_[c].diffuse; }
+  u32 fast_color_attenuation(u32 c) const { return color_[c].attenuation; }
+  u32 fast_color_mask(u32 c) const { return color_[c].light_mask; }
+  u32 fast_ambient_packed(u32 c) const {
+    return u32{ambient_[c][0]} | (u32{ambient_[c][1]} << 8) | (u32{ambient_[c][2]} << 16) |
+           (u32{ambient_[c][3]} << 24);
+  }
+  const float* fast_light_color(u32 i) const { return lights_[i].color; }
+  const float* fast_light_cosatt(u32 i) const { return lights_[i].cosatt; }
+  const float* fast_light_distatt(u32 i) const { return lights_[i].distatt; }
+  const float* fast_light_pos(u32 i) const { return lights_[i].pos; }
+  const float* fast_light_dir(u32 i) const { return lights_[i].dir; }
+  const float* fast_normal_matrix(u32 row) const { return &fmem_[XF_NORMAL_MATRICES + (row & 31) * 3]; }
+  GX_INLINE void transform_unlit_tex1(const InputVertex& in, float clip[4], u32 color[2], float tex[3]) const;
+
  private:
   struct Channel {
     bool material_from_vertex, lighting, ambient_from_vertex;
@@ -153,6 +215,61 @@ GX_INLINE void XfUnit::texgen(u32 i, const InputVertex& in, const u8 (*colors)[4
     dx = c[0] / 255.0f, dy = c[1] / 255.0f, dz = 1.0f;
   }
   out.tex[i][0] = dx, out.tex[i][1] = dy, out.tex[i][2] = dz;
+}
+
+GX_INLINE void XfUnit::transform_unlit_tex1(const InputVertex& in, float clip[4], u32 color[2], float tex[3]) const {
+  const float* m = &fmem_[XF_POS_MATRICES + in.posmtx * 4];
+  const float x = in.pos[0], y = in.pos[1], z = in.pos[2];
+  const float vx = m[0] * x + m[1] * y + m[2] * z + m[3];
+  const float vy = m[4] * x + m[5] * y + m[6] * z + m[7];
+  const float vz = m[8] * x + m[9] * y + m[10] * z + m[11];
+  const float* p = proj_;
+  clip[0] = p[0] * vx + p[1] * vz;
+  clip[1] = p[2] * vy + p[3] * vz;
+  clip[2] = (p[4] * vz + p[5]) * (1.0f - 1e-7f);
+  clip[3] = -vz;
+
+  if (num_colors_ >= 1) {
+    const u8* mat0 = color_[0].material_from_vertex ? in.color[0].data() : material_[0];
+    const u8 a0 = alpha_[0].material_from_vertex ? in.color[0][3] : material_[0][3];
+    color[0] = u32{mat0[0]} | (u32{mat0[1]} << 8) | (u32{mat0[2]} << 16) | (u32{a0} << 24);
+  } else {
+    color[0] = 0;
+  }
+  if (num_colors_ >= 2) {
+    const u8* mat1 = color_[1].material_from_vertex ? in.color[1].data() : material_[1];
+    const u8 a1 = alpha_[1].material_from_vertex ? in.color[1][3] : material_[1][3];
+    color[1] = u32{mat1[0]} | (u32{mat1[1]} << 8) | (u32{mat1[2]} << 16) | (u32{a1} << 24);
+  } else {
+    color[1] = 0;
+  }
+
+  const bool src_pos = texgens_[0].source == 0;
+  float sx = src_pos ? x : in.tex[0][0];
+  float sy = src_pos ? y : in.tex[0][1];
+  if (std::isnan(sx)) sx = 1.0f;
+  if (std::isnan(sy)) sy = 1.0f;
+  const float* tm = &fmem_[XF_POS_MATRICES + in.texmtx[0] * 4];
+  float dx = tm[0] * sx + tm[1] * sy + tm[2] + tm[3];
+  float dy = tm[4] * sx + tm[5] * sy + tm[6] + tm[7];
+  float dz = 1.0f;
+  if (dual_tex_) {
+    const TexGen& tg = texgens_[0];
+    if (tg.post_normalize) {
+      const float len = std::sqrt(dx * dx + dy * dy + dz * dz);
+      if (len != 0.0f) dx = dx / len, dy = dy / len, dz = dz / len;
+    }
+    const float* pm = &fmem_[XF_POST_MATRICES + tg.post_row * 4];
+    const float px = pm[0] * dx + pm[1] * dy + pm[2] * dz + pm[3];
+    const float py = pm[4] * dx + pm[5] * dy + pm[6] * dz + pm[7];
+    const float pz = pm[8] * dx + pm[9] * dy + pm[10] * dz + pm[11];
+    dx = px, dy = py, dz = pz;
+  }
+  if (dz == 0.0f) {
+    dx = std::clamp(dx / 2.0f, -1.0f, 1.0f);
+    dy = std::clamp(dy / 2.0f, -1.0f, 1.0f);
+  }
+  tex[0] = dx, tex[1] = dy, tex[2] = dz;
 }
 
 GX_INLINE void XfUnit::transform(const InputVertex& in, TransformedVertex& out) const {

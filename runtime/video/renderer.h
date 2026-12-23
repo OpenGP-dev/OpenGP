@@ -12,7 +12,7 @@
 //     copies to the XFB are what gets presented.
 //
 // Rendering happens on the thread that owns the window (the main thread).
-// Frames are produced on the guest thread and handed over by FrameQueue.
+// Frames are produced on the GX thread and handed over by FrameQueue.
 #pragma once
 
 #include <atomic>
@@ -49,7 +49,7 @@ struct Image {
   std::vector<u8> rgba;
 };
 
-// Hands frames from the guest thread to the render thread. wait_for_room()
+// Hands frames from the GX thread (gx::Gpu) to the render thread. wait_for_room()
 // blocks while the renderer is `max_pending` frames behind, which paces the
 // game.
 class FrameQueue final : public gx::FrameOutput {
@@ -69,7 +69,7 @@ class FrameQueue final : public gx::FrameOutput {
   std::deque<std::unique_ptr<gx::Frame>> frames_;
   std::vector<std::unique_ptr<gx::Frame>> free_;
   std::size_t max_pending_;
-  // frames_.size(), readable without the lock: only the guest thread adds
+  // frames_.size(), readable without the lock: only the GX thread adds
   // frames, so what it reads is never fewer than there are.
   std::atomic<std::size_t> pending_{0};
 };

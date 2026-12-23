@@ -137,6 +137,44 @@ class Test {
   const Output& output() const { return output_; }
   const Frontend& frontend() const { return frontend_; }
 
+  // Draws like those the fused loops take (Frontend::draw), as one frame:
+  // perspective, up to two regular texture coordinate generators, indexed
+  // float attributes; some whose normals or texture coordinates are outside
+  // memory, and some lit ones without normals, which use the last one loaded.
+  u64 fused_frame(u32 draws, bool generic) {
+    frontend_.set_generic_vertices(generic);
+    for (u32 d = 0; d < draws; ++d) {
+      if (d % 8 == 0) {
+        random_xf();
+        xff(XF_PROJECTION + 4, -1.0001f), xff(XF_PROJECTION + 5, -0.5f), xf(XF_PROJECTION + 6, 0);
+        const bool lit = rng_.chance(70);
+        for (u16 c = 0; c < 2; ++c) {
+          xf(XF_COLOR0_CTRL + c, static_cast<u32>(rng_.next()) & (lit ? 0x7FFF : 0x41));
+          xf(XF_ALPHA0_CTRL + c, rng_.below(2));
+        }
+        xf(XF_NUM_TEXGENS, lit ? rng_.below(3) : 1);
+        constexpr u32 kSources[3] = {0, 1, 5};  // position, normal, texture coordinate 0
+        for (u16 i = 0; i < 2; ++i) {
+          const u32 source = lit ? kSources[rng_.below(3)] : rng_.below(2) * 5;
+          xf(XF_TEXGEN + i, (lit ? rng_.below(4) << 1 : 0) | (source << 7));
+        }
+      }
+      const bool normals = rng_.chance(60), color = rng_.chance(70), tex = rng_.chance(80);
+      const u32 lo = (3u << 9) | (normals ? (2 + rng_.below(2)) << 11 : 0) | (color ? (1 + rng_.below(3)) << 13 : 0);
+      const u32 hi = tex ? 3 : 0;
+      cp_[0x50] = lo, cp_[0x60] = hi, cp_[0x70] = 0x41377009;  // GP 2's: floats and RGBA8 colours
+      const u32 base[2] = {cp_[0xA1], cp_[0xA4]};
+      if (rng_.chance(10)) cp_[0xA1] = kRamSize - 256;
+      if (rng_.chance(10)) cp_[0xA4] = kRamSize - 256;
+      const u16 count = static_cast<u16>(3 + rng_.below(40));
+      stream_.clear();
+      for (u32 v = 0; v < count; ++v) write_vertex(lo, hi, cp_[0x70], 0, 0);
+      frontend_.draw(3, 0, count, stream_, cp_);
+      cp_[0xA1] = base[0], cp_[0xA4] = base[1];
+    }
+    return frame(0, 0);
+  }
+
   // The benchmark's workload: what the busiest courses draw most (81% of
   // Arena Stadium's vertices): indexed float positions, an RGBA8 colour and
   // a float texture coordinate, unlit, one texture coordinate generator with
@@ -420,6 +458,13 @@ TEST_CASE("the vertex pipeline's output does not change") {
 #else
   MESSAGE("bit-exact values are for x86-64 only; checked for determinism here");
 #endif
+}
+
+// On any CPU, unlike the hashes above.
+TEST_CASE("the fused loops give the general path's vertices") {
+  Test fused(86), generic(86);
+  for (int i = 0; i < 20; ++i) CHECK(fused.fused_frame(400, false) == generic.fused_frame(400, true));
+  CHECK(fused.vertices() > 50000);
 }
 
 // Not run by default: test_vertex_pipeline -tc=benchmark --no-skip

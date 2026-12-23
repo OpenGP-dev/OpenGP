@@ -312,7 +312,9 @@ guest code to the devices, and owns:
 | EXI | IPL chip (RTC, SRAM, debug UART) and the baseboard's backup memory |
 | DI | Command registers and DMA; the media board answers the commands |
 
-Device state is guarded by one recursive mutex, shared by the guest thread and the timer thread.
+Device state is guarded by one recursive mutex, shared by the guest thread, the timer thread and the
+GX thread (below), which takes it to raise interrupts. So the guest thread never waits for the GX
+thread while it holds the mutex: `Device::before_read` is where a device waits, before a read.
 
 ### Guest threads (`runtime/os/threads.cpp`)
 
@@ -339,9 +341,16 @@ The command processor reads the GX FIFO as the CPU fills it, and a decoder walks
 stream: CP/XF/BP register loads, display list calls, primitives. The pixel engine raises the
 draw-done and token interrupts that games wait on.
 
+This runs on its own thread, the GX thread (`gx::Gpu`), so that the game's own work and the
+drawing overlap, as on the console. The guest thread queues each 32-byte burst and each CP register
+write, in order. Reading a CP register or the EFB waits until the queue is empty. The PE registers
+are not queued: acknowledging an interrupt must not clear one that a command still in the FIFO will
+raise. As on the console, the game must not change what the FIFO points to (display lists, vertex
+arrays, textures) before the GPU has read it; the games wait for that with `GXDrawDone`.
+
 Rendering is split in two, with plain data (`gx::Frame`, `runtime/gx/frame.h`) in between:
 
-- **Front end** (`gx::Frontend`, on the guest thread). It keeps the BP, XF and TMEM state and
+- **Front end** (`gx::Frontend`, on the GX thread). It keeps the BP, XF and TMEM state and
   does everything that needs guest memory at draw time:
   - Vertices are loaded (`vertex_loader.cpp`) and transformed on the CPU (`transform.cpp`,
     ported from Dolphin's software renderer): matrices, projection, lighting, texture coordinate

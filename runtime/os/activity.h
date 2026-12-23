@@ -41,9 +41,11 @@ class Activity {
   std::atomic<std::int64_t> since_ns_{0};
 };
 
-// The main thread (the window, the renderer) and the game's thread when it
-// waits on the host (for the renderer, for a readback of the picture).
+// The main thread (the window, the renderer), the game's thread when it waits
+// on the host (for the GX thread, for a readback of the picture), and the GX
+// thread (gx::Gpu) when it waits for the renderer.
 inline Activity g_main_activity;
 inline Activity g_guest_wait;
+inline Activity g_gx_wait;
 
 }  // namespace os

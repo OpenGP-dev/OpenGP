@@ -80,9 +80,13 @@ class Frontend {
   // EFB stay as they are, and EFB peeks see the last frame read back. The
   // registers are kept, clears are done, and a copy to the XFB still ends the
   // frame; the next one that is drawn takes its number after it. Does nothing
-  // with OPENGP_EFB_SYNC, whose peeks need every frame. Called on the game's
-  // thread, at the start and the end of a frame.
+  // with OPENGP_EFB_SYNC, whose peeks need every frame. The game's thread uses
+  // Gpu::set_skipping, at the start and the end of a frame.
   void set_skipping(bool on) { skipping_ = on && !efb_sync_; }
+
+  // Tests: load and transform every vertex the general way, which the fused
+  // loops for common layouts must match to the bit.
+  void set_generic_vertices(bool on) { generic_vertices_ = on; }
 
   // Command stream input (see gx::Decoder). `cp` is the CP register file.
   void bp_write(u8 reg, u32 value);
@@ -168,6 +172,7 @@ class Frontend {
   s32 tev_konst_[4][4] = {};   // konst colours K0-K3 (same registers, "constant" type)
 
   // Per-draw work
+  bool generic_vertices_ = false;
   VertexLoader loader_;
   InputVertex input_{};  // kept across vertices: absent normals reuse the last values
   // GX clip-space positions of the current draw (for culling).

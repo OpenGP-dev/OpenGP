@@ -104,9 +104,10 @@ std::string describe_threads(opengp::Machine& machine, const FunctionNames& name
   }
 
   // The host side: what the main thread (window, renderer) is doing, and
-  // whether the game's thread is waiting on it.
+  // whether the game's and GX threads are waiting.
   out += os::g_main_activity.describe("main thread");
   out += os::g_guest_wait.describe("game thread");
+  out += os::g_gx_wait.describe("GX thread");
 
   const u32 current = word(kCurrentThread);
   u32 t = word(kActiveThreads);

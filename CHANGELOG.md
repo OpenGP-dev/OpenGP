@@ -4,6 +4,7 @@
 - Linux: OpenGP now runs on AMD's first GCN cards (Radeon HD 7000, R7 240 and others) with Mesa's Vulkan driver, which doesn't claim to conform to Vulkan there and was skipped. Such a GPU is used only when no other works, and the console says it is untested. Thank you to ArnaldoPinto for the report and for finding the cause ([#81](https://github.com/OpenGP-dev/OpenGP/issues/81))
 - Windows: a PC whose only Vulkan driver draws with the processor now uses Direct3D 12 instead
 - Faster on older CPUs without FMA3 (Intel before Haswell, Pentiums and Celerons before Alder Lake, older AMD): the games' multiply-adds no longer go through the C library's slow software routine there. ArnaldoPinto measured it at about 40% of the game's CPU time in races on a Core i3-3210. The results are the same to the bit, so linked races are unaffected ([#20](https://github.com/OpenGP-dev/OpenGP/issues/20), [#80](https://github.com/OpenGP-dev/OpenGP/issues/80))
+- Heavy scenes run faster on PCs with a slower processor: OpenGP now prepares the picture on a second processor core while the game runs. Thank you to iuridiniz ([#85](https://github.com/OpenGP-dev/OpenGP/issues/85), [#86](https://github.com/OpenGP-dev/OpenGP/pull/86))
 
 ## 1.1.3 (22/12/2026)
 

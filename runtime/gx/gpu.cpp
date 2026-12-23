@@ -6,6 +6,11 @@
 #include "gx/gpu.h"
 
 #include <cstdio>
+#include <cstring>
+
+#include "os/activity.h"
+#include "os/crash.h"
+#include "os/thread_priority.h"
 
 namespace gx {
 
@@ -66,16 +71,18 @@ void set_half(u32& reg, u32 offset, u16 v, u32 mask) {
 class CpDevice : public hw::Device {
  public:
   CpDevice(hw::Hardware& hw, Gpu& gpu) : Device(hw), gpu_(gpu) {}
+  // The registers say how far the command processor has got: up to here.
+  void before_read() override { gpu_.flush(); }
   u32 read(u32 offset, u32 size) override {
     if (size == 4) return (u32{gpu_.cp_reg_read(offset)} << 16) | gpu_.cp_reg_read(offset + 2);
     return gpu_.cp_reg_read(offset & ~1u);
   }
   void write(u32 offset, u32 value, u32 size) override {
     if (size == 4) {
-      gpu_.cp_reg_write(offset, static_cast<u16>(value >> 16));
-      gpu_.cp_reg_write(offset + 2, static_cast<u16>(value));
+      gpu_.enqueue_cp_write(offset, static_cast<u16>(value >> 16));
+      gpu_.enqueue_cp_write(offset + 2, static_cast<u16>(value));
     } else {
-      gpu_.cp_reg_write(offset & ~1u, static_cast<u16>(value));
+      gpu_.enqueue_cp_write(offset & ~1u, static_cast<u16>(value));
     }
   }
   const char* name() const override { return "CP"; }
@@ -108,8 +115,17 @@ class PeDevice : public hw::Device {
 Gpu::Gpu(hw::Hardware& hw)
     : hw_(hw), frontend_(&Gpu::read_memory, this), decoder_(*this, &Gpu::read_display_list, this) {
   frontend_.set_ram(hw.ram(0, 0), hw.mem1_size());
+  worker_ = std::thread([this] { worker_loop(); });
 }
-Gpu::~Gpu() = default;
+
+Gpu::~Gpu() {
+  {
+    std::lock_guard lock(queue_mutex_);
+    stop_ = true;
+  }
+  queue_cv_.notify_one();
+  worker_.join();
+}
 
 std::unique_ptr<hw::Device> Gpu::make_cp_device() { return std::make_unique<CpDevice>(hw_, *this); }
 std::unique_ptr<hw::Device> Gpu::make_pe_device() { return std::make_unique<PeDevice>(hw_, *this); }
@@ -190,17 +206,92 @@ void Gpu::cp_reg_write(u32 offset, u16 v) {
   }
 }
 
-void Gpu::on_gather_burst() {
-  // Before taking the hardware's lock: while the game waits for the
-  // renderer, the machine's timers and other devices go on.
-  frontend_.wait_for_output();
-  std::lock_guard lock(hw_.mutex());
-  if (cp_ctrl_ & CTRL_GP_LINK) {
-    // Linked: the CPU is writing into the FIFO the GPU reads.
-    wptr_ = wptr_ == end_ ? base_ : wptr_ + 32;
-    rw_distance_ += 32;
+// ---- The worker's queue ----
+
+void Gpu::enqueue(const Op& op, bool may_wait) {
+  std::unique_lock lock(queue_mutex_);
+  if (may_wait && queue_.size() >= kMaxQueued) {
+    os::g_guest_wait.set("waiting for the GX thread to catch up");
+    idle_cv_.wait(lock, [this] { return queue_.size() < kMaxQueued; });
+    os::g_guest_wait.set(nullptr);
   }
-  run();
+  queue_.push_back(op);
+  // The worker takes all there is at once: only the first needs to wake it.
+  const bool wake = queue_.size() == 1 && !busy_;
+  lock.unlock();
+  if (wake) queue_cv_.notify_one();
+}
+
+void Gpu::enqueue_cp_write(u32 offset, u16 value) {
+  // From a register write, with the hardware's lock held: it can't wait.
+  enqueue({Op::Kind::CpWrite, static_cast<u16>(offset), value, {}}, false);
+}
+
+void Gpu::on_gather_burst(const u8* bytes) {
+  Op op{Op::Kind::Burst, 0, 0, {}};
+  if (bytes) std::memcpy(op.bytes, bytes, sizeof(op.bytes));
+  enqueue(op, true);
+}
+
+void Gpu::set_skipping(bool on) { enqueue({Op::Kind::Skip, 0, on, {}}, true); }
+
+void Gpu::flush() {
+  std::unique_lock lock(queue_mutex_);
+  if (queue_.empty() && !busy_) return;
+  os::g_guest_wait.set("waiting for the GX thread to finish");
+  idle_cv_.wait(lock, [this] { return queue_.empty() && !busy_; });
+  os::g_guest_wait.set(nullptr);
+}
+
+void Gpu::worker_loop() {
+  os::set_interactive_thread();
+  os::prepare_thread_for_crashes();  // it reads what the game points it to
+  std::vector<Op> ops;
+  std::unique_lock lock(queue_mutex_);
+  for (;;) {
+    busy_ = false;
+    if (queue_.empty()) idle_cv_.notify_all();
+    queue_cv_.wait(lock, [this] { return !queue_.empty() || stop_; });
+    if (stop_) return;
+    ops.clear();
+    ops.swap(queue_);
+    busy_ = true;
+    idle_cv_.notify_all();  // there is room again
+    lock.unlock();
+    for (const Op& op : ops) {
+      switch (op.kind) {
+        case Op::Kind::Burst: process_burst(op.bytes); break;
+        case Op::Kind::CpWrite: cp_reg_write(op.offset, op.value); break;
+        case Op::Kind::Skip: frontend_.set_skipping(op.value); break;
+      }
+    }
+    lock.lock();
+  }
+}
+
+void Gpu::process_burst(const u8* bytes) {
+  // Paces the game: the guest thread waits for this one at the end of a frame
+  // (GXDrawDone). A frame is many bursts, so not at every one.
+  if ((++bursts_ & 63u) == 0) frontend_.wait_for_output();
+  if (!(cp_ctrl_ & CTRL_GP_LINK)) {
+    run();
+    return;
+  }
+  // Linked: the CPU is writing into the FIFO the GPU reads.
+  const bool behind = rw_distance_ >= 32;  // earlier bursts wait in RAM (a breakpoint, reading off)
+  wptr_ = wptr_ == end_ ? base_ : wptr_ + 32;
+  rw_distance_ += 32;
+  if (behind || !(cp_ctrl_ & CTRL_GP_READ_ENABLE) || ((cp_ctrl_ & CTRL_BP_ENABLE) && rptr_ == breakpoint_)) {
+    run();
+    return;
+  }
+  // The burst itself, not what is in RAM by now.
+  pending_.insert(pending_.end(), bytes, bytes + 32);
+  rptr_ = rptr_ == end_ ? base_ : rptr_ + 32;
+  rw_distance_ -= 32;
+  const std::size_t used = decoder_.run(pending_);
+  pending_.erase(pending_.begin(), pending_.begin() + static_cast<std::ptrdiff_t>(used));
+  update_cp_interrupt();
 }
 
 void Gpu::run() {
@@ -266,6 +357,8 @@ void Gpu::update_pe_interrupts() {
 }
 
 void Gpu::signal(bool finish, bool token_interrupt, u16 token) {
+  // On the worker: the game's side reads and clears these with the lock held.
+  std::lock_guard lock(hw_.mutex());
   if (!finish) token_ = token;
   if (token_interrupt) token_signaled_ = true;
   if (finish) finish_signaled_ = true;
@@ -288,7 +381,7 @@ void Gpu::bp_write(u8 reg, u32 value) {
 }
 
 void Gpu::draw(u8 primitive, u8 vat, u16 count, std::span<const u8> vertices) {
-  // Only the thread running the game writes it: no locked add.
+  // Only the worker writes it: no locked add.
   draws_.store(draws_.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
   frontend_.draw(primitive, vat, count, vertices, decoder_.cp_regs());
 }
