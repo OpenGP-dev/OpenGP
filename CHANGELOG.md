@@ -1,3 +1,7 @@
+## Unreleased
+
+- Beta builds say that they are one: in the game window's title, in the menu, and in a message when a game starts
+
 ## 1.1.3 (22/12/2026)
 
 A welcome page for first-time setup and a **Beta builds** setting in the launcher for players who want to help test fixes. No gameplay changes.
