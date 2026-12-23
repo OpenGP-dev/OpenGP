@@ -124,13 +124,21 @@ void XfUnit::transform_lit(const InputVertex& in, TransformedVertex& out) const 
   }
 
   // Normals: 3x3 normal matrix. Only the normal is renormalised: the scale
-  // of the tangent and binormal controls emboss mapping.
+  // of the tangent and binormal controls emboss mapping. The tangent and
+  // binormal are only transformed when a texgen reads them (or embosses).
   Vec3 normal[3];
   if (normals_) {
     const float* nm = &fmem_[XF_NORMAL_MATRICES + (in.posmtx & 31) * 3];
     normal[0] = mul33(nm, vec(in.normal[0])).normalized();
-    normal[1] = mul33(nm, vec(in.normal[1]));
-    normal[2] = mul33(nm, vec(in.normal[2]));
+    bool need_n1 = false, need_n2 = false;
+    for (u32 i = 0; i < num_texgens_; ++i) {
+      const TexGen& tg = texgens_[i];
+      if (tg.type == 1) need_n1 = need_n2 = true;
+      else if (tg.type == 0 && tg.source == 3) need_n1 = true;
+      else if (tg.type == 0 && tg.source == 4) need_n2 = true;
+    }
+    if (need_n1) normal[1] = mul33(nm, vec(in.normal[1]));
+    if (need_n2) normal[2] = mul33(nm, vec(in.normal[2]));
   }
 
   // ---- Colour channels ----

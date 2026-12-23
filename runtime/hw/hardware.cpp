@@ -441,10 +441,14 @@ u32 Hardware::mmio_read(u32 addr, u32 size) {
     if (size == 2) return (v >> ((addr & 2) ? 0 : 16)) & 0xFFFF;
     return (v >> (8 * (3 - (addr & 3)))) & 0xFF;
   }
-  std::lock_guard lock(mutex_);
+  // The mappings are made before the game runs, and stay.
   const u32 off = addr - kIoBase;
-  for (const Mapping& m : mappings_)
-    if (off >= m.base && off < m.base + m.size) return m.device->read(off - m.base, size);
+  for (const Mapping& m : mappings_) {
+    if (off < m.base || off >= m.base + m.size) continue;
+    m.device->before_read();
+    std::lock_guard lock(mutex_);
+    return m.device->read(off - m.base, size);
+  }
   if (os::verbose()) std::fprintf(stderr, "[hw] unmapped read%u %08X\n", size * 8, addr);
   return 0;
 }
@@ -477,7 +481,7 @@ void Hardware::gather_write(const u8* bytes, u32 size) {
   else fifo_wptr_ += 32;
   gather_count_ -= 32;
   std::memmove(gather_buffer_.data(), gather_buffer_.data() + 32, gather_count_);
-  if (on_gather_burst) on_gather_burst();
+  if (on_gather_burst) on_gather_burst(dst);
 }
 
 }  // namespace hw

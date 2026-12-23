@@ -16,6 +16,7 @@
 
 #include <array>
 #include <bit>
+#include <cstring>
 
 #include "gx/regs.h"
 
@@ -65,6 +66,58 @@ class VertexLoader {
 
   bool has_normal() const { return normal_.type != 0; }
 
+  // The common fast layout for a fused draw loop: INDEX16 float3 positions,
+  // INDEX16 float2 texture coordinate 0 (or none), no normals or colour 1,
+  // and colour 0 absent (1), DIRECT RGBA8 (2) or INDEX16 RGBA8 (3). Bit 2
+  // set when texture coordinate 0 is present. 0: use the generic loader.
+  u32 fast_common_layout() const {
+    if (!fast_ || pos_.type != INDEX16 || pos_.count != 3 || pos_.format < 4) return 0;
+    if (normal_.type != NOT_PRESENT || color_[1].type != NOT_PRESENT) return 0;
+    u32 cm = color_[0].type == NOT_PRESENT ? 1u
+           : color_[0].type == DIRECT       ? 2u
+           : color_[0].type == INDEX16      ? 3u
+                                            : 0u;
+    if (!cm) return 0;
+    bool tex = false;
+    if (num_tex_slots_ > 1) return 0;
+    if (num_tex_slots_ == 1) {
+      if (tex_slots_[0] != 0 || tex_[0].type != INDEX16 || tex_[0].count != 2 || tex_[0].format < 4) return 0;
+      tex = true;
+    }
+    return cm | (tex ? 4u : 0u);
+  }
+  const u8* fast_ram_ptr() const { return ram_; }
+  u32 fast_ram_size_v() const { return ram_size_; }
+  u32 fast_pos_base() const { return array_base_[ARRAY_POSITION]; }
+  u32 fast_pos_stride() const { return array_stride_[ARRAY_POSITION]; }
+  u32 fast_color_base() const { return array_base_[ARRAY_COLOR0]; }
+  u32 fast_color_stride() const { return array_stride_[ARRAY_COLOR0]; }
+  u32 fast_tex_base() const { return array_base_[ARRAY_TEX0]; }
+  u32 fast_tex_stride() const { return array_stride_[ARRAY_TEX0]; }
+  u8 fast_default_posmtx() const { return default_posmtx_; }
+  u8 fast_default_texmtx(u32 i) const { return default_texmtx_[i]; }
+  bool fast_lit_layout() const {
+    if (matrix_flags_ != 0 || pos_.type != INDEX16 || pos_.format < 4 || pos_.count != 3) return false;
+    if (normal_index3_ || !(normal_.type == INDEX16 || normal_.type == INDEX8) || normal_.format < 4 ||
+        normal_.count != 3)
+      return false;
+    if (color_[1].type != NOT_PRESENT) return false;
+    if (color_[0].type != NOT_PRESENT) {
+      if (color_[0].type != DIRECT && color_[0].type != INDEX8 && color_[0].type != INDEX16) return false;
+      if (color_[0].format < 5) return false;
+    }
+    if (num_tex_slots_ > 1) return false;
+    if (num_tex_slots_ == 1 && !(tex_slots_[0] == 0 && tex_[0].type == INDEX16 && tex_[0].format >= 4 &&
+                                 tex_[0].count == 2))
+      return false;
+    return true;
+  }
+  u32 fast_norm_type() const { return normal_.type; }
+  u32 fast_norm_base() const { return array_base_[ARRAY_NORMAL]; }
+  u32 fast_norm_stride() const { return array_stride_[ARRAY_NORMAL]; }
+  u32 fast_color_type() const { return color_[0].type; }
+  bool fast_has_tex() const { return num_tex_slots_ == 1; }
+
  private:
   enum : u32 { NOT_PRESENT = 0, DIRECT = 1, INDEX8 = 2, INDEX16 = 3 };
   // Array numbers (CP_ARRAY_BASE + n).
@@ -79,8 +132,16 @@ class VertexLoader {
     float scale = 1;  // dequantisation for integer formats
   };
 
-  static u16 be16(const u8* p) { return static_cast<u16>((p[0] << 8) | p[1]); }
-  static u32 be32(const u8* p) { return (u32{p[0]} << 24) | (u32{p[1]} << 16) | (u32{p[2]} << 8) | p[3]; }
+  static u16 be16(const u8* p) {
+    u16 v;
+    std::memcpy(&v, p, 2);
+    return __builtin_bswap16(v);
+  }
+  static u32 be32(const u8* p) {
+    u32 v;
+    std::memcpy(&v, p, 4);
+    return __builtin_bswap32(v);
+  }
   GX_INLINE static float component(const u8* p, u32 format, float scale) {
     switch (format) {
       case 0: return p[0] * scale;
@@ -157,10 +218,11 @@ GX_INLINE void VertexLoader::load_fast(const u8* src, InputVertex& v) const {
     v.color[1] = kWhite;
   }
   if (num_tex_slots_) {
-    v.tex[0][0] = v.tex[0][1] = 0.0f;
     if (const u8* p = fetch(tex_[0], ARRAY_TEX0, src, 8)) {
       v.tex[0][0] = std::bit_cast<float>(be32(p));
       v.tex[0][1] = std::bit_cast<float>(be32(p + 4));
+    } else {
+      v.tex[0][0] = v.tex[0][1] = 0.0f;
     }
   }
 }

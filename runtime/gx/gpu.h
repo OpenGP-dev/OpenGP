@@ -13,7 +13,10 @@
 
 #include <array>
 #include <atomic>
+#include <condition_variable>
 #include <memory>
+#include <mutex>
+#include <thread>
 #include <vector>
 
 #include "gx/decoder.h"
@@ -32,14 +35,21 @@ class Gpu : public Sink {
   std::unique_ptr<hw::Device> make_pe_device();
 
   // Called after each 32-byte burst of the write-gather pipe lands in RAM.
-  void on_gather_burst();
+  // `bytes` is the burst.
+  void on_gather_burst(const u8* bytes);
 
   u64 frames() const { return copies_.load(std::memory_order_relaxed); }  // EFB copies
   u64 draws() const { return draws_.load(std::memory_order_relaxed); }
 
   // CPU access to the EFB (0xC8000000-0xC8FFFFFF).
-  u32 efb_read(u32 address) { return frontend_.efb_read(address, pe_regs_[0x08 / 2] & 3); }
-  void efb_write(u32 address, u32 value) { frontend_.efb_write(address, value); }
+  u32 efb_read(u32 address) {
+    flush();
+    return frontend_.efb_read(address, pe_regs_[0x08 / 2] & 3);
+  }
+  void efb_write(u32 address, u32 value) {
+    flush();
+    frontend_.efb_write(address, value);
+  }
 
   // Where rendered frames go (nullptr: register state only, nothing drawn).
   void set_output(FrameOutput* output) { frontend_.set_output(output); }
@@ -91,6 +101,38 @@ class Gpu : public Sink {
   bool token_signaled_ = false, finish_signaled_ = false;
 
   std::atomic<u64> copies_{0}, draws_{0};
+
+  // The command processor runs on its own thread: the guest thread queues the
+  // FIFO's bursts and the CP register writes, in order, and goes on with the
+  // game while the worker decodes them and builds the frame. The worker owns
+  // the CP state, the decoder and the front end; the guest thread touches them
+  // only after flush(), when the worker has nothing left to do.
+  //
+  // The PE registers are not queued. The game acknowledges an interrupt by
+  // writing PE_CTRL, and on hardware that clears the ones raised so far, not
+  // the ones that commands still in the FIFO will raise. They are guarded by
+  // the hardware's lock, which every register access holds.
+  struct Op {
+    enum class Kind : u8 { Burst, CpWrite } kind;
+    u16 offset = 0, value = 0;
+    u8 bytes[32] = {};
+  };
+  // The guest thread waits when this many are queued (2 MiB of commands).
+  static constexpr std::size_t kMaxQueued = 65536;
+  void enqueue(const Op& op, bool may_wait);
+  void enqueue_cp_write(u32 offset, u16 value);
+  // Waits until the worker has done everything queued. Never with the
+  // hardware's lock held: the worker takes it to raise interrupts.
+  void flush();
+  void worker_loop();
+  void process_burst(const u8* bytes);
+
+  std::mutex queue_mutex_;
+  std::condition_variable queue_cv_, idle_cv_;  // for the worker; for the guest thread
+  std::vector<Op> queue_;
+  bool busy_ = false, stop_ = false;
+  u32 bursts_ = 0;
+  std::thread worker_;  // last: it uses all of the above
 };
 
 }  // namespace gx

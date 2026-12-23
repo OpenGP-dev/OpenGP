@@ -62,6 +62,10 @@ add_executable(test_texture test_texture.cpp)
 target_link_libraries(test_texture PRIVATE opengp_machine doctest opengp_warnings)
 add_test(NAME texture COMMAND test_texture)
 
+add_executable(test_gpu test_gpu.cpp)
+target_link_libraries(test_gpu PRIVATE opengp_machine doctest opengp_warnings)
+add_test(NAME gpu COMMAND test_gpu)
+
 add_executable(test_vertex_pipeline test_vertex_pipeline.cpp)
 target_link_libraries(test_vertex_pipeline PRIVATE opengp_machine doctest opengp_warnings)
 add_test(NAME vertex_pipeline COMMAND test_vertex_pipeline)

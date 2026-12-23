@@ -1,3 +1,7 @@
+## Unreleased
+
+- Heavy scenes run faster on PCs with a slower processor: OpenGP now prepares the picture on a second processor core while the game runs. Thank you to iuridiniz ([#85](https://github.com/OpenGP-dev/OpenGP/issues/85), [#86](https://github.com/OpenGP-dev/OpenGP/pull/86))
+
 ## 1.1.3 (22/12/2026)
 
 A welcome page for first-time setup and a **Beta builds** setting in the launcher for players who want to help test fixes. No gameplay changes.

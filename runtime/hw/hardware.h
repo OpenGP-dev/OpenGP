@@ -66,6 +66,9 @@ class Device {
  public:
   explicit Device(Hardware& hw) : hw_(hw) {}
   virtual ~Device() = default;
+  // Called on the thread running guest code before each read, without the
+  // hardware's lock: the place to wait for another thread that may need it.
+  virtual void before_read() {}
   virtual u32 read(u32 offset, u32 size) = 0;
   virtual void write(u32 offset, u32 value, u32 size) = 0;
   virtual const char* name() const = 0;
@@ -151,8 +154,9 @@ class Hardware {
   u32 fifo_base() const { return fifo_base_; }
   u32 fifo_end() const { return fifo_end_; }
   u32 fifo_write_pointer() const { return fifo_wptr_; }
-  // Called after each 32-byte burst lands in RAM (the GPU hooks this).
-  std::function<void()> on_gather_burst;
+  // Called after each 32-byte burst lands in RAM (the GPU hooks this); the
+  // pointer is the burst in RAM.
+  std::function<void(const u8*)> on_gather_burst;
 
   // CPU access to the EFB window (0xC8000000-0xC8FFFFFF; the GPU hooks these).
   std::function<u32(u32 addr)> on_efb_read;

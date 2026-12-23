@@ -190,9 +190,9 @@ void FrameQueue::wait_for_room() {
   if (pending_.load(std::memory_order_acquire) < max_pending_) return;
   std::unique_lock lock(mutex_);
   if (frames_.size() < max_pending_) return;
-  os::g_guest_wait.set("waiting for the renderer to take a frame");
+  os::g_gx_wait.set("waiting for the renderer to take a frame");
   cv_.wait(lock, [this] { return frames_.size() < max_pending_; });
-  os::g_guest_wait.set(nullptr);
+  os::g_gx_wait.set(nullptr);
 }
 
 std::unique_ptr<gx::Frame> FrameQueue::recycle() {
