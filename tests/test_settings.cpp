@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //
-// Unit tests for the player's settings (runtime/app/settings.h), the save
-// card folder (runtime/triforce/card_folder.h) and reboot files
-// (runtime/os/reboot.h).
+// Unit tests for the player's settings (runtime/app/settings.h), how the
+// version is shown (runtime/app/version.h), the save card folder
+// (runtime/triforce/card_folder.h) and reboot files (runtime/os/reboot.h).
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <doctest.h>
 
@@ -10,6 +10,7 @@
 #include <fstream>
 
 #include "app/settings.h"
+#include "app/version.h"
 #include "os/atomic_file.h"
 #include "os/reboot.h"
 #include "triforce/card_folder.h"
@@ -25,6 +26,13 @@ fs::path temp_dir(const char* name) { return opengp_test::temp_dir(name); }
 void write(const fs::path& path, const std::string& text) { std::ofstream(path, std::ios::binary) << text; }
 
 }  // namespace
+
+TEST_CASE("a beta build's version says that it is one") {
+  CHECK(app::version_name("1.1.3") == "OpenGP 1.1.3");
+  CHECK(app::version_name("1.1.3.2") == "OpenGP 1.1.3.2 beta");
+  CHECK(app::window_title("1.1.3", "Game") == "OpenGP - Game");
+  CHECK(app::window_title("1.1.3.2", "Game") == "OpenGP 1.1.3.2 beta - Game");
+}
 
 TEST_CASE("settings: a missing file keeps the defaults") {
   app::Settings s;
