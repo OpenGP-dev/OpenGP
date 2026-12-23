@@ -477,7 +477,7 @@ void Hardware::gather_write(const u8* bytes, u32 size) {
   else fifo_wptr_ += 32;
   gather_count_ -= 32;
   std::memmove(gather_buffer_.data(), gather_buffer_.data() + 32, gather_count_);
-  if (on_gather_burst) on_gather_burst();
+  if (on_gather_burst) on_gather_burst(dst);
 }
 
 }  // namespace hw

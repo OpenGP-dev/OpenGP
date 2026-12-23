@@ -151,8 +151,9 @@ class Hardware {
   u32 fifo_base() const { return fifo_base_; }
   u32 fifo_end() const { return fifo_end_; }
   u32 fifo_write_pointer() const { return fifo_wptr_; }
-  // Called after each 32-byte burst lands in RAM (the GPU hooks this).
-  std::function<void()> on_gather_burst;
+  // Called after each 32-byte burst lands in RAM (the GPU hooks this); the
+  // pointer is the burst in RAM.
+  std::function<void(const u8*)> on_gather_burst;
 
   // CPU access to the EFB window (0xC8000000-0xC8FFFFFF; the GPU hooks these).
   std::function<u32(u32 addr)> on_efb_read;
