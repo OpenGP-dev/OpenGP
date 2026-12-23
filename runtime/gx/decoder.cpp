@@ -74,8 +74,9 @@ u32 Decoder::vertex_size(u8 vat) const {
   return size;
 }
 
-std::size_t Decoder::run(std::span<const u8> data, bool in_display_list) {
+std::size_t Decoder::run(std::span<const u8> data, bool in_display_list, std::size_t* needed) {
   std::size_t pos = 0;
+  std::size_t need = 0;
   while (pos < data.size()) {
     const u8* p = data.data() + pos;
     const std::size_t left = data.size() - pos;
@@ -83,12 +84,18 @@ std::size_t Decoder::run(std::span<const u8> data, bool in_display_list) {
     std::size_t length = 1;
 
     if (op >= GX_PRIMITIVE_START && op < 0xC0) {
-      if (left < 3) break;
+      if (left < 3) {
+        need = 3;
+        break;
+      }
       const u16 count = be16(p + 1);
       const u8 vat = op & 7;
       const std::size_t bytes = std::size_t{count} * vertex_size(vat);
       length = 3 + bytes;
-      if (left < length) break;
+      if (left < length) {
+        need = length;
+        break;
+      }
       sink_.draw(static_cast<u8>((op >> 3) & 7), vat, count, std::span{p + 3, bytes});
     } else {
       switch (op) {
@@ -98,17 +105,33 @@ std::size_t Decoder::run(std::span<const u8> data, bool in_display_list) {
         case GX_INVALIDATE_VTX_CACHE: break;
         case GX_LOAD_CP_REG:
           length = 6;
-          if (left < length) return pos;
-          cp_[p[1]] = be32(p + 2);
-          vertex_sizes_.fill(0);
-          sink_.cp_write(p[1], be32(p + 2));
+          if (left < length) {
+            need = length;
+            goto done;
+          }
+          {
+            const u8 reg = p[1];
+            const u32 val = be32(p + 2);
+            if (cp_[reg] != val) {
+              cp_[reg] = val;
+              vertex_sizes_.fill(0);
+              ++cp_generation_;
+            }
+            sink_.cp_write(reg, val);
+          }
           break;
         case GX_LOAD_XF_REG: {
-          if (left < 5) return pos;
+          if (left < 5) {
+            need = 5;
+            goto done;
+          }
           const u32 header = be32(p + 1);
           const u32 count = ((header >> 16) & 0xF) + 1;
           length = 5 + 4 * std::size_t{count};
-          if (left < length) return pos;
+          if (left < length) {
+            need = length;
+            goto done;
+          }
           sink_.xf_write(static_cast<u16>(header), std::span{p + 5, 4 * std::size_t{count}});
           break;
         }
@@ -117,25 +140,34 @@ std::size_t Decoder::run(std::span<const u8> data, bool in_display_list) {
         case GX_LOAD_INDX_C:
         case GX_LOAD_INDX_D:
           length = 5;
-          if (left < length) return pos;
+          if (left < length) {
+            need = length;
+            goto done;
+          }
           sink_.indexed_load(op, be32(p + 1));
           break;
         case GX_CALL_DL: {
           length = 9;
-          if (left < length) return pos;
+          if (left < length) {
+            need = length;
+            goto done;
+          }
           const u32 address = be32(p + 1);
           const u32 size = be32(p + 5);
           if (in_display_list) {
             std::fprintf(stderr, "[gx] nested display list call ignored\n");
           } else if (const auto dl = read_dl_(context_, address, size); !dl.empty()) {
-            const std::size_t used = run(dl, true);
+            const std::size_t used = run(dl, true, nullptr);
             if (used != dl.size()) std::fprintf(stderr, "[gx] display list %08X: %zu of %u bytes decoded\n", address, used, size);
           }
           break;
         }
         case GX_LOAD_BP_REG: {
           length = 5;
-          if (left < length) return pos;
+          if (left < length) {
+            need = length;
+            goto done;
+          }
           const u32 v = be32(p + 1);
           sink_.bp_write(static_cast<u8>(v >> 24), v & 0xFFFFFF);
           break;
@@ -149,6 +181,8 @@ std::size_t Decoder::run(std::span<const u8> data, bool in_display_list) {
     pos += length;
     ++commands_;
   }
+done:
+  if (needed) *needed = need;
   return pos;
 }
 

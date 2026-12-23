@@ -56,6 +56,8 @@ class FrameQueue final : public gx::FrameOutput {
  public:
   explicit FrameQueue(std::size_t max_pending = 2) : max_pending_(max_pending) {}
   void submit(std::unique_ptr<gx::Frame> frame) override;
+  bool has_room() const override { return pending_.load(std::memory_order_acquire) < max_pending_; }
+  bool supports_gpu_vertices() const override { return true; }
   void wait_for_room() override;
   std::unique_ptr<gx::Frame> recycle() override;
   // Waits up to `timeout_ms` for a frame; returns nullptr if none came.
@@ -145,9 +147,9 @@ class Renderer {
   void render(const gx::Frame& frame, Image* capture = nullptr, bool present = true);
 
   const char* driver() const;
-  u32 live_textures() const { return static_cast<u32>(textures_.size()); }
+  u32 live_textures() const { return live_texture_count_; }
   u32 live_pipelines() const { return static_cast<u32>(tev_pipelines_.size() + clear_pipelines_.size()); }
-  u64 live_texture_bytes() const;
+  u64 live_texture_bytes() const { return live_texture_bytes_; }
 
  private:
   struct Texture {
@@ -199,13 +201,18 @@ class Renderer {
   SDL_GPUTexture* white_ = nullptr;  // bound where no texture is
 
   SDL_GPUShader* tev_vs_ = nullptr;
+  SDL_GPUShader* tev_fast_vs_ = nullptr;
+  SDL_GPUShader* tev_lit_vs_ = nullptr;
   SDL_GPUShader* tev_fs_ = nullptr;
   SDL_GPUShader* tev_fs_early_ = nullptr;
+  SDL_GPUShader* tev_fs_simple_ = nullptr;
+  SDL_GPUShader* tev_fs_simple_early_ = nullptr;
   SDL_GPUShader* fullscreen_vs_ = nullptr;
   SDL_GPUShader* copy_fs_ = nullptr;
   SDL_GPUShader* color_fs_ = nullptr;
   SDL_GPUShader* blit_fs_ = nullptr;
   SDL_GPUShader* sample_fs_ = nullptr;
+  SDL_GPUShader* read_depth_fs_ = nullptr;
   SDL_GPUGraphicsPipeline* read_color_pipeline_ = nullptr;
   SDL_GPUGraphicsPipeline* read_depth_pipeline_ = nullptr;
   SDL_GPUTexture* read_color_ = nullptr;  // EFB read back at native resolution
@@ -231,7 +238,18 @@ class Renderer {
   std::unordered_map<u32, SDL_GPUGraphicsPipeline*> tev_pipelines_;
   std::unordered_map<u32, SDL_GPUGraphicsPipeline*> clear_pipelines_;
   std::unordered_map<u64, SDL_GPUSampler*> samplers_;
-  std::unordered_map<u32, Texture> textures_;
+  // Direct-indexed by texture handle (Frontend recycles handles after release).
+  std::vector<Texture> textures_;
+  u32 live_texture_count_ = 0;
+  u64 live_texture_bytes_ = 0;
+  const Texture* find_texture(u32 h) const {
+    return (h < textures_.size() && textures_[h].texture) ? &textures_[h] : nullptr;
+  }
+  Texture* find_texture(u32 h) {
+    return (h < textures_.size() && textures_[h].texture) ? &textures_[h] : nullptr;
+  }
+  void set_texture(u32 h, Texture t);
+  void erase_texture(u32 h);
   // Released decoded textures, kept for reuse by later textures of the same
   // size: creating one costs a command buffer submission in SDL's Vulkan
   // backend (about 75 us), and a course start creates dozens.
@@ -248,8 +266,10 @@ class Renderer {
   void release_texture(const Texture& t);
 
   SDL_GPUBuffer* vertex_buffer_ = nullptr;
+  SDL_GPUBuffer* fast_vertex_buffer_ = nullptr;
+  SDL_GPUBuffer* full_vertex_buffer_ = nullptr;
   SDL_GPUBuffer* index_buffer_ = nullptr;
-  u32 vertex_capacity_ = 0, index_capacity_ = 0;
+  u32 vertex_capacity_ = 0, fast_vertex_capacity_ = 0, full_vertex_capacity_ = 0, index_capacity_ = 0;
   SDL_GPUTransferBuffer* transfer_ = nullptr;
   u32 transfer_capacity_ = 0;
 
@@ -258,8 +278,17 @@ class Renderer {
   SDL_GPURenderPass* pass_ = nullptr;
   bool pass_is_efb_ = false;
   SDL_GPUGraphicsPipeline* bound_pipeline_ = nullptr;
-  bool vertices_bound_ = false;  // in this EFB pass
+  int bound_vertex_mode_ = -1;  // -1 unbound, else static_cast<int>(VertexMode)
+  bool index_bound_ = false;
   u32 pushed_uniforms_ = ~0u;
+  int pushed_vmode_ = -1;
+  u32 pushed_vu_ = ~0u;
+  u32 pushed_palette_ = ~0u;
+  int last_scissor_[4] = {};
+  bool has_scissor_ = false;
+  SDL_GPUTexture* bound_tex_[8] = {};
+  SDL_GPUSampler* bound_samp_[8] = {};
+  u32 bound_sampler_count_ = 0;
 };
 
 // Writes an RGBA8 image as a PNG file.

@@ -163,6 +163,7 @@ class Hardware {
   u32 mmio_read(u32 addr, u32 size);
   void mmio_write(u32 addr, u32 value, u32 size);
   void gather_write(const u8* bytes, u32 size);
+  void flush_gather_burst();
   void update_pending();
   void timer_loop();
   u64 host_ticks() const;
@@ -176,9 +177,11 @@ class Hardware {
   std::recursive_mutex mutex_;
 
   struct Mapping {
-    u32 base, size;
-    Device* device;
+    u32 base = 0, size = 0;
+    Device* device = nullptr;
   };
+  static constexpr u32 kIoTableSlots = 32;  // 1 KiB slots covering 0xCC000000..0xCC007FFF
+  std::array<Mapping, kIoTableSlots> io_table_{};
   std::vector<std::unique_ptr<Device>> devices_;
   std::vector<Mapping> mappings_;
 

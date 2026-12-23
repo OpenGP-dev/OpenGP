@@ -21,6 +21,7 @@ layout(location = 2) in vec3 v_tex[8];
 layout(location = 0) out vec4 out_color;
 
 layout(set = 2, binding = 0) uniform sampler2D tex0;
+#ifndef SIMPLE_TEV
 layout(set = 2, binding = 1) uniform sampler2D tex1;
 layout(set = 2, binding = 2) uniform sampler2D tex2;
 layout(set = 2, binding = 3) uniform sampler2D tex3;
@@ -28,6 +29,7 @@ layout(set = 2, binding = 4) uniform sampler2D tex4;
 layout(set = 2, binding = 5) uniform sampler2D tex5;
 layout(set = 2, binding = 6) uniform sampler2D tex6;
 layout(set = 2, binding = 7) uniform sampler2D tex7;
+#endif
 
 // Must match gx::PixelUniforms (runtime/gx/frame.h).
 layout(std140, set = 3, binding = 0) uniform PixelBlock {
@@ -67,6 +69,11 @@ int idot(ivec3 a, ivec3 b) {
 
 // Samples texture map `map` at fixed-point texel coordinates (1/128 texel).
 ivec4 sample_tex(uint map, ivec2 uv) {
+#ifdef SIMPLE_TEV
+  vec2 coords = vec2(uv) * (1.0 / (vec2(texsize[0].xy) * 128.0));
+  vec4 c = texture(tex0, coords);
+  return ivec4(round(c * 255.0));
+#else
   vec2 coords = vec2(uv) / (vec2(texsize[map].xy) * 128.0);
   vec4 c;
   switch (map) {
@@ -80,6 +87,7 @@ ivec4 sample_tex(uint map, ivec2 uv) {
     default: c = texture(tex7, coords); break;
   }
   return ivec4(round(c * 255.0));
+#endif
 }
 
 // Colour channel swap table `s`.
@@ -189,12 +197,21 @@ void main() {
 
   // Texture coordinates in fixed point (1/128 texel).
   // Only the coordinates the draw has (all the reads below are of those).
+#ifdef SIMPLE_TEV
+  ivec2 uv0 = ivec2(0);
+  if (num_texgens != 0u) {
+    vec3 t = v_tex[0];
+    vec2 st = t.z == 0.0 ? t.xy : t.xy / t.z;
+    uv0 = ivec2(st * vec2(tcscale[0].xy) * 128.0);
+  }
+#else
   ivec2 uv[8] = ivec2[8](ivec2(0), ivec2(0), ivec2(0), ivec2(0), ivec2(0), ivec2(0), ivec2(0), ivec2(0));
   for (int i = 0; i < int(min(num_texgens, 8u)); ++i) {
     vec3 t = v_tex[i];
     vec2 st = t.z == 0.0 ? t.xy : t.xy / t.z;
     uv[i] = ivec2(st * vec2(tcscale[i].xy) * 128.0);
   }
+#endif
 
   for (uint stage = 0u; stage <= num_stages; ++stage) {
     uint cc = stages[stage].x;
@@ -204,6 +221,14 @@ void main() {
 
     // ---- Texturing (with indirect coordinates) ----
     if (num_texgens != 0u) {
+#ifdef SIMPLE_TEV
+      if ((order & 64u) != 0u) {
+        raw_tex = sample_tex(0u, uv0);
+        g_tex = swizzle(bitfieldExtract(ac, 2, 2), raw_tex);
+      } else {
+        g_tex = ivec4(255);
+      }
+#else
       uint tc = bitfieldExtract(order, 3, 3);
       ivec2 fixed_uv = uv[tc < num_texgens ? tc : 0u];
       uint tevind = stages[stage].z;
@@ -270,6 +295,7 @@ void main() {
       } else {
         g_tex = ivec4(255);
       }
+#endif
     }
 
     // ---- Rasterised colour and konst for this stage ----
@@ -388,6 +414,7 @@ void main() {
     result.rgb = (result.rgb * (256 - ifog) + fog_color.rgb * ifog) >> 8;
   }
 
+#ifndef SIMPLE_TEV
   // ---- Logic ops (approximated; only the ones that ignore the framebuffer) ----
   uint logic = misc2.w;
   if ((logic & 16u) != 0u) {
@@ -398,6 +425,7 @@ void main() {
       default: break;
     }
   }
+#endif
 
   out_color.rgb = vec3(result.rgb) / 255.0;
   uint dst_alpha = misc2.x;

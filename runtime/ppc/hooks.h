@@ -50,6 +50,13 @@ extern std::atomic<bool> g_interrupt_pending;
 // The default gather-pipe hook appends here (used by tests until the GPU exists).
 extern std::vector<u8> g_default_gather_pipe;
 
+// Fast-path inline write-gather buffer installed by Hardware::start(). When
+// non-null, Mem::GatherPipe writes go straight into this 64-byte buffer and
+// call g_gather_flush() once 32 bytes have accumulated; reset_hooks() clears it.
+extern u8* g_gather_buf;
+extern u32* g_gather_pos;
+extern void (*g_gather_flush)();
+
 // Restores the default hooks.
 void reset_hooks();
 

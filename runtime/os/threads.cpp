@@ -3,9 +3,12 @@
 #include "os/threads.h"
 
 #include <chrono>
+#include <cstddef>
 #include <cstdio>
+#include <cstring>
 #include <string>
 #include <thread>
+#include <type_traits>
 
 #include "os/crash.h"
 #include "os/thread_priority.h"
@@ -49,12 +52,27 @@ thread_local HostThread* t_self = nullptr;
 // Processor-wide state that is not per-thread: SPRs other than the GQRs
 // (which the SDK saves per context) and the exception save registers.
 void copy_global_state(const ppc::Context& from, ppc::Context& to) {
-  for (u32 i = 0; i < 1024; ++i) {
-    if ((i >= ppc::spr::GQR0 && i < ppc::spr::GQR0 + 8) || i == ppc::spr::SRR0 || i == ppc::spr::SRR1) continue;
-    to.spr[i] = from.spr[i];
-  }
-  for (u32 i = 0; i < 16; ++i) to.sr[i] = from.sr[i];
+  u32 gqr[8];
+  std::memcpy(gqr, &to.spr[ppc::spr::GQR0], sizeof(gqr));
+  const u32 srr0 = to.spr[ppc::spr::SRR0];
+  const u32 srr1 = to.spr[ppc::spr::SRR1];
+  std::memcpy(to.spr, from.spr, sizeof(to.spr));
+  std::memcpy(&to.spr[ppc::spr::GQR0], gqr, sizeof(gqr));
+  to.spr[ppc::spr::SRR0] = srr0;
+  to.spr[ppc::spr::SRR1] = srr1;
+  std::memcpy(to.sr, from.sr, sizeof(to.sr));
 }
+
+// Per-thread portion of ppc::Context saved/restored across exception delivery,
+// leaving global SPRs and segment registers in place (avoids copying 4 KiB of
+// spr[1024] three times on every interrupt).
+struct SavedThreadState {
+  static_assert(std::is_standard_layout_v<ppc::Context> && std::is_trivially_copyable_v<ppc::Context>);
+  alignas(16) u8 regs[offsetof(ppc::Context, sr)];
+  u32 gqr[8];
+  u32 srr0, srr1;
+  u32 msr;
+};
 
 }  // namespace
 
@@ -269,7 +287,12 @@ void ThreadManager::deliver(ppc::Context& ctx, hw::Exception e) {
   const u16 state = ppc::load_be<u16>(base_ + cur + CTX_STATE);
   ppc::store_be<u16>(base_ + cur + CTX_STATE, static_cast<u16>(state | CTX_STATE_EXC));
 
-  const ppc::Context saved = ctx;
+  SavedThreadState saved;
+  std::memcpy(saved.regs, &ctx, sizeof(saved.regs));
+  std::memcpy(saved.gqr, &ctx.spr[ppc::spr::GQR0], sizeof(saved.gqr));
+  saved.srr0 = ctx.spr[ppc::spr::SRR0];
+  saved.srr1 = ctx.spr[ppc::spr::SRR1];
+  saved.msr = ctx.msr;
   const bool prev_in_interrupt = self->in_interrupt;
   const u32 prev_interrupt_ctx = self->interrupt_ctx;
   self->in_interrupt = true;
@@ -288,10 +311,11 @@ void ThreadManager::deliver(ppc::Context& ctx, hw::Exception e) {
     ++exception_returns_;  // resumed after a thread switch inside the handler
   }
 
-  // Restore the interrupted state, keeping processor-wide SPR changes.
-  ppc::Context after = ctx;
-  ctx = saved;
-  copy_global_state(after, ctx);
+  // Restore the interrupted per-thread state, preserving any global SPR/SR updates.
+  std::memcpy(&ctx, saved.regs, sizeof(saved.regs));
+  std::memcpy(&ctx.spr[ppc::spr::GQR0], saved.gqr, sizeof(saved.gqr));
+  ctx.spr[ppc::spr::SRR0] = saved.srr0;
+  ctx.spr[ppc::spr::SRR1] = saved.srr1;
   self->in_interrupt = prev_in_interrupt;
   self->interrupt_ctx = prev_interrupt_ctx;
 }

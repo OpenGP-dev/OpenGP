@@ -606,3 +606,68 @@ TEST_CASE_FIXTURE(Fixture, "interpreter runs a small function") {
   CHECK(c.gpr[3] == 55u);
   CHECK(c.ctr == 0u);
 }
+
+TEST_CASE("FP fast paths match exact Gekko semantics") {
+  // convert_to_double: normal, subnormal, +-0, +-inf, QNaN, SNaN (SNaN quiet bit preserved).
+  const u32 single_bits[] = {
+      0x00000000u, 0x80000000u,  // +-0
+      0x00000001u, 0x80000001u,  // smallest subnormal
+      0x007FFFFFu, 0x807FFFFFu,  // largest subnormal
+      0x00800000u, 0x3F800000u,  // smallest normal, 1.0
+      0x7F7FFFFFu, 0xFF7FFFFFu,  // +-FLT_MAX
+      0x7F800000u, 0xFF800000u,  // +-Inf
+      0x7FC00001u, 0xFFC01234u,  // QNaN payloads
+      0x7F800001u, 0xFF801234u,  // SNaN payloads (must NOT be quieted)
+  };
+  for (u32 v : single_bits) {
+    // Reference Dolphin bit manipulation formula.
+    const u64 x = v;
+    const u64 exp = (x >> 23) & 0xff;
+    const u64 frac = x & 0x007fffff;
+    u64 expected;
+    if (exp > 0 && exp < 255) {
+      const u64 y = !(exp >> 7);
+      const u64 z = (y << 61) | (y << 60) | (y << 59);
+      expected = ((x & 0xc0000000ULL) << 32) | z | ((x & 0x3fffffffULL) << 29);
+    } else if (exp == 0 && frac != 0) {
+      u64 e = 897;
+      u64 f = frac;
+      while ((f & 0x00800000) == 0) {
+        f <<= 1;
+        --e;
+      }
+      f &= ~0x00800000ULL;
+      expected = ((x & 0x80000000ULL) << 32) | (e << 52) | (f << 29);
+    } else {
+      const u64 y = exp >> 7;
+      const u64 z = (y << 61) | (y << 60) | (y << 59);
+      expected = ((x & 0xc0000000ULL) << 32) | z | ((x & 0x3fffffffULL) << 29);
+    }
+    CHECK(fp::convert_to_double(v) == expected);
+  }
+
+  // ni_madd_msub fast path vs slow reference across single & double cases (including ties & NaNs).
+  const double vals[] = {
+      0.0, -0.0, 1.0, -1.0, 0.5, -0.25, 1.5, 3.141592502593994, -1e-20, 1e20,
+      1.0 + 1.0 / (1ULL << 23), 1.0 + 1.0 / (1ULL << 24), 1.0 + 1.0 / (1ULL << 25),
+      1.0 + 1.0 / (1ULL << 40),  // >28 mantissa bits -> slow path
+      std::numeric_limits<double>::infinity(), -std::numeric_limits<double>::infinity(),
+      std::bit_cast<double>(0x7FF8000000000011ULL),  // QNaN A
+      std::bit_cast<double>(0x7FF0000000000022ULL),  // SNaN B
+      std::bit_cast<double>(0x7FF8000000000033ULL),  // QNaN C
+  };
+  for (double a : vals) {
+    for (double cv : vals) {
+      for (double b : vals) {
+        CHECK(std::bit_cast<u64>(fp::ni_madd_msub<false, true>(a, cv, b)) ==
+              std::bit_cast<u64>(fp::ni_madd_msub_slow(a, cv, b, false, true)));
+        CHECK(std::bit_cast<u64>(fp::ni_madd_msub<true, true>(a, cv, b)) ==
+              std::bit_cast<u64>(fp::ni_madd_msub_slow(a, cv, b, true, true)));
+        CHECK(std::bit_cast<u64>(fp::ni_madd_msub<false, false>(a, cv, b)) ==
+              std::bit_cast<u64>(fp::ni_madd_msub_slow(a, cv, b, false, false)));
+        CHECK(std::bit_cast<u64>(fp::ni_madd_msub<true, false>(a, cv, b)) ==
+              std::bit_cast<u64>(fp::ni_madd_msub_slow(a, cv, b, true, false)));
+      }
+    }
+  }
+}

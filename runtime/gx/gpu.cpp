@@ -6,6 +6,7 @@
 #include "gx/gpu.h"
 
 #include <cstdio>
+#include <cstring>
 
 namespace gx {
 
@@ -191,10 +192,9 @@ void Gpu::cp_reg_write(u32 offset, u16 v) {
 }
 
 void Gpu::on_gather_burst() {
-  // Before taking the hardware's lock: while the game waits for the
-  // renderer, the machine's timers and other devices go on.
+  // Only the thread running guest code touches Gpu state; Hardware::set_interrupt
+  // locks hw_.mutex() internally when an interrupt state actually changes.
   frontend_.wait_for_output();
-  std::lock_guard lock(hw_.mutex());
   if (cp_ctrl_ & CTRL_GP_LINK) {
     // Linked: the CPU is writing into the FIFO the GPU reads.
     wptr_ = wptr_ == end_ ? base_ : wptr_ + 32;
@@ -214,11 +214,38 @@ void Gpu::run() {
       rw_distance_ = 0;
       break;
     }
-    pending_.insert(pending_.end(), src, src + 32);
     rptr_ = rptr_ == end_ ? base_ : rptr_ + 32;
     rw_distance_ -= 32;
-    const std::size_t used = decoder_.run(pending_);
-    pending_.erase(pending_.begin(), pending_.begin() + static_cast<std::ptrdiff_t>(used));
+
+    if (pending_.empty()) {
+      std::size_t needed = 0;
+      const std::size_t used = decoder_.run(std::span{src, 32}, &needed);
+      if (used < 32) {
+        pending_.insert(pending_.end(), src + used, src + 32);
+        pending_pos_ = 0;
+        needed_bytes_ = needed;
+      }
+      continue;
+    }
+
+    pending_.insert(pending_.end(), src, src + 32);
+    const std::size_t avail = pending_.size() - pending_pos_;
+    if (avail < needed_bytes_) continue;
+
+    std::size_t needed = 0;
+    const std::size_t used = decoder_.run(std::span{pending_.data() + pending_pos_, avail}, &needed);
+    pending_pos_ += used;
+    needed_bytes_ = needed;
+    if (pending_pos_ == pending_.size()) {
+      pending_.clear();
+      pending_pos_ = 0;
+      needed_bytes_ = 0;
+    } else if (pending_pos_ >= 4096) {
+      const std::size_t rem = pending_.size() - pending_pos_;
+      std::memmove(pending_.data(), pending_.data() + pending_pos_, rem);
+      pending_.resize(rem);
+      pending_pos_ = 0;
+    }
   }
   update_cp_interrupt();
   running_ = false;
@@ -290,7 +317,7 @@ void Gpu::bp_write(u8 reg, u32 value) {
 void Gpu::draw(u8 primitive, u8 vat, u16 count, std::span<const u8> vertices) {
   // Only the thread running the game writes it: no locked add.
   draws_.store(draws_.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
-  frontend_.draw(primitive, vat, count, vertices, decoder_.cp_regs());
+  frontend_.draw(primitive, vat, count, vertices, decoder_.cp_regs(), decoder_.cp_generation());
 }
 
 }  // namespace gx

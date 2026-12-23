@@ -82,12 +82,26 @@ enum class Mem {
   Checked,     // unknown: test for the I/O page and the EFB at runtime
 };
 
+// Force-inlining for tiny per-instruction helpers in recompiled code: GCC and
+// Clang otherwise stop inlining hot PPC instructions in large generated files,
+// preventing constant register/flag folding and spilling guest state to memory.
+#if defined(_MSC_VER) && !defined(__clang__)
+#define PPC_INLINE __forceinline
+#define PPC_COLD __declspec(noinline)
+#else
+#define PPC_INLINE inline __attribute__((always_inline))
+#define PPC_COLD __attribute__((noinline, cold))
+#endif
+
 // Hardware registers, or the CPU's window onto the EFB (0xC8000000-0xC8FFFFFF).
-inline bool is_io(u32 addr) { return (addr >> 16) == (IO_BASE >> 16) || (addr >> 24) == 0xC8; }
-inline bool is_gather_pipe(u32 addr) { return (addr & 0xFFFFF000) == GATHER_PIPE_BASE; }
+PPC_INLINE bool is_io(u32 addr) { return (addr >> 16) == (IO_BASE >> 16) || (addr >> 24) == 0xC8; }
+// Fast superset check covering 0xC8000000-0xCCFFFFFF (no valid RAM lives in this
+// range, so a single subtract+compare filters all RAM accesses on the hot path).
+PPC_INLINE bool is_io_fast(u32 addr) { return (addr - 0xC8000000u) < 0x05000000u; }
+PPC_INLINE bool is_gather_pipe(u32 addr) { return (addr & 0xFFFFF000) == GATHER_PIPE_BASE; }
 
 template <typename T>
-inline T byteswap_value(T v) {
+PPC_INLINE T byteswap_value(T v) {
   if constexpr (sizeof(T) == 1) {
     return v;
   } else if constexpr (sizeof(T) == 2) {
@@ -100,45 +114,58 @@ inline T byteswap_value(T v) {
 }
 
 template <typename T>
-inline T load_be(const u8* p) {
+PPC_INLINE T load_be(const u8* p) {
   T v;
   std::memcpy(&v, p, sizeof(T));
   return byteswap_value(v);
 }
 
 template <typename T>
-inline void store_be(u8* p, T v) {
+PPC_INLINE void store_be(u8* p, T v) {
   v = byteswap_value(v);
   std::memcpy(p, &v, sizeof(T));
 }
 
 // I/O slow paths (memory.cpp).
-u64 io_read(u32 addr, u32 size);
-void io_write(u32 addr, u64 value, u32 size);
+PPC_COLD u64 io_read(u32 addr, u32 size);
+PPC_COLD void io_write(u32 addr, u64 value, u32 size);
 
 template <Mem K, typename T>
-inline T read(u8* base, u32 addr) {
+PPC_INLINE T read(u8* base, u32 addr) {
   if constexpr (K == Mem::Ram) {
     return load_be<T>(base + addr);
   } else if constexpr (K == Mem::Mmio || K == Mem::GatherPipe) {
     return static_cast<T>(io_read(addr, sizeof(T)));
   } else {
-    if (is_io(addr)) [[unlikely]]
-      return static_cast<T>(io_read(addr, sizeof(T)));
+    if (is_io_fast(addr)) [[unlikely]] {
+      if (is_io(addr)) return static_cast<T>(io_read(addr, sizeof(T)));
+    }
     return load_be<T>(base + addr);
   }
 }
 
 template <Mem K, typename T>
-inline void write(u8* base, u32 addr, T value) {
+PPC_INLINE void write(u8* base, u32 addr, T value) {
   if constexpr (K == Mem::Ram) {
     store_be<T>(base + addr, value);
-  } else if constexpr (K == Mem::Mmio || K == Mem::GatherPipe) {
+  } else if constexpr (K == Mem::GatherPipe) {
+    if (g_gather_buf) [[likely]] {
+      u32 pos = *g_gather_pos;
+      store_be<T>(g_gather_buf + pos, value);
+      pos += sizeof(T);
+      *g_gather_pos = pos;
+      if (pos >= 32) [[unlikely]] g_gather_flush();
+      return;
+    }
+    io_write(addr, static_cast<u64>(value), sizeof(T));
+  } else if constexpr (K == Mem::Mmio) {
     io_write(addr, static_cast<u64>(value), sizeof(T));
   } else {
-    if (is_io(addr)) [[unlikely]] {
-      io_write(addr, static_cast<u64>(value), sizeof(T));
-      return;
+    if (is_io_fast(addr)) [[unlikely]] {
+      if (is_io(addr)) {
+        io_write(addr, static_cast<u64>(value), sizeof(T));
+        return;
+      }
     }
     store_be<T>(base + addr, value);
   }

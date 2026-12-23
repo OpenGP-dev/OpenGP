@@ -40,6 +40,73 @@ constexpr std::array<BaseAndDec, 32> fres_expected = {{
 
 }  // namespace
 
+double force_25bit_subnormal(u64 integral) {
+  const u64 fraction = integral & DOUBLE_FRAC;
+  s64 keep_mask = static_cast<s64>(0xFFFFFFFFF8000000ULL);
+  u64 round = 0x8000000ULL;
+  const u32 shift = static_cast<u32>(std::countl_zero(fraction)) - (63 - 52);
+  keep_mask >>= shift;
+  round >>= shift;
+  integral = (integral & static_cast<u64>(keep_mask)) + (integral & round);
+  return std::bit_cast<double>(integral);
+}
+
+double ni_nan2(double a, double b) {
+  if (std::isnan(a)) return make_quiet(a);
+  if (std::isnan(b)) return make_quiet(b);
+  return PPC_NAN;
+}
+
+double ni_madd_msub_slow(double a, double c, double b, bool sub, bool single) {
+  const double b_sign = sub ? -b : b;
+  double result;
+  if (!single) {
+    result = std::fma(a, c, b_sign);
+  } else {
+    const double c_round = force_25bit(c);
+    result = std::fma(a, c_round, b_sign);
+    const u64 result_bits = std::bit_cast<u64>(result);
+    constexpr u64 D_MASK = 0x000000001fffffffULL;
+    constexpr u64 EVEN_TIE = 0x0000000010000000ULL;
+    if ((result_bits & D_MASK) == EVEN_TIE) {
+      const double a_prime = b_sign - result;
+      const double b_prime = result + a_prime;
+      const double delta_a = std::fma(a, c_round, a_prime);
+      const double delta_b = b_sign - b_prime;
+      const double error = delta_a + delta_b;
+      if (error != 0.0) {
+        if ((error > 0.0) == (result > 0.0))
+          result = std::bit_cast<double>(result_bits + 1);
+        else
+          result = std::bit_cast<double>(result_bits - 1);
+      }
+    }
+  }
+  if (std::isnan(result)) {
+    if (std::isnan(a)) return make_quiet(a);
+    if (std::isnan(b)) return make_quiet(b);
+    if (std::isnan(c)) return make_quiet(c);
+    return PPC_NAN;
+  }
+  return result;
+}
+
+u32 convert_to_single_subnormal(u64 x) {
+  const u32 exp = static_cast<u32>((x >> 52) & 0x7ff);
+  u32 t = static_cast<u32>(0x80000000u | ((x & DOUBLE_FRAC) >> 21));
+  t = t >> (905 - exp);
+  t |= static_cast<u32>((x >> 32) & 0x80000000u);
+  return t;
+}
+
+u64 convert_to_double_special(u32 value) {
+  const u64 x = value;
+  const u64 exp = (x >> 23) & 0xff;
+  const u64 y = exp >> 7;
+  const u64 z = (y << 61) | (y << 60) | (y << 59);
+  return ((x & 0xc0000000ULL) << 32) | z | ((x & 0x3fffffffULL) << 29);
+}
+
 double approximate_reciprocal_square_root(double val) {
   s64 integral = std::bit_cast<s64>(val);
   s64 mantissa = integral & ((1LL << 52) - 1);

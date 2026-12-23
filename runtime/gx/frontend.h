@@ -51,7 +51,7 @@ class Frontend {
   void set_output(FrameOutput* output) { output_ = output; }
   // Waits while the output is too far behind (see FrameOutput::wait_for_room).
   void wait_for_output() {
-    if (!output_) return;
+    if (!output_ || output_->has_room()) return;
     const auto start = std::chrono::steady_clock::now();
     output_->wait_for_room();
     stats_.wait_ns.fetch_add(static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -79,7 +79,7 @@ class Frontend {
   void bp_write(u8 reg, u32 value);
   void xf_write(u16 address, std::span<const u8> words);
   void indexed_load(u8 opcode, u32 value, const u32* cp);
-  void draw(u8 primitive, u8 vat, u16 count, std::span<const u8> vertices, const u32* cp);
+  void draw(u8 primitive, u8 vat, u16 count, std::span<const u8> vertices, const u32* cp, u32 cp_generation = 0);
 
   // CPU access to the EFB (0xC8000000-0xC8FFFFFF). Reads render everything
   // so far and read the EFB back (cached until the next draw).
@@ -109,10 +109,12 @@ class Frontend {
   void load_tlut();
   void preload_tmem();
 
-  u32 draw_state();
-  void build_uniforms(PixelUniforms& u) const;
+  u32 draw_state(VertexMode mode, u32 hw_cull);
+  void update_uniforms(u32 dirty);
   PipelineKey pipeline_key() const;
+  bool is_simple_tev() const;
   void scissor(s32* rect) const;
+  void flush_stats();
   u32 efb_width() const { return kEfbWidth + 2 * side_; }
   bool widen_2d(u32 first_vertex);
   void extend_edges(u32 first_vertex);
@@ -120,9 +122,22 @@ class Frontend {
   PixelFormat pixel_format() const { return static_cast<PixelFormat>(bits(bp_[BP_ZCOMPARE], 0, 3)); }
 
   TextureBinding bind_texture(u32 map, s32* size);
-  u32 new_handle() { return next_handle_++; }
+  u32 new_handle() {
+    if (!freed_handles_.empty() && freed_handles_.front().first + 4 <= frames_) {
+      const u32 h = freed_handles_.front().second;
+      freed_handles_.pop_front();
+      return h;
+    }
+    return next_handle_++;
+  }
+  void release_handle(Frame& f, u32 handle) {
+    f.releases.push_back(handle);
+    freed_handles_.emplace_back(frames_, handle);
+  }
 
-  void assemble(u8 primitive, u32 base, u16 count, const Viewport& vp);
+  void assemble(u8 primitive, u32 base, u16 count, const Viewport& vp, bool any_skip);
+  void assemble_gpu(u8 primitive, u32 base, u16 count, bool any_skip);
+  void emit_draw_cmd(Frame& f, u32 state, u32 first, u32 added, VertexMode mode, u32 vu, u32 mp);
 
   MemoryReader read_;
   void* context_;
@@ -163,13 +178,43 @@ class Frontend {
   std::vector<std::array<float, 4>, UninitAllocator<std::array<float, 4>>> clip_;
   std::vector<u8> skip_;
 
-  // State caching: rebuilt when registers change.
-  bool state_dirty_ = true;
-  bool textures_dirty_ = true;
+  // State caching: rebuilt incrementally when registers change.
+  enum DirtyBits : u32 {
+    DIRTY_PIPELINE = 1u << 0,
+    DIRTY_SCISSOR  = 1u << 1,
+    DIRTY_COLORS   = 1u << 2,
+    DIRTY_ALPHA    = 1u << 3,
+    DIRTY_TEXSIZE  = 1u << 4,
+    DIRTY_TCSCALE  = 1u << 5,
+    DIRTY_IND      = 1u << 6,
+    DIRTY_FOG      = 1u << 7,
+    DIRTY_STAGES   = 1u << 8,
+    DIRTY_ORDERS   = 1u << 9,
+    DIRTY_MISC2    = 1u << 10,
+    DIRTY_USED_TEX = 1u << 11,
+    DIRTY_UNIFORMS = DIRTY_COLORS | DIRTY_ALPHA | DIRTY_TEXSIZE | DIRTY_TCSCALE |
+                     DIRTY_IND | DIRTY_FOG | DIRTY_STAGES | DIRTY_ORDERS | DIRTY_MISC2,
+    DIRTY_ALL      = (1u << 12) - 1,
+  };
+  u32 dirty_mask_ = DIRTY_ALL;
+  u8 dirty_tex_mask_ = 0xFF;
+  u8 used_tex_mask_ = 0;
   DrawState state_;
   s32 texsizes_[8][2] = {};
-  u32 state_index_ = ~0u;  // index of state_ in the current frame's states
+  u32 state_index_ = ~0u;    // index of state_ in the current frame's states
+  u32 state_extra_ = 0;      // pipeline bits 23..27 of state_ (cull + vertex_mode + simple_tev)
+  bool simple_tev_ = false;
+  u32 uniform_index_ = ~0u;  // index of uniforms_ in the current frame's uniforms
+  u32 palette_gen_ = 0;      // xf_.pos_matrix_gen() of last pushed MatrixPalette
+  u32 palette_index_ = ~0u;  // index into current frame's matrix_palettes
+  // Cached GPU vertex uniform keys so consecutive strips in a mesh skip rebuild + memcmp.
+  u32 fast_vu_mia_ = ~0u, fast_vu_mgen_ = 0, fast_vu_rgen_ = 0, fast_vu_off_ = ~0u, fast_vu_idx_ = ~0u;
+  u32 lit_vu_rgen_ = 0, lit_vu_off_ = ~0u, lit_vu_idx_ = ~0u;
   PixelUniforms uniforms_{};
+
+  // Per-frame raw tick accumulators flushed into stats_ once per frame.
+  u64 frame_draw_ticks_ = 0, frame_state_ticks_ = 0, frame_texture_ticks_ = 0, frame_transform_ticks_ = 0;
+  u64 frame_vertices_ = 0;
 
   // Texture cache: decoded textures by content (address, format, size, data and palette hashes).
   struct CachedTexture {
@@ -188,16 +233,29 @@ class Frontend {
     bool xfb;
   };
   std::unordered_map<u32, CopiedTexture> copies_;
-  // Hashes of guest memory ranges (address, size) taken this frame. Hashing
-  // is the expensive part of binding a texture, and games bind the same ones
-  // many times a frame; memory is assumed not to change within a frame.
-  struct MemoryHash {
-    u64 frame;  // frames_ + 1 when taken
-    u64 hash;
+  // Hashes of guest memory ranges (address, size) taken this frame. Flat
+  // open-addressed cache avoids unordered_map node allocations and pointer chasing.
+  static constexpr u32 kMemHashSlots = 8192;
+  struct MemHashSlot {
+    u64 key = 0;
+    u64 frame = 0;  // frames_ + 1 when taken
+    u64 hash = 0;
   };
-  std::unordered_map<u64, MemoryHash> memory_hashes_;
+  std::vector<MemHashSlot> memory_hashes_;
   u64 memory_hash(const u8* data, u32 address, u32 size);
+
+  // Cached TMEM palette hashes, invalidated only when TMEM is written.
+  struct TlutHashEntry {
+    u32 gen = 0, offset = 0, bytes = 0;
+    u64 hash = 0;
+  };
+  u32 tlut_gen_ = 1;
+  u32 tlut_cache_next_ = 0;
+  std::array<TlutHashEntry, 8> tlut_cache_{};
+  u64 tlut_hash(u32 offset, u32 bytes);
+
   u32 next_handle_ = 1;
+  std::deque<std::pair<u64, u32>> freed_handles_;
   std::vector<u32> scratch_;
 
   // EFB contents read back for peeks (colour, depth). With OPENGP_EFB_SYNC,
@@ -207,6 +265,7 @@ class Frontend {
   struct EfbPeeks {
     std::shared_ptr<EfbReadback> current;
     std::deque<std::shared_ptr<EfbReadback>> pending;
+    std::vector<std::vector<u32>> free_buffers;  // recycled EFB readback pixel storage
     bool requested = false;  // this frame
   };
   EfbPeeks peeks_[2];
