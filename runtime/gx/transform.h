@@ -22,7 +22,6 @@
 
 namespace gx {
 
-
 struct TransformedVertex {
   float clip[4];     // projected position (GX clip space)
   u32 color[2];      // RGBA8 (red in the lowest byte), as the TEV sees them
@@ -67,8 +66,7 @@ class XfUnit {
 
   // Fast path for the common layout: unlit, perspective, one regular
   // position/texcoord texgen without abc1/stq (the first texture coordinate
-  // only). Computed from the decoded registers, no extra state (layout stays
-  // ABI-compatible with the precompiled game code).
+  // only).
   bool fast_unlit_tex1() const {
     return !lighting_ && !normals_ && perspective_ && num_texgens_ == 1 && texgens_[0].type == 0 &&
            (texgens_[0].source == 0 || texgens_[0].source == 5) && !texgens_[0].abc1 && !texgens_[0].stq;
@@ -88,8 +86,8 @@ class XfUnit {
   const float* fast_post_row() const { return &fmem_[XF_POST_MATRICES + texgens_[0].post_row * 4]; }
 
   // Fused-transform preconditions for the common lit layouts: perspective,
-  // normals, one or two regular texgens (normal only first, then texcoord 0),
-  // alpha channels unlit and at most one light per colour channel.
+  // normals, at most two regular texgens (from the position, the normal or
+  // texture coordinate 0) and unlit alpha channels.
   bool fast_lit_ok() const {
     if (!lighting_ || !normals_ || !perspective_) return false;
     if (num_colors_ < 1 || num_colors_ > 2) return false;

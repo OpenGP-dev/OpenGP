@@ -75,6 +75,10 @@ class Frontend {
   // (games/*/patches.cpp).
   static inline std::atomic<u32> g_widescreen_side{0};
 
+  // Tests: load and transform every vertex the general way, which the fused
+  // loops for common layouts must match to the bit.
+  void set_generic_vertices(bool on) { generic_vertices_ = on; }
+
   // Command stream input (see gx::Decoder). `cp` is the CP register file.
   void bp_write(u8 reg, u32 value);
   void xf_write(u16 address, std::span<const u8> words);
@@ -157,6 +161,7 @@ class Frontend {
   s32 tev_konst_[4][4] = {};   // konst colours K0-K3 (same registers, "constant" type)
 
   // Per-draw work
+  bool generic_vertices_ = false;
   VertexLoader loader_;
   InputVertex input_{};  // kept across vertices: absent normals reuse the last values
   // GX clip-space positions of the current draw (for culling).

@@ -1,6 +1,6 @@
 ## Unreleased
 
-- Heavy GP 1 and GP 2 scenes now hold ~60 FPS on slower CPUs: the GPU command processor and GX front end run on a worker thread alongside the game's CPU, and common unlit/lit vertex layouts use fused transform paths that output bit-identical vertices and indices
+- Heavy scenes run faster on PCs with a slower processor: OpenGP now prepares the picture on a second processor core while the game runs. Thank you to iuridiniz ([#85](https://github.com/OpenGP-dev/OpenGP/issues/85), [#86](https://github.com/OpenGP-dev/OpenGP/pull/86))
 
 ## 1.1.3 (22/12/2026)
 

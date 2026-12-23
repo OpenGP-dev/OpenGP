@@ -117,50 +117,6 @@ class VertexLoader {
   u32 fast_norm_stride() const { return array_stride_[ARRAY_NORMAL]; }
   u32 fast_color_type() const { return color_[0].type; }
   bool fast_has_tex() const { return num_tex_slots_ == 1; }
-  template <int ColorMode, bool HasTex>
-  GX_INLINE void load_fast_common(const u8* src, InputVertex& v) const {
-    constexpr std::array<u8, 4> kWhite{0xFF, 0xFF, 0xFF, 0xFF};
-    v.skip = false;
-    const u16 pi = be16(src);
-    src += 2;
-    if (pi == 0xFFFF) v.skip = true;
-    const u32 pa = (array_base_[ARRAY_POSITION] + u32{pi} * array_stride_[ARRAY_POSITION]) & 0x1FFFFFFF;
-    if (u64{pa} + 12 <= ram_size_) {
-      const u8* p = ram_ + pa;
-      v.pos[0] = std::bit_cast<float>(be32(p));
-      v.pos[1] = std::bit_cast<float>(be32(p + 4));
-      v.pos[2] = std::bit_cast<float>(be32(p + 8));
-    } else {
-      v.skip = true;
-    }
-    if constexpr (ColorMode == 2) {
-      v.color[0] = {src[0], src[1], src[2], src[3]};
-      src += 4;
-      v.color[1] = kWhite;
-    } else if constexpr (ColorMode == 3) {
-      const u16 ci = be16(src);
-      src += 2;
-      const u32 ca = (array_base_[ARRAY_COLOR0] + u32{ci} * array_stride_[ARRAY_COLOR0]) & 0x1FFFFFFF;
-      if (u64{ca} + 4 <= ram_size_) {
-        const u8* p = ram_ + ca;
-        v.color[0] = {p[0], p[1], p[2], p[3]};
-      } else {
-        v.color[0] = kWhite;
-      }
-      v.color[1] = kWhite;
-    }
-    if constexpr (HasTex) {
-      const u16 ti = be16(src);
-      const u32 ta = (array_base_[ARRAY_TEX0] + u32{ti} * array_stride_[ARRAY_TEX0]) & 0x1FFFFFFF;
-      if (u64{ta} + 8 <= ram_size_) {
-        const u8* p = ram_ + ta;
-        v.tex[0][0] = std::bit_cast<float>(be32(p));
-        v.tex[0][1] = std::bit_cast<float>(be32(p + 4));
-      } else {
-        v.tex[0][0] = v.tex[0][1] = 0.0f;
-      }
-    }
-  }
 
  private:
   enum : u32 { NOT_PRESENT = 0, DIRECT = 1, INDEX8 = 2, INDEX16 = 3 };

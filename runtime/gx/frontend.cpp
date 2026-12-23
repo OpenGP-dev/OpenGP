@@ -947,11 +947,11 @@ void Frontend::draw(u8 primitive, u8 vat, u16 count, std::span<const u8> vertice
   xf_.prepare();
   loader_.begin(mia, mib, input_);
   xf_.begin(t);
-  if (xf_.fast_unlit_tex1()) {
+  if (!generic_vertices_ && xf_.fast_unlit_tex1()) {
     const u32 load_mode = loader_.fast_common_layout();
     static constexpr float kDefaultTex[8][3] = {{0, 0, 1}, {0, 0, 1}, {0, 0, 1}, {0, 0, 1},
                                                  {0, 0, 1}, {0, 0, 1}, {0, 0, 1}, {0, 0, 1}};
-    if (load_mode != 0) {
+    if (load_mode >= 5) {  // with a texture coordinate
       // Fused loader + transform: the loader's fast layout has no matrix
       // indices, so every vertex of the draw uses the same position and
       // texture matrix rows. Hoist the matrices, projection, post matrix and
@@ -983,7 +983,6 @@ void Frontend::draw(u8 primitive, u8 vat, u16 count, std::span<const u8> vertice
       const bool need_col = need_col0 || need_col1;
       auto run_fused = [&](auto cm) __attribute__((always_inline)) {
         constexpr int CM = decltype(cm)::value;
-        constexpr bool HT = true;
         for (u32 i = 0; i < count; ++i) {
           const u8* src = vertices.data() + std::size_t{i} * stride;
           // Position: INDEX16 into the float3 array.
@@ -1015,16 +1014,13 @@ void Frontend::draw(u8 primitive, u8 vat, u16 count, std::span<const u8> vertice
           }
           // Texture coordinate 0 (INDEX16 float2).
           float tu = 0.0f, tv = 0.0f;
-          if constexpr (HT) {
-            const u16 ti = be16(src);
-            src += 2;
-            if (!src_pos) {
-              const u32 ta = (tex_base + u32{ti} * tex_stride) & 0x1FFFFFFF;
-              if (u64{ta} + 8 <= ram_size) {
-                const u8* p = ram + ta;
-                tu = std::bit_cast<float>(be32(p));
-                tv = std::bit_cast<float>(be32(p + 4));
-              }
+          const u16 ti = be16(src);
+          if (!src_pos) {
+            const u32 ta = (tex_base + u32{ti} * tex_stride) & 0x1FFFFFFF;
+            if (u64{ta} + 8 <= ram_size) {
+              const u8* p = ram + ta;
+              tu = std::bit_cast<float>(be32(p));
+              tv = std::bit_cast<float>(be32(p + 4));
             }
           }
           const float vx = m0 * x + m1 * y + m2 * z + m3;
@@ -1080,23 +1076,7 @@ void Frontend::draw(u8 primitive, u8 vat, u16 count, std::span<const u8> vertice
       };
       if (load_mode == 5) run_fused(std::integral_constant<int, 1>{});
       else if (load_mode == 6) run_fused(std::integral_constant<int, 2>{});
-      else if (load_mode == 7) run_fused(std::integral_constant<int, 3>{});
-      else {
-        for (u32 i = 0; i < count; ++i) {
-          loader_.load(vertices.data() + std::size_t{i} * stride, input_);
-          float clip[4], tex[3];
-          u32 color[2];
-          xf_.transform_unlit_tex1(input_, clip, color, tex);
-          Vertex& v = f.vertices[base + i];
-          vp.apply(clip, v.pos);
-          v.color[0] = color[0];
-          v.color[1] = color[1];
-          v.tex[0][0] = tex[0], v.tex[0][1] = tex[1], v.tex[0][2] = tex[2];
-          std::memcpy(&v.tex[1][0], kDefaultTex, sizeof(kDefaultTex) - 12);
-          std::memcpy(clip_[i].data(), clip, sizeof(clip));
-          skip_[i] = input_.skip;
-        }
-      }
+      else run_fused(std::integral_constant<int, 3>{});
     } else {
       for (u32 i = 0; i < count; ++i) {
         loader_.load(vertices.data() + std::size_t{i} * stride, input_);
@@ -1113,7 +1093,7 @@ void Frontend::draw(u8 primitive, u8 vat, u16 count, std::span<const u8> vertice
         skip_[i] = input_.skip;
       }
     }
-  } else if (xf_.fast_lit_ok() && loader_.fast_lit_layout()) {
+  } else if (!generic_vertices_ && xf_.fast_lit_ok() && loader_.fast_lit_layout()) {
     const u8* const ram = loader_.fast_ram_ptr();
     const u32 ram_size = loader_.fast_ram_size_v();
     const u32 pos_base = loader_.fast_pos_base(), pos_stride = loader_.fast_pos_stride();
@@ -1162,6 +1142,8 @@ void Frontend::draw(u8 primitive, u8 vat, u16 count, std::span<const u8> vertice
     const u32 col_idx_bytes = col_type == 2 ? 1u : col_type == 3 ? 2u : 0u;  // INDEX8=2, INDEX16=3
     const bool need_vcol = (ncolors > 0 && (c0_from || a0_from || (cl0 && am0_from))) ||
                            (ncolors > 1 && (c1_from || a1_from || (cl1 && am1_from)));
+    // The last normal loaded: a vertex without one, here or in a later draw, uses it.
+    FVec3 n0{input_.normal[0][0], input_.normal[0][1], input_.normal[0][2]};
     for (u32 i = 0; i < count; ++i) {
       const u8* src = vertices.data() + std::size_t{i} * stride;
       const u16 pi = be16(src);
@@ -1186,7 +1168,6 @@ void Frontend::draw(u8 primitive, u8 vat, u16 count, std::span<const u8> vertice
       } else {
         ni = *src++;
       }
-      FVec3 n0{0.0f, 0.0f, 0.0f};
       const u32 na = (norm_base + u32{ni} * norm_stride) & 0x1FFFFFFF;
       if (u64{na} + 12 <= ram_size) {
         const u8* p = ram + na;
@@ -1230,7 +1211,7 @@ void Frontend::draw(u8 primitive, u8 vat, u16 count, std::span<const u8> vertice
       // Normal matrix, normalised.
       FVec3 nw = f_mul33(nmptr, n0).normalized();
       // Colour channels: material/ambient constants or vertex bytes, lit by
-      // at most one light each.
+      // the channel's lights.
       auto channel = [&](u32 c, const u32 mat, const u32 amb, bool from_v, bool alpha_v, bool amb_v,
                          bool lighting, u32 diff, u32 att, u32 mask)
                         __attribute__((always_inline)) -> u32 {
@@ -1314,7 +1295,7 @@ void Frontend::draw(u8 primitive, u8 vat, u16 count, std::span<const u8> vertice
         const u32 src = tg_src[idx];
         float sx, sy, sz;
         if (src == 1) {
-          sx = nw.x, sy = nw.y, sz = nw.z;
+          sx = n0.x, sy = n0.y, sz = n0.z;  // as loaded, before the normal matrix
         } else if (src == 5) {
           sx = tu, sy = tv, sz = 1.0f;
         } else {
@@ -1361,6 +1342,7 @@ void Frontend::draw(u8 primitive, u8 vat, u16 count, std::span<const u8> vertice
       clip_[i] = std::array<float, 4>{c0, c1, c2, c3};
       skip_[i] = skip;
     }
+    input_.normal[0][0] = n0.x, input_.normal[0][1] = n0.y, input_.normal[0][2] = n0.z;
   } else {
     for (u32 i = 0; i < count; ++i) {
       loader_.load(vertices.data() + std::size_t{i} * stride, input_);
