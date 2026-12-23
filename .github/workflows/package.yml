@@ -23,7 +23,8 @@ on:
 env:
   # The launcher release the packages carry, from OpenGP-dev/opengp-launcher,
   # built against this checkout of OpenGP. A run by hand can name another.
-  LAUNCHER_REF: v1.1.3
+  # On beta: v1.1.3 with its beta-label branch (the BETA badge).
+  LAUNCHER_REF: 9d76e50731e32bdd05fd536a0b07c3658afc7421
   # The Qt the launcher is built with, which the packages carry and
   # THIRD-PARTY-NOTICES.md names: change both together.
   QT_VERSION: '6.10.3'

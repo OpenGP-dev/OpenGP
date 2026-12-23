@@ -1,12 +1,21 @@
 # OpenGP beta
 
-A test build of OpenGP 1.1.3 with three fixes for older PCs. If OpenGP already runs well on your PC, you don't need it. Fixes may not work, or may break something else.
+A test build of OpenGP 1.1.3 with four fixes for slower and older PCs. If OpenGP already runs well on your PC, you don't need it. Fixes may not work, or may break something else.
+
+New in 1.1.3.2: **Faster drawing**, and the launcher and the games now say when you're on a beta.
 
 Report in the fix's issue whether it worked, your PC (processor, graphics card and operating system) and the version the launcher shows.
 
 If you download it from this page instead of through the launcher, unpack it into a new folder so your own OpenGP and saves stay untouched.
 
 ## To test
+
+### Faster drawing ([#85](https://github.com/OpenGP-dev/OpenGP/issues/85))
+
+For PCs where busy races drop to half speed. OpenGP now prepares the picture on a second processor core while the game runs, and does it in fewer steps. Thank you to iuridiniz, who wrote it.
+
+- **Test:** Nothing to turn on, and it runs on every PC. With **Slow PC mode** off, race a busy course on GP 1 and GP 2 (if you have both) and compare the speed with 1.1.3.
+- **Check for:** Wrong or flickering pictures (karts, items, shadows, photo screens), stutter, and freezes. If the game stops responding, attach `user/hang-report.txt`.
 
 ### Slow PC mode ([#80](https://github.com/OpenGP-dev/OpenGP/issues/80))
 
