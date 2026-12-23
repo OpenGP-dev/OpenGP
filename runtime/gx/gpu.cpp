@@ -4,14 +4,15 @@
 // Dolphin Emulator Project, GPL-2.0-or-later).
 
 #include "gx/gpu.h"
-#include "os/thread_priority.h"
 
 #include <cstdio>
 #include <cstring>
-#include <thread>
+
+#include "os/activity.h"
+#include "os/crash.h"
+#include "os/thread_priority.h"
 
 namespace gx {
-
 
 namespace {
 
@@ -70,6 +71,8 @@ void set_half(u32& reg, u32 offset, u16 v, u32 mask) {
 class CpDevice : public hw::Device {
  public:
   CpDevice(hw::Hardware& hw, Gpu& gpu) : Device(hw), gpu_(gpu) {}
+  // The registers say how far the command processor has got: up to here.
+  void before_read() override { gpu_.flush(); }
   u32 read(u32 offset, u32 size) override {
     if (size == 4) return (u32{gpu_.cp_reg_read(offset)} << 16) | gpu_.cp_reg_read(offset + 2);
     return gpu_.cp_reg_read(offset & ~1u);
@@ -97,10 +100,10 @@ class PeDevice : public hw::Device {
   }
   void write(u32 offset, u32 value, u32 size) override {
     if (size == 4) {
-      gpu_.enqueue_pe_write(offset, static_cast<u16>(value >> 16));
-      gpu_.enqueue_pe_write(offset + 2, static_cast<u16>(value));
+      gpu_.pe_reg_write(offset, static_cast<u16>(value >> 16));
+      gpu_.pe_reg_write(offset + 2, static_cast<u16>(value));
     } else {
-      gpu_.enqueue_pe_write(offset & ~1u, static_cast<u16>(value));
+      gpu_.pe_reg_write(offset & ~1u, static_cast<u16>(value));
     }
   }
   const char* name() const override { return "PE"; }
@@ -112,17 +115,16 @@ class PeDevice : public hw::Device {
 Gpu::Gpu(hw::Hardware& hw)
     : hw_(hw), frontend_(&Gpu::read_memory, this), decoder_(*this, &Gpu::read_display_list, this) {
   frontend_.set_ram(hw.ram(0, 0), hw.mem1_size());
-  for (auto& r : snap_pe_regs_) r.store(0, std::memory_order_relaxed);
-  update_snapshots();
   worker_ = std::thread([this] { worker_loop(); });
 }
+
 Gpu::~Gpu() {
   {
     std::lock_guard lock(queue_mutex_);
-    worker_stop_ = true;
+    stop_ = true;
   }
-  queue_cv_.notify_all();
-  if (worker_.joinable()) worker_.join();
+  queue_cv_.notify_one();
+  worker_.join();
 }
 
 std::unique_ptr<hw::Device> Gpu::make_cp_device() { return std::make_unique<CpDevice>(hw_, *this); }
@@ -147,35 +149,30 @@ std::span<const u8> Gpu::read_display_list(void* context, u32 address, u32 size)
 u32 Gpu::distance() const { return rw_distance_; }
 
 u16 Gpu::cp_reg_read(u32 offset) {
-  const u32 base = snap_base_.load(std::memory_order_relaxed), end = snap_end_.load(std::memory_order_relaxed);
-  const u32 hi = snap_hi_.load(std::memory_order_relaxed), lo = snap_lo_.load(std::memory_order_relaxed);
-  const u32 dist = snap_distance_.load(std::memory_order_relaxed), wptr = snap_wptr_.load(std::memory_order_relaxed);
-  const u32 rptr = snap_rptr_.load(std::memory_order_relaxed), brk = snap_break_.load(std::memory_order_relaxed);
-  const u16 ctrl = snap_cp_ctrl_.load(std::memory_order_relaxed);
   switch (offset & ~3u) {
-    case CP_FIFO_BASE: return half(base, offset);
-    case CP_FIFO_END: return half(end, offset);
-    case CP_FIFO_HI_WATERMARK: return half(hi, offset);
-    case CP_FIFO_LO_WATERMARK: return half(lo, offset);
-    case CP_FIFO_RW_DISTANCE: return half(dist, offset);
-    case CP_FIFO_WRITE_POINTER: return half(wptr, offset);
-    case CP_FIFO_READ_POINTER: return half(rptr, offset);
-    case CP_FIFO_BREAKPOINT: return half(brk, offset);
+    case CP_FIFO_BASE: return half(base_, offset);
+    case CP_FIFO_END: return half(end_, offset);
+    case CP_FIFO_HI_WATERMARK: return half(hi_watermark_, offset);
+    case CP_FIFO_LO_WATERMARK: return half(lo_watermark_, offset);
+    case CP_FIFO_RW_DISTANCE: return half(rw_distance_, offset);
+    case CP_FIFO_WRITE_POINTER: return half(wptr_, offset);
+    case CP_FIFO_READ_POINTER: return half(rptr_, offset);
+    case CP_FIFO_BREAKPOINT: return half(breakpoint_, offset);
     default: break;
   }
   switch (offset) {
     case CP_STATUS: {
       u16 status = 0;
-      if (dist > hi) status |= ST_OVERFLOW;
-      if (dist < lo) status |= ST_UNDERFLOW;
-      if (dist == 0 || rptr == wptr) status |= ST_READ_IDLE;
-      if (dist == 0 || !(ctrl & CTRL_GP_READ_ENABLE)) status |= ST_COMMAND_IDLE;
-      if ((ctrl & CTRL_BP_ENABLE) && rptr == brk) status |= ST_BREAKPOINT;
+      if (rw_distance_ > hi_watermark_) status |= ST_OVERFLOW;
+      if (rw_distance_ < lo_watermark_) status |= ST_UNDERFLOW;
+      if (rw_distance_ == 0 || rptr_ == wptr_) status |= ST_READ_IDLE;
+      if (rw_distance_ == 0 || !(cp_ctrl_ & CTRL_GP_READ_ENABLE)) status |= ST_COMMAND_IDLE;
+      if ((cp_ctrl_ & CTRL_BP_ENABLE) && rptr_ == breakpoint_) status |= ST_BREAKPOINT;
       return status;
     }
-    case CP_CTRL: return ctrl;
-    case CP_PERF_SELECT: return snap_perf_.load(std::memory_order_relaxed);
-    case CP_UNK_0A: return snap_unk_.load(std::memory_order_relaxed);
+    case CP_CTRL: return cp_ctrl_;
+    case CP_PERF_SELECT: return perf_select_;
+    case CP_UNK_0A: return unk_0a_;
     case CP_CLKS_PER_VTX_OUT: return 4;
     default: return 0;  // metrics
   }
@@ -209,129 +206,86 @@ void Gpu::cp_reg_write(u32 offset, u16 v) {
   }
 }
 
-void Gpu::enqueue(PendingOp&& op) {
-  {
-    std::lock_guard lock(queue_mutex_);
-    queue_.push_back(std::move(op));
+// ---- The worker's queue ----
+
+void Gpu::enqueue(const Op& op, bool may_wait) {
+  std::unique_lock lock(queue_mutex_);
+  if (may_wait && queue_.size() >= kMaxQueued) {
+    os::g_guest_wait.set("waiting for the GX thread to catch up");
+    idle_cv_.wait(lock, [this] { return queue_.size() < kMaxQueued; });
+    os::g_guest_wait.set(nullptr);
   }
-  queue_cv_.notify_one();
+  queue_.push_back(op);
+  // The worker takes all there is at once: only the first needs to wake it.
+  const bool wake = queue_.size() == 1 && !busy_;
+  lock.unlock();
+  if (wake) queue_cv_.notify_one();
 }
 
 void Gpu::enqueue_cp_write(u32 offset, u16 value) {
-  PendingOp op{};
-  op.kind = PendingOp::Kind::CpWrite;
-  op.offset = static_cast<u16>(offset);
-  op.value = value;
-  enqueue(std::move(op));
-}
-
-void Gpu::enqueue_pe_write(u32 offset, u16 value) {
-  PendingOp op{};
-  op.kind = PendingOp::Kind::PeWrite;
-  op.offset = static_cast<u16>(offset);
-  op.value = value;
-  enqueue(std::move(op));
+  // From a register write, with the hardware's lock held: it can't wait.
+  enqueue({Op::Kind::CpWrite, static_cast<u16>(offset), value, {}}, false);
 }
 
 void Gpu::on_gather_burst(const u8* bytes) {
-  PendingOp op{};
-  op.kind = PendingOp::Kind::Burst;
-  if (bytes) std::memcpy(op.bytes, bytes, 32);
-  enqueue(std::move(op));
+  Op op{Op::Kind::Burst, 0, 0, {}};
+  if (bytes) std::memcpy(op.bytes, bytes, sizeof(op.bytes));
+  enqueue(op, true);
 }
 
-void Gpu::flush_ops() {
+void Gpu::flush() {
   std::unique_lock lock(queue_mutex_);
-  idle_cv_.wait(lock, [this] { return queue_.empty() && !worker_busy_; });
+  if (queue_.empty() && !busy_) return;
+  os::g_guest_wait.set("waiting for the GX thread to finish");
+  idle_cv_.wait(lock, [this] { return queue_.empty() && !busy_; });
+  os::g_guest_wait.set(nullptr);
 }
 
 void Gpu::worker_loop() {
   os::set_interactive_thread();
+  os::prepare_thread_for_crashes();  // it reads what the game points it to
+  std::vector<Op> ops;
+  std::unique_lock lock(queue_mutex_);
   for (;;) {
-    PendingOp op;
-    {
-      std::unique_lock lock(queue_mutex_);
-      queue_cv_.wait(lock, [this] { return !queue_.empty() || worker_stop_; });
-      if (queue_.empty()) {
-        if (worker_stop_) break;
-        continue;
-      }
-      op = std::move(queue_.front());
-      queue_.pop_front();
-      worker_busy_ = true;
+    busy_ = false;
+    if (queue_.empty()) idle_cv_.notify_all();
+    queue_cv_.wait(lock, [this] { return !queue_.empty() || stop_; });
+    if (stop_) return;
+    ops.clear();
+    ops.swap(queue_);
+    busy_ = true;
+    idle_cv_.notify_all();  // there is room again
+    lock.unlock();
+    for (const Op& op : ops) {
+      if (op.kind == Op::Kind::Burst) process_burst(op.bytes);
+      else cp_reg_write(op.offset, op.value);
     }
-    process_op(op);
-    bool drained = false;
-    {
-      std::lock_guard lock(queue_mutex_);
-      drained = queue_.empty();
-    }
-    if (drained) update_snapshots();
-    {
-      std::lock_guard lock(queue_mutex_);
-      worker_busy_ = false;
-      if (queue_.empty()) idle_cv_.notify_all();
-    }
-  }
-  {
-    std::lock_guard lock(queue_mutex_);
-    worker_busy_ = false;
-    idle_cv_.notify_all();
-  }
-}
-
-void Gpu::update_snapshots() {
-  snap_cp_ctrl_.store(cp_ctrl_, std::memory_order_relaxed);
-  snap_perf_.store(perf_select_, std::memory_order_relaxed);
-  snap_unk_.store(unk_0a_, std::memory_order_relaxed);
-  snap_base_.store(base_, std::memory_order_relaxed);
-  snap_end_.store(end_, std::memory_order_relaxed);
-  snap_hi_.store(hi_watermark_, std::memory_order_relaxed);
-  snap_lo_.store(lo_watermark_, std::memory_order_relaxed);
-  snap_distance_.store(rw_distance_, std::memory_order_relaxed);
-  snap_wptr_.store(wptr_, std::memory_order_relaxed);
-  snap_rptr_.store(rptr_, std::memory_order_relaxed);
-  snap_break_.store(breakpoint_, std::memory_order_relaxed);
-  snap_pe_ctrl_.store(pe_ctrl_, std::memory_order_relaxed);
-  snap_token_.store(token_, std::memory_order_relaxed);
-  for (std::size_t i = 0; i < pe_regs_.size(); ++i)
-    snap_pe_regs_[i].store(pe_regs_[i], std::memory_order_relaxed);
-}
-
-void Gpu::process_op(PendingOp& op) {
-  switch (op.kind) {
-    case PendingOp::Kind::Burst:
-      process_burst(op.bytes);
-      // Snapshots are for guest reads; update them periodically while bursts
-      // stream, and whenever the queue drains (below).
-      if ((++snap_bursts_ & 15u) == 0) update_snapshots();
-      break;
-    case PendingOp::Kind::CpWrite:
-      cp_reg_write(op.offset, op.value);
-      update_snapshots();
-      break;
-    case PendingOp::Kind::PeWrite:
-      pe_reg_write(op.offset, op.value);
-      update_snapshots();
-      break;
+    lock.lock();
   }
 }
 
 void Gpu::process_burst(const u8* bytes) {
+  // Paces the game: the guest thread waits for this one at the end of a frame
+  // (GXDrawDone). A frame is many bursts, so not at every one.
   if ((++bursts_ & 63u) == 0) frontend_.wait_for_output();
   if (!(cp_ctrl_ & CTRL_GP_LINK)) {
     run();
     return;
   }
+  // Linked: the CPU is writing into the FIFO the GPU reads.
+  const bool behind = rw_distance_ >= 32;  // earlier bursts wait in RAM (a breakpoint, reading off)
   wptr_ = wptr_ == end_ ? base_ : wptr_ + 32;
   rw_distance_ += 32;
-  if ((cp_ctrl_ & CTRL_GP_READ_ENABLE) && !((cp_ctrl_ & CTRL_BP_ENABLE) && rptr_ == breakpoint_)) {
-    pending_.insert(pending_.end(), bytes, bytes + 32);
-    rptr_ = rptr_ == end_ ? base_ : rptr_ + 32;
-    rw_distance_ -= 32;
-    const std::size_t used = decoder_.run(pending_);
-    pending_.erase(pending_.begin(), pending_.begin() + static_cast<std::ptrdiff_t>(used));
+  if (behind || !(cp_ctrl_ & CTRL_GP_READ_ENABLE) || ((cp_ctrl_ & CTRL_BP_ENABLE) && rptr_ == breakpoint_)) {
+    run();
+    return;
   }
+  // The burst itself, not what is in RAM by now.
+  pending_.insert(pending_.end(), bytes, bytes + 32);
+  rptr_ = rptr_ == end_ ? base_ : rptr_ + 32;
+  rw_distance_ -= 32;
+  const std::size_t used = decoder_.run(pending_);
+  pending_.erase(pending_.begin(), pending_.begin() + static_cast<std::ptrdiff_t>(used));
   update_cp_interrupt();
 }
 
@@ -371,10 +325,9 @@ void Gpu::update_cp_interrupt() {
 
 u16 Gpu::pe_reg_read(u32 offset) {
   switch (offset) {
-    case PE_CTRL: return snap_pe_ctrl_.load(std::memory_order_relaxed);
-    case PE_TOKEN: return snap_token_.load(std::memory_order_relaxed);
-    default:
-      return offset < snap_pe_regs_.size() * 2 ? snap_pe_regs_[offset / 2].load(std::memory_order_relaxed) : 0;
+    case PE_CTRL: return pe_ctrl_;
+    case PE_TOKEN: return token_;
+    default: return offset < pe_regs_.size() * 2 ? pe_regs_[offset / 2] : 0;
   }
 }
 
@@ -399,11 +352,12 @@ void Gpu::update_pe_interrupts() {
 }
 
 void Gpu::signal(bool finish, bool token_interrupt, u16 token) {
+  // On the worker: the game's side reads and clears these with the lock held.
+  std::lock_guard lock(hw_.mutex());
   if (!finish) token_ = token;
   if (token_interrupt) token_signaled_ = true;
   if (finish) finish_signaled_ = true;
   update_pe_interrupts();
-  update_snapshots();
 }
 
 void Gpu::bp_write(u8 reg, u32 value) {
@@ -422,7 +376,7 @@ void Gpu::bp_write(u8 reg, u32 value) {
 }
 
 void Gpu::draw(u8 primitive, u8 vat, u16 count, std::span<const u8> vertices) {
-  // Only the thread running the game writes it: no locked add.
+  // Only the worker writes it: no locked add.
   draws_.store(draws_.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
   frontend_.draw(primitive, vat, count, vertices, decoder_.cp_regs());
 }

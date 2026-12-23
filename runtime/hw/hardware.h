@@ -66,6 +66,9 @@ class Device {
  public:
   explicit Device(Hardware& hw) : hw_(hw) {}
   virtual ~Device() = default;
+  // Called on the thread running guest code before each read, without the
+  // hardware's lock: the place to wait for another thread that may need it.
+  virtual void before_read() {}
   virtual u32 read(u32 offset, u32 size) = 0;
   virtual void write(u32 offset, u32 value, u32 size) = 0;
   virtual const char* name() const = 0;
