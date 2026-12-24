@@ -86,7 +86,9 @@ jobs:
           CACHED: ${{ steps.packages-cache.outputs.cache-hit }}
         run: |
           sudo rm -f /var/lib/man-db/auto-update  # don't rebuild the manual pages' index
-          if [ "$CACHED" != true ] || ! sudo apt-get install -y ~/packages/*.deb; then
+          # Without its sources, apt can't fetch the same packages from a mirror instead.
+          if [ "$CACHED" != true ] || ! sudo apt-get install -y -o Dir::Etc::SourceList=/dev/null \
+              -o Dir::Etc::SourceParts=/dev/null ~/packages/*.deb; then
             mkdir -p ~/packages/partial
             sudo apt-get update -o Acquire::Languages=none
             sudo apt-get install -y -o "Dir::Cache::archives=$HOME/packages" -o APT::Keep-Downloaded-Packages=true $PACKAGES
