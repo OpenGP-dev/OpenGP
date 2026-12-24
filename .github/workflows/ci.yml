@@ -1,11 +1,17 @@
 name: CI
 
-# Builds and tests every push to main and every pull request, and checks that
-# no game data is committed.
+# Builds and tests every push to main and every pull request, except those that
+# only change documentation, which nothing here builds or tests. The check that
+# no game data is committed runs on all of them (game-data.yml).
 on:
   push:
     branches: [main]
+    paths-ignore: &documentation
+      - '**.md'
+      - LICENSE
+      - '.github/ISSUE_TEMPLATE/**'
   pull_request:
+    paths-ignore: *documentation
   workflow_dispatch:
 
 permissions:
@@ -31,15 +37,6 @@ env:
   CMAKE_CXX_COMPILER_LAUNCHER: ccache
 
 jobs:
-  game-data:
-    name: No game data
-    runs-on: ubuntu-24.04
-    timeout-minutes: 5
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
-      - name: Check the tracked files
-        run: python3 tools/check_game_data.py
-
   linux:
     name: Linux (${{ matrix.compiler }})
     runs-on: ${{ matrix.os }}
@@ -65,14 +62,38 @@ jobs:
     env:
       CC: ${{ matrix.cc }}
       CXX: ${{ matrix.cxx }}
+      # SDL3 (fetched and built by the renderer) needs X11 and audio headers.
+      # Ninja and the compilers are already on the runners.
+      PACKAGES: >-
+        libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxfixes-dev libxi-dev libxss-dev libxtst-dev
+        libxkbcommon-dev libasound2-dev libpulse-dev
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
-      # SDL3 (fetched and built by the renderer) needs X11 and audio headers.
-      - name: Install Ninja and SDL3's dependencies
-        run: >
-          sudo apt-get update && sudo apt-get install -y ninja-build ${{ matrix.compiler == 'gcc-12' && 'g++-12' || '' }}
-          libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxfixes-dev libxi-dev libxss-dev libxtst-dev
-          libxkbcommon-dev libasound2-dev libpulse-dev
+      # The downloaded packages are kept for as long as the runner's image (and
+      # so what they are installed over) stays the same: Ubuntu's mirrors are
+      # sometimes so slow that downloading them takes over ten minutes.
+      - name: Name the package cache
+        id: packages
+        run: echo "key=${{ matrix.os }}-${ImageVersion:?}-$(sha256sum <<< "$PACKAGES" | cut -c1-16)" >> "$GITHUB_OUTPUT"
+      - name: Cache SDL3's dependencies
+        id: packages-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+        with:
+          path: ~/packages
+          key: packages-${{ steps.packages.outputs.key }}
+      - name: Install SDL3's dependencies
+        env:
+          CACHED: ${{ steps.packages-cache.outputs.cache-hit }}
+        run: |
+          sudo rm -f /var/lib/man-db/auto-update  # don't rebuild the manual pages' index
+          # Without its sources, apt can't fetch the same packages from a mirror instead.
+          if [ "$CACHED" != true ] || ! sudo apt-get install -y -o Dir::Etc::SourceList=/dev/null \
+              -o Dir::Etc::SourceParts=/dev/null ~/packages/*.deb; then
+            mkdir -p ~/packages/partial
+            sudo apt-get update -o Acquire::Languages=none
+            sudo apt-get install -y -o "Dir::Cache::archives=$HOME/packages" -o APT::Keep-Downloaded-Packages=true $PACKAGES
+            sudo rm -rf ~/packages/partial ~/packages/lock  # root's, which the cache can't read
+          fi
       # One cache per job. No key may start with another, as the cache is
       # restored from the newest key that starts with this one.
       - id: ccache
@@ -87,12 +108,49 @@ jobs:
       - if: steps.ccache.outcome == 'failure'
         uses: hendrikmuhs/ccache-action@e91f31892a1d1b8c44424b1a94c0b7f52d337168  # v1.2.26
         with: *ccache-linux
+      # Most of Configure is SDL3 test-compiling about 200 small programs, one
+      # at a time, to see what the system has. Their results are kept between
+      # runs (cmake/save_checks.cmake). The key names everything that can change
+      # a result, and there are no restore-keys: a wrong result would change
+      # what is built, so a near match must not be used.
+      - name: Key for cached configure checks
+        id: checks-key
+        run: |
+          hash=$(
+            {
+              printf 'image=%s:%s\n' "${ImageOS:-}" "${ImageVersion:-}"
+              uname -sm
+              printf 'cc=%s\ncxx=%s\n' "$CC" "$CXX"
+              "$CC" --version
+              "$CXX" --version
+              cmake --version
+            } | sha256sum | cut -d' ' -f1
+          )
+          echo "hash=$hash" >> "$GITHUB_OUTPUT"
+      - name: Cache configure checks
+        id: cmake-checks
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+        with:
+          path: ${{ runner.temp }}/cmake-checks.cmake
+          key: >-
+            cmake-checks-${{ matrix.os }}-${{ matrix.compiler }}-${{ steps.checks-key.outputs.hash }}-${{
+            hashFiles('CMakeLists.txt', 'CMakePresets.json', 'cmake/sdl3.cmake', 'cmake/chd.cmake',
+            'cmake/save_checks.cmake', 'runtime/CMakeLists.txt', 'runtime/video/CMakeLists.txt',
+            '.github/workflows/ci.yml') }}
       - name: Configure
-        run: cmake --preset default -DCMAKE_DISABLE_PRECOMPILE_HEADERS=ON
+        run: |
+          args=()
+          if [ -f "$RUNNER_TEMP/cmake-checks.cmake" ]; then
+            args=(-C "$RUNNER_TEMP/cmake-checks.cmake")
+          fi
+          cmake --preset default "${args[@]}" -DCMAKE_DISABLE_PRECOMPILE_HEADERS=ON
+      - name: Save configure checks
+        if: steps.cmake-checks.outputs.cache-hit != 'true'
+        run: cmake -DBUILD_DIR=build/default -DOUT="$RUNNER_TEMP/cmake-checks.cmake" -P cmake/save_checks.cmake
       - name: Build
         run: cmake --build --preset default
       - name: Test
-        run: ctest --preset default
+        run: ctest --preset default --parallel 4
 
   macos:
     name: macOS (Apple Clang)
@@ -100,8 +158,6 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
-      - name: Install Ninja
-        run: brew install ninja
       - id: ccache
         uses: hendrikmuhs/ccache-action@e91f31892a1d1b8c44424b1a94c0b7f52d337168  # v1.2.26
         continue-on-error: true
@@ -114,12 +170,45 @@ jobs:
       - if: steps.ccache.outcome == 'failure'
         uses: hendrikmuhs/ccache-action@e91f31892a1d1b8c44424b1a94c0b7f52d337168  # v1.2.26
         with: *ccache-macos
+      # As in the Linux jobs.
+      - name: Key for cached configure checks
+        id: checks-key
+        run: |
+          hash=$(
+            {
+              printf 'image=%s:%s\n' "${ImageOS:-}" "${ImageVersion:-}"
+              uname -sm
+              cc --version
+              c++ --version
+              xcrun --show-sdk-version
+              cmake --version
+            } | shasum -a 256 | cut -d' ' -f1
+          )
+          echo "hash=$hash" >> "$GITHUB_OUTPUT"
+      - name: Cache configure checks
+        id: cmake-checks
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+        with:
+          path: ${{ runner.temp }}/cmake-checks.cmake
+          key: >-
+            cmake-checks-macos-15-${{ steps.checks-key.outputs.hash }}-${{
+            hashFiles('CMakeLists.txt', 'CMakePresets.json', 'cmake/sdl3.cmake', 'cmake/chd.cmake',
+            'cmake/save_checks.cmake', 'runtime/CMakeLists.txt', 'runtime/video/CMakeLists.txt',
+            '.github/workflows/ci.yml') }}
       - name: Configure
-        run: cmake --preset default -DCMAKE_DISABLE_PRECOMPILE_HEADERS=ON
+        run: |
+          args=()
+          if [ -f "$RUNNER_TEMP/cmake-checks.cmake" ]; then
+            args=(-C "$RUNNER_TEMP/cmake-checks.cmake")
+          fi
+          cmake --preset default "${args[@]}" -DCMAKE_DISABLE_PRECOMPILE_HEADERS=ON
+      - name: Save configure checks
+        if: steps.cmake-checks.outputs.cache-hit != 'true'
+        run: cmake -DBUILD_DIR=build/default -DOUT="$RUNNER_TEMP/cmake-checks.cmake" -P cmake/save_checks.cmake
       - name: Build
         run: cmake --build --preset default
       - name: Test
-        run: ctest --preset default
+        run: ctest --preset default --parallel 4
 
   windows:
     name: Windows (clang-cl)
@@ -148,6 +237,33 @@ jobs:
           key: windows-clang-cl
           install: 'no'  # quoted: YAML 1.1 reads a bare no as false
           evict-old-files: job
+      # As in the Linux jobs. The image's version settles which Visual Studio,
+      # Windows SDK and LLVM are installed, and devshell.ps1 which are used.
+      - name: Key for cached configure checks
+        id: checks-key
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $info = @(
+            "image=${env:ImageOS}:${env:ImageVersion}"
+            "arch=${env:PROCESSOR_ARCHITECTURE}"
+            "llvm=${env:OPENGP_LLVM}"
+            (cmake --version)
+          ) -join "`n"
+          $hash = [Convert]::ToHexString(
+            [Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($info))
+          ).ToLowerInvariant()
+          "hash=$hash" >> $env:GITHUB_OUTPUT
+      - name: Cache configure checks
+        id: cmake-checks
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+        with:
+          path: ${{ runner.temp }}/cmake-checks.cmake
+          key: >-
+            cmake-checks-windows-clang-cl-${{ steps.checks-key.outputs.hash }}-${{
+            hashFiles('CMakeLists.txt', 'CMakePresets.json', 'cmake/sdl3.cmake', 'cmake/chd.cmake',
+            'cmake/save_checks.cmake', 'runtime/CMakeLists.txt', 'runtime/video/CMakeLists.txt',
+            'tools/devshell.ps1', '.github/workflows/ci.yml') }}
       # tools/devshell.ps1 is the same environment setup used for local builds:
       # the Visual Studio x64 environment plus LLVM's clang-cl (preinstalled on
       # the runner). Each step is a new shell, so everything runs in one step.
@@ -158,6 +274,11 @@ jobs:
         run: |
           $PSNativeCommandUseErrorActionPreference = $true  # stop on the first failing command
           . ./tools/devshell.ps1
-          cmake --preset clang-cl -DCMAKE_DISABLE_PRECOMPILE_HEADERS=ON -DCMAKE_MSVC_DEBUG_INFORMATION_FORMAT=Embedded
+          $checks = Join-Path $env:RUNNER_TEMP 'cmake-checks.cmake'
+          $cacheArgs = if (Test-Path $checks) { @('-C', $checks) } else { @() }
+          cmake --preset clang-cl @cacheArgs -DCMAKE_DISABLE_PRECOMPILE_HEADERS=ON -DCMAKE_MSVC_DEBUG_INFORMATION_FORMAT=Embedded
+          if (-not (Test-Path $checks)) {
+            cmake -DBUILD_DIR=build/clang-cl "-DOUT=$checks" -P cmake/save_checks.cmake
+          }
           cmake --build --preset clang-cl
-          ctest --preset clang-cl
+          ctest --preset clang-cl --parallel 4

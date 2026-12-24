@@ -1,0 +1,53 @@
+name: Retry missing Macs
+
+# GitHub sometimes has no Mac runner free: the macOS job waits 15 minutes and is
+# cancelled without having started, which fails the whole CI run. This restarts
+# such a run's macOS job, once, if everything else in the run passed.
+#
+# It runs from main, with a token that can restart runs, also for pull requests
+# from forks. So it never checks out or runs anything from the run it looks at.
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+
+permissions: {}
+
+jobs:
+  retry:
+    name: Retry
+    if: github.event.workflow_run.conclusion == 'failure' && github.event.workflow_run.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: write
+    steps:
+      - name: Restart the macOS job if it never got a Mac
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RUN: ${{ github.event.workflow_run.id }}
+          WORKFLOW: ${{ github.event.workflow_run.workflow_id }}
+          EVENT: ${{ github.event.workflow_run.event }}
+          BRANCH: ${{ github.event.workflow_run.head_branch }}
+          HEAD_REPO: ${{ github.event.workflow_run.head_repository.id }}
+        run: |
+          # "missing" if Mac jobs that never started are all that failed.
+          result=$(gh api "repos/$REPO/actions/runs/$RUN/jobs?per_page=100" --jq '
+            [.jobs[] | select(.conclusion != "success" and .conclusion != "skipped")
+                     | .conclusion == "cancelled" and (.steps | length) == 0 and any(.labels[]; startswith("macos"))]
+            | if length > 0 and all then "missing" else "other" end')
+          if [ "$result" != missing ]; then
+            echo "Something other than a missing Mac failed: not restarted."
+            exit 0
+          fi
+          # Restarting an older run of a pull request would cancel its newer one.
+          newest=$(gh api --method GET "repos/$REPO/actions/workflows/$WORKFLOW/runs" \
+            -f branch="$BRANCH" -f event="$EVENT" -F per_page=50 \
+            --jq "[.workflow_runs[] | select(.head_repository.id == $HEAD_REPO)][0].id")
+          if [ "$newest" != "$RUN" ]; then
+            echo "The branch has a newer run: not restarted."
+            exit 0
+          fi
+          gh api --method POST "repos/$REPO/actions/runs/$RUN/rerun-failed-jobs"
+          echo "::notice title=No Mac was free::Restarted the macOS job of run $RUN."
