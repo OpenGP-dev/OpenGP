@@ -5,12 +5,15 @@
 
 #include "hw/dsp.h"
 
+#include <algorithm>
+#include <bit>
 #include <cstdio>
 #include <cstring>
 
 #include "dsp/ax.h"
 #include "hw/ai.h"
 #include "os/verbose.h"
+#include "ppc/memory.h"
 
 namespace hw {
 
@@ -321,24 +324,27 @@ void DspDevice::write(u32 offset, u32 value, u32 size) {
 // ARAM DMA completes instantly; its interrupt is delivered at the next safe point.
 void DspDevice::do_aram_dma() {
   const bool to_mram = ar_cnt_ & 0x80000000;
-  u32 count = ar_cnt_ & 0x03FFFFE0;
-  u32 mm = ar_mmaddr_ & 0x03FFFFFF;
-  u32 ar = ar_araddr_ & 0x03FFFFFF;
+  const u32 count = ar_cnt_ & 0x03FFFFE0;
+  const u32 mm = ar_mmaddr_ & 0x03FFFFFF;
+  const u32 ar = ar_araddr_ & 0x03FFFFFF;
   const u32 mask = kAramSize - 1;
-  while (count) {
-    u8* ram = hw_.ram(mm, 32);
-    if (ram) {
-      for (u32 i = 0; i < 32; ++i) {
-        if (to_mram) ram[i] = aram_[(ar + i) & mask];
-        else aram_[(ar + i) & mask] = ram[i];
+  const u32 mem1_size = hw_.mem1_size();
+  if (count && mm < mem1_size) {
+    // Clamp to the 32-byte blocks that fall within MEM1 (matches per-block hw_.ram checks).
+    const u32 in_ram = std::min(count, (mem1_size - mm) & ~31u);
+    if (u8* ram = in_ram ? hw_.ram(mm, in_ram) : nullptr) {
+      u32 done = 0;
+      while (done < in_ram) {
+        const u32 ar_off = (ar + done) & mask;
+        const u32 chunk = std::min(in_ram - done, kAramSize - ar_off);
+        if (to_mram) std::memcpy(ram + done, aram_.data() + ar_off, chunk);
+        else std::memcpy(aram_.data() + ar_off, ram + done, chunk);
+        done += chunk;
       }
     }
-    mm += 32;
-    ar += 32;
-    count -= 32;
   }
-  ar_mmaddr_ = mm;
-  ar_araddr_ = ar;
+  ar_mmaddr_ = mm + count;
+  ar_araddr_ = ar + count;
   ar_cnt_ &= 0x80000000;
   raise(INT_ARAM);
 }
@@ -354,8 +360,8 @@ void DspDevice::start_audio_dma() {
 }
 
 void DspDevice::latch_audio_dma(u64 start) {
-  auto* ai = hw_.device<AiDevice>();
-  const u32 rate = ai ? ai->dma_sample_rate() : 32000;
+  if (!ai_) [[unlikely]] ai_ = hw_.device<AiDevice>();
+  const u32 rate = ai_ ? ai_->dma_sample_rate() : 32000;
   audio_block_ticks_ = 8 * kTimebaseHz / rate;
   audio_blocks_left_ = audio_control_ & 0x7FFF;
   audio_block_start_ = start;
@@ -368,15 +374,27 @@ void DspDevice::latch_audio_dma(u64 start) {
   if (!audio_sink_) return;
   const u32 frames = blocks * 8;
   const u8* src = hw_.ram(audio_source_, frames * 4);
-  audio_samples_.assign(frames * 2, 0);
+  audio_samples_.resize(frames * 2);
+  s16* dst = audio_samples_.data();
   if (src) {
-    // Big-endian 16-bit samples, right channel first.
-    for (u32 i = 0; i < frames; ++i) {
-      audio_samples_[2 * i + 0] = static_cast<s16>((src[4 * i + 2] << 8) | src[4 * i + 3]);
-      audio_samples_[2 * i + 1] = static_cast<s16>((src[4 * i + 0] << 8) | src[4 * i + 1]);
+    // Big-endian 16-bit samples, right channel first: [R_hi, R_lo, L_hi, L_lo].
+    if constexpr (std::endian::native == std::endian::little) {
+      // Byte-swapping each 32-bit frame yields (R << 16) | L, which in
+      // little-endian memory is [L_lo, L_hi, R_lo, R_hi] = (left, right).
+      for (u32 i = 0; i < frames; ++i) {
+        const u32 lr = ppc::load_be<u32>(src + 4 * i);
+        std::memcpy(dst + 2 * i, &lr, sizeof(lr));
+      }
+    } else {
+      for (u32 i = 0; i < frames; ++i) {
+        dst[2 * i + 0] = static_cast<s16>((src[4 * i + 2] << 8) | src[4 * i + 3]);
+        dst[2 * i + 1] = static_cast<s16>((src[4 * i + 0] << 8) | src[4 * i + 1]);
+      }
     }
+  } else {
+    std::memset(dst, 0, frames * 2 * sizeof(s16));
   }
-  audio_sink_(audio_samples_.data(), frames, rate);
+  audio_sink_(dst, frames, rate);
 }
 
 void DspDevice::audio_dma_done() {
