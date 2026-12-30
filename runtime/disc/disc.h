@@ -41,14 +41,14 @@ class Image {
   bool read(u64 offset, void* dst, u64 size) const;
   u32 read_u32(u64 offset) const;  // big-endian
 
-  // Reads the whole image into memory on a background thread, as a Triforce
-  // media board holds it in its DIMM memory. Reads of the part loaded so far
-  // come from memory, the rest from the file. The games read the disc while
-  // they run (GP 2 streams its music during races), and a read the system's
-  // file cache doesn't have takes milliseconds, once more than a second. A
-  // CHD is decompressed as it is loaded.
+  // Makes the whole image fast to read, as a Triforce media board holds it in
+  // its DIMM memory. Plain images are read-only memory-mapped (zero private
+  // dirty heap RAM, with background page-cache warming and an automatic fread
+  // fallback); CHDs are decompressed into memory across worker threads. Reads
+  // of the part loaded so far come from memory, the rest from the file.
   void preload();
   u64 preloaded() const { return loaded_.load(std::memory_order_acquire); }  // bytes in memory so far
+  bool is_mapped() const { return mapped_.load(std::memory_order_acquire) != nullptr; }
 
   // The executable (sys/main.dol): its offset is in the disc header, and its
   // size follows from its section table.
@@ -69,6 +69,11 @@ class Image {
   const std::string& path() const { return path_; }
 
  private:
+  bool map_file();
+  void unmap_file();
+  void preload_chd();
+  void preload_iso_fallback();
+
   std::FILE* file_ = nullptr;          // a plain image
   std::unique_ptr<ChdReader> chd_;     // or a CHD
   u64 size_ = 0;
@@ -77,9 +82,14 @@ class Image {
   std::string path_;
   mutable std::mutex mutex_;
 
-  std::unique_ptr<u8[]> memory_;   // the image, filled from the start by the preload thread
-  std::atomic<u64> loaded_{0};     // bytes of memory_ filled so far
-  std::atomic<bool> stop_{false};  // asks the preload thread to stop
+  std::atomic<const u8*> mapped_{nullptr};  // read-only memory map for a plain image
+#ifdef _WIN32
+  void* map_handle_ = nullptr;
+#endif
+  std::unique_ptr<u8[]> memory_;            // decompressed CHD, or fallback plain-image buffer
+  std::atomic<u64> loaded_{0};              // contiguous bytes ready in memory from offset 0
+  std::atomic<bool> preload_started_{false};
+  std::atomic<bool> stop_{false};           // asks the preload thread(s) to stop
   std::thread preload_thread_;
 };
 

@@ -5,11 +5,19 @@
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
+#include <io.h>
 #include <windows.h>
+#else
+#include <sys/mman.h>
+#ifdef __APPLE__
+#include <pthread.h>
+#endif
 #endif
 
 #include <algorithm>
+#include <cstdint>
 #include <cstring>
+#include <limits>
 #include <new>
 #include <string_view>
 
@@ -44,13 +52,54 @@ u64 tell64(std::FILE* f) {
 Image::Image() = default;
 
 Image::~Image() {
-  stop_ = true;
+  stop_.store(true, std::memory_order_release);
   if (preload_thread_.joinable()) preload_thread_.join();
+  unmap_file();
   if (file_) std::fclose(file_);
 }
 
-void Image::preload() {
-  if (!is_open() || memory_) return;
+bool Image::map_file() {
+  if (!file_ || size_ == 0 || size_ > static_cast<u64>(std::numeric_limits<std::size_t>::max())) return false;
+#ifdef _WIN32
+  const int fd = _fileno(file_);
+  if (fd < 0) return false;
+  const std::intptr_t os_handle = _get_osfhandle(fd);
+  if (os_handle == -1 || os_handle == -2) return false;
+  HANDLE mapping = CreateFileMappingW(reinterpret_cast<HANDLE>(os_handle), nullptr, PAGE_READONLY, 0, 0, nullptr);
+  if (!mapping) return false;
+  void* view = MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, static_cast<SIZE_T>(size_));
+  if (!view) {
+    CloseHandle(mapping);
+    return false;
+  }
+  map_handle_ = mapping;
+  mapped_.store(static_cast<const u8*>(view), std::memory_order_release);
+  return true;
+#else
+  const int fd = ::fileno(file_);
+  if (fd < 0) return false;
+  void* view = ::mmap(nullptr, static_cast<std::size_t>(size_), PROT_READ, MAP_PRIVATE, fd, 0);
+  if (view == MAP_FAILED) return false;
+  mapped_.store(static_cast<const u8*>(view), std::memory_order_release);
+  return true;
+#endif
+}
+
+void Image::unmap_file() {
+  const u8* view = mapped_.exchange(nullptr, std::memory_order_acq_rel);
+  if (!view) return;
+#ifdef _WIN32
+  UnmapViewOfFile(view);
+  if (map_handle_) {
+    CloseHandle(static_cast<HANDLE>(map_handle_));
+    map_handle_ = nullptr;
+  }
+#else
+  ::munmap(const_cast<u8*>(view), static_cast<std::size_t>(size_));
+#endif
+}
+
+void Image::preload_iso_fallback() {
   memory_.reset(new (std::nothrow) u8[size_]);
   if (!memory_) return;  // not enough memory: everything stays on the file
   preload_thread_ = std::thread([this] {
@@ -58,23 +107,11 @@ void Image::preload() {
     // Low CPU and I/O priority: the game's own reads go first.
     SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN);
 #endif
-    constexpr u64 kChunk = 4 << 20;
-    u64 pos = 0;
-    if (chd_) {
-      // A reader of its own: the game's reads use the other one meanwhile.
-      ChdReader chd;
-      if (!chd.open(path_, nullptr) || chd.size() != size_) return;
-      while (pos < size_ && !stop_) {
-        const u64 n = std::min(kChunk, size_ - pos);
-        if (!chd.read(pos, memory_.get() + pos, n)) break;  // a damaged hunk: the rest stays on the file
-        pos += n;
-        loaded_.store(pos, std::memory_order_release);
-      }
-      return;
-    }
     std::FILE* f = open_utf8(path_);
     if (!f) return;
-    while (pos < size_ && !stop_) {
+    constexpr u64 kChunk = 4 << 20;
+    u64 pos = 0;
+    while (pos < size_ && !stop_.load(std::memory_order_relaxed)) {
       const u64 n = std::min(kChunk, size_ - pos);
       if (std::fread(memory_.get() + pos, 1, n, f) != n) break;  // the rest stays on the file
       pos += n;
@@ -82,6 +119,151 @@ void Image::preload() {
     }
     std::fclose(f);
   });
+}
+
+void Image::preload_chd() {
+  memory_.reset(new (std::nothrow) u8[size_]);
+  if (!memory_) return;  // not enough memory: everything stays on the file
+  const u32 hunk_bytes = chd_->hunk_bytes();
+  if (hunk_bytes == 0) return;
+
+  preload_thread_ = std::thread([this, hunk_bytes] {
+#ifdef _WIN32
+    // Low CPU and I/O priority: the game's own reads go first.
+    SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN);
+#endif
+    // Each worker owns an independent libchdr reader with zero hunk cache
+    // (decompressing directly into memory_) and a sequential read-ahead window.
+    ChdReader primary;
+    if (!primary.open(path_, nullptr, 0) || primary.size() != size_ || primary.hunk_bytes() != hunk_bytes) return;
+    const std::size_t readahead = std::max<std::size_t>(256u << 10, hunk_bytes);
+    primary.set_readahead_budget(readahead);
+
+    constexpr u64 kTargetChunkBytes = 1u << 20;
+    const u64 hunks_per_chunk = std::max<u64>(1, kTargetChunkBytes / hunk_bytes);
+    const u64 total_hunks = (size_ + hunk_bytes - 1) / hunk_bytes;
+    const u64 num_chunks = (total_hunks + hunks_per_chunk - 1) / hunks_per_chunk;
+    const u64 chunk_bytes = hunks_per_chunk * hunk_bytes;
+
+    const unsigned hw = std::max(1u, std::thread::hardware_concurrency());
+    const unsigned worker_count = static_cast<unsigned>(std::min<u64>(std::min(hw, 8u), num_chunks));
+
+    std::atomic<u64> next_chunk{0};
+    std::atomic<bool> failed{false};
+    std::mutex progress_mutex;
+    std::vector<u8> chunk_done(static_cast<std::size_t>(num_chunks), 0);
+    u64 contiguous_chunk = 0;
+
+    auto run_worker = [&](ChdReader& reader) {
+      std::vector<u8> scratch;
+      while (!stop_.load(std::memory_order_relaxed) && !failed.load(std::memory_order_relaxed)) {
+        const u64 chunk = next_chunk.fetch_add(1, std::memory_order_relaxed);
+        if (chunk >= num_chunks) break;
+        const u64 first_hunk = chunk * hunks_per_chunk;
+        const u64 last_hunk = std::min(first_hunk + hunks_per_chunk, total_hunks);
+        bool ok = true;
+        for (u64 h = first_hunk; h < last_hunk; ++h) {
+          if (stop_.load(std::memory_order_relaxed)) {
+            ok = false;
+            break;
+          }
+          const u64 off = h * hunk_bytes;
+          u8* dst = memory_.get() + off;
+          if (off + hunk_bytes <= size_ && (reinterpret_cast<std::uintptr_t>(dst) & 1u) == 0) {
+            if (!reader.read_hunk(static_cast<u32>(h), dst)) {
+              failed.store(true, std::memory_order_relaxed);
+              ok = false;
+              break;
+            }
+          } else {
+            if (scratch.size() < hunk_bytes) scratch.resize(hunk_bytes);
+            if (!reader.read_hunk(static_cast<u32>(h), scratch.data())) {
+              failed.store(true, std::memory_order_relaxed);
+              ok = false;
+              break;
+            }
+            const std::size_t copy_n = static_cast<std::size_t>(std::min<u64>(hunk_bytes, size_ - off));
+            std::memcpy(dst, scratch.data(), copy_n);
+          }
+        }
+        if (!ok) break;
+        // Advance the contiguous prefix watermark `loaded_` only across chunks
+        // that have all completed cleanly.
+        std::lock_guard lock(progress_mutex);
+        chunk_done[static_cast<std::size_t>(chunk)] = 1;
+        while (contiguous_chunk < num_chunks && chunk_done[static_cast<std::size_t>(contiguous_chunk)])
+          ++contiguous_chunk;
+        const u64 ready = std::min(contiguous_chunk * chunk_bytes, size_);
+        loaded_.store(ready, std::memory_order_release);
+      }
+    };
+
+    std::vector<std::thread> helpers;
+    if (worker_count > 1 && !stop_.load(std::memory_order_relaxed)) {
+      helpers.reserve(worker_count - 1);
+      for (unsigned i = 1; i < worker_count; ++i) {
+        helpers.emplace_back([&, hunk_bytes, readahead] {
+#ifdef _WIN32
+          SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN);
+#endif
+          ChdReader reader;
+          if (!reader.open(path_, nullptr, 0) || reader.size() != size_ || reader.hunk_bytes() != hunk_bytes) return;
+          reader.set_readahead_budget(readahead);
+          run_worker(reader);
+        });
+      }
+    }
+
+    run_worker(primary);
+    for (auto& t : helpers) t.join();
+  });
+}
+
+void Image::preload() {
+  if (!is_open() || size_ == 0) return;
+  if (preload_started_.exchange(true, std::memory_order_acq_rel)) return;
+  if (chd_) {
+    preload_chd();
+    return;
+  }
+  if (map_file()) {
+    loaded_.store(size_, std::memory_order_release);
+    // Gently warm the OS page cache in the background without allocating
+    // private dirty heap memory, so streaming reads do not stall on cold I/O.
+    preload_thread_ = std::thread([this] {
+      const u8* base = mapped_.load(std::memory_order_acquire);
+      constexpr u64 kChunk = 1u << 20;
+#ifdef _WIN32
+      SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN);
+      constexpr u64 kPage = 4096;
+      volatile u8 sink = 0;
+      for (u64 pos = 0; pos < size_ && !stop_.load(std::memory_order_relaxed); pos += kChunk) {
+        const u64 end = std::min(pos + kChunk, size_);
+        u8 acc = 0;
+        for (u64 off = pos; off < end; off += kPage) acc ^= base[off];
+        sink = acc;
+      }
+      (void)sink;
+#else
+#ifdef __APPLE__
+      pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0);
+#endif
+      for (u64 pos = 0; pos < size_ && !stop_.load(std::memory_order_relaxed); pos += kChunk) {
+        const std::size_t len = static_cast<std::size_t>(std::min(kChunk, size_ - pos));
+#if defined(MADV_WILLNEED)
+        ::madvise(const_cast<u8*>(base + pos), len, MADV_WILLNEED);
+#elif defined(POSIX_MADV_WILLNEED)
+        ::posix_madvise(const_cast<u8*>(base + pos), len, POSIX_MADV_WILLNEED);
+#else
+        (void)base;
+        (void)len;
+#endif
+      }
+#endif
+    });
+    return;
+  }
+  preload_iso_fallback();
 }
 
 bool Image::open(const std::string& path, std::string* error) {
@@ -116,22 +298,26 @@ bool Image::open(const std::string& path, std::string* error) {
 
 bool Image::read(u64 offset, void* dst, u64 size) const {
   if (!is_open() || offset >= size_) {
-    std::memset(dst, 0, size);
+    if (size > 0) std::memset(dst, 0, size);
     return false;
   }
   const u64 avail = size_ - offset;
   const u64 n = size < avail ? size : avail;
   if (n < size) std::memset(static_cast<u8*>(dst) + n, 0, size - n);  // past the image's end
   bool ok = true;
-  if (offset + n <= loaded_.load(std::memory_order_acquire)) {
-    std::memcpy(dst, memory_.get() + offset, n);
-  } else if (chd_) {
-    std::lock_guard lock(mutex_);
-    ok = chd_->read(offset, dst, n);
-  } else {
-    std::lock_guard lock(mutex_);
-    ok = seek64(file_, offset) == 0 && std::fread(dst, 1, n, file_) == n;
-    if (!ok) std::memset(dst, 0, n);
+  if (n > 0) {
+    if (const u8* mapped = mapped_.load(std::memory_order_acquire)) {
+      std::memcpy(dst, mapped + offset, n);
+    } else if (offset + n <= loaded_.load(std::memory_order_acquire)) {
+      std::memcpy(dst, memory_.get() + offset, n);
+    } else if (chd_) {
+      std::lock_guard lock(mutex_);
+      ok = chd_->read(offset, dst, n);
+    } else {
+      std::lock_guard lock(mutex_);
+      ok = seek64(file_, offset) == 0 && std::fread(dst, 1, n, file_) == n;
+      if (!ok) std::memset(dst, 0, n);
+    }
   }
   if (id_override_)
     for (u64 i = offset; i < game_id_.size() && i < offset + n; ++i)
