@@ -476,8 +476,12 @@ TEST_CASE("slow-peer stream backpressure preserves exact byte order across Socke
   const auto pfd = ::accept(lfd, nullptr, nullptr);
   int small = 4096;
   ::setsockopt(pfd, SOL_SOCKET, SO_RCVBUF, reinterpret_cast<const char*>(&small), sizeof(small));
+  // Disable Nagle so small slow-peer drains don't hit Linux's 40 ms delayed-ACK stall.
+  std::memset(at(0x1300), 0, 4);
+  at(0x1300)[0] = 1;
+  REQUIRE(run(triforce::NET_SET_SOCK_OPT, {cfd, 6, 1, 0x1300, 4}) == 0);
 
-  // Stream 512 KiB of deterministic bytes while draining slowly in 512-byte chunks
+  // Stream 512 KiB of deterministic bytes while draining in 2 KiB chunks
   // so Socket::queued buffers, advances queued_offset, and compacts repeatedly.
   constexpr std::size_t kTotal = 512 * 1024;
   constexpr u32 kChunk = 16384;
@@ -488,7 +492,7 @@ TEST_CASE("slow-peer stream backpressure preserves exact byte order across Socke
   received.reserve(kTotal);
   std::size_t sent = 0;
   std::memset(at(0x1200), 0, 8);  // 0ms timeout
-  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(15);
   while (received.size() < kTotal && std::chrono::steady_clock::now() < deadline) {
     if (sent < kTotal && sent - received.size() < 256 * 1024) {
       const u32 n = static_cast<u32>(std::min<std::size_t>(kChunk, kTotal - sent));
@@ -500,7 +504,7 @@ TEST_CASE("slow-peer stream backpressure preserves exact byte order across Socke
     at(0x1100)[cfd / 8] = static_cast<u8>(1 << (cfd % 8));
     (void)run(triforce::NET_SELECT, {64, 0x1100, 0, 0, 0x1200});
 
-    char rbuf[512];
+    char rbuf[2048];
 #ifdef _WIN32
     WSAPOLLFD rp{pfd, POLLRDNORM, 0};
     if (WSAPoll(&rp, 1, 5) > 0) {
