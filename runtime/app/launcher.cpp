@@ -5,14 +5,15 @@
 #include <algorithm>
 #include <atomic>
 #include <cctype>
+#include <charconv>
 #include <cmath>
 #include <exception>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
-#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -475,33 +476,105 @@ bool check_image(const Game& game, const std::string& path) {
 }
 
 // Function names for backtraces, from the decomp-toolkit symbol file (UTF-8;
-// an installed game's is relative to its executable's folder).
-std::map<u32, std::string> load_function_names(const char* path) {
-  std::map<u32, std::string> names;
+// an installed game's is relative to its executable's folder). Pre-loaded into
+// a flat sorted vector + single string arena so crash handlers never open files
+// or take locks while keeping start-up fast and heap compact.
+FunctionNames load_function_names(const char* path) {
+  FunctionNames names;
   if (!path) return names;
   fs::path file = os::utf8_path(path);
   if (file.is_relative()) file = executable_dir() / file;
-  std::ifstream f(file);
+  std::FILE* f = os::fopen_utf8(os::utf8(file), "rb");
   if (!f) {
     std::fprintf(stderr, "[opengp] cannot read %s: reports show addresses without names\n", os::utf8(file).c_str());
     return names;
   }
-  std::string line;
-  while (std::getline(f, line)) {
-    if (line.find("type:function") == std::string::npos) continue;
-    const auto eq = line.find(" = ");
-    const auto colon = line.find(":0x", eq);
-    if (eq == std::string::npos || colon == std::string::npos) continue;
-    names[static_cast<u32>(std::strtoul(line.c_str() + colon + 3, nullptr, 16))] = line.substr(0, eq);
+  std::unique_ptr<char[]> owned;
+  std::string fallback_buf;
+  const char* data = nullptr;
+  std::size_t size = 0;
+#ifdef _WIN32
+  const bool seek_ok = _fseeki64(f, 0, SEEK_END) == 0;
+  const long long file_size = seek_ok ? _ftelli64(f) : -1;
+  if (file_size >= 0 && _fseeki64(f, 0, SEEK_SET) == 0) {
+#else
+  const bool seek_ok = std::fseek(f, 0, SEEK_END) == 0;
+  const long file_size = seek_ok ? std::ftell(f) : -1;
+  if (file_size >= 0 && std::fseek(f, 0, SEEK_SET) == 0) {
+#endif
+    size = static_cast<std::size_t>(file_size);
+    if (size > 0) {
+      owned = std::make_unique<char[]>(size);
+      size = std::fread(owned.get(), 1, size, f);
+      data = owned.get();
+    }
+  } else {
+    char tmp[16384];
+    for (std::size_t got; (got = std::fread(tmp, 1, sizeof(tmp), f)) > 0;) fallback_buf.append(tmp, got);
+    data = fallback_buf.data();
+    size = fallback_buf.size();
+  }
+  std::fclose(f);
+  if (size < 13) return names;
+
+  names.entries.reserve(8192);
+  names.strings.reserve(256 * 1024);
+
+  // Scan for 'u' (byte 6 of "type:function"): far rarer than 't' in symbol
+  // files dominated by type:object / type:label / .text entries.
+  const char* const end = data + size;
+  const char* p = data + 6;
+  bool strictly_increasing = true;
+  u32 prev_addr = 0;
+  while (p + 7 <= end) {
+    const auto* u = static_cast<const char*>(std::memchr(p, 'u', static_cast<std::size_t>(end - 6 - p)));
+    if (!u) break;
+    if (std::memcmp(u - 6, "type:function", 13) != 0) {
+      p = u + 1;
+      continue;
+    }
+    const char* line_start = u - 6;
+    while (line_start > data && line_start[-1] != '\n') --line_start;
+    const auto* nl = static_cast<const char*>(std::memchr(u + 7, '\n', static_cast<std::size_t>(end - (u + 7))));
+    const char* line_end = nl ? nl : end;
+    p = (nl && line_end + 7 <= end) ? line_end + 7 : end;
+
+    const std::string_view line(line_start, static_cast<std::size_t>(line_end - line_start));
+    const std::size_t eq = line.find(" = ");
+    if (eq == std::string_view::npos) continue;
+    const std::size_t colon = line.find(":0x", eq);
+    if (colon == std::string_view::npos) continue;
+
+    u32 addr = 0;
+    std::from_chars(line.data() + colon + 3, line.data() + line.size(), addr, 16);
+
+    const u32 offset = static_cast<u32>(names.strings.size());
+    names.strings.append(line.data(), eq);
+    names.strings.push_back('\0');
+    if (!names.entries.empty() && addr <= prev_addr) strictly_increasing = false;
+    prev_addr = addr;
+    names.entries.push_back({addr, offset});
+  }
+
+  if (!strictly_increasing && !names.entries.empty()) {
+    std::stable_sort(names.entries.begin(), names.entries.end(),
+                     [](const FunctionNames::Entry& a, const FunctionNames::Entry& b) { return a.addr < b.addr; });
+    // Keep the last entry for duplicate addresses (matching std::map overwrite semantics).
+    std::size_t write = 0;
+    for (std::size_t read = 0; read < names.entries.size(); ++read) {
+      if (read + 1 < names.entries.size() && names.entries[read].addr == names.entries[read + 1].addr) continue;
+      names.entries[write++] = names.entries[read];
+    }
+    names.entries.resize(write);
   }
   return names;
 }
 
-std::string describe(const std::map<u32, std::string>& names, u32 addr) {
+std::string describe(const FunctionNames& names, u32 addr) {
   char buf[16];
   std::snprintf(buf, sizeof(buf), "%08X", addr);
-  auto it = names.find(addr);
-  return it == names.end() ? std::string(buf) : std::string(buf) + " " + it->second;
+  const char* name = names.find(addr);
+  return name ? std::string(buf) + " " + name : std::string(buf);
 }
 
 #ifdef OPENGP_VIDEO

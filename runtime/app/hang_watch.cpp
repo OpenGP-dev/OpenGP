@@ -45,10 +45,9 @@ std::string format(const char* fmt, auto... args) {
 }
 
 std::string function_at(const FunctionNames& names, u32 addr) {
-  auto it = names.upper_bound(addr);
-  if (it == names.begin()) return format("%08X", addr);
-  --it;
-  return format("%08X %s+0x%X", addr, it->second.c_str(), addr - it->first);
+  const FunctionNames::Entry* e = names.containing(addr);
+  if (!e) return format("%08X", addr);
+  return format("%08X %s+0x%X", addr, names.strings.c_str() + e->name_offset, addr - e->addr);
 }
 
 const char* state_name(u16 state) {

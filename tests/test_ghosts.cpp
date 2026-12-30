@@ -310,3 +310,53 @@ TEST_CASE("GP 1: its ghosts race at 50cc, and its files are its own") {
   CHECK(ghosts::frames()->size() == ghosts::kFrameSize);
   ghosts::set({});
 }
+
+TEST_CASE("10-minute ghost: header-only keep_if_best and too-large refusal") {
+  Game g("ghost_10min");
+  const fs::path path = g.own / "yoshi_park_1_150cc.ghost";
+  const ghosts::Run full = run_of(static_cast<int>(ghosts::kMaxFrames), 600000);
+  std::string error;
+  REQUIRE(ghosts::write(ghosts::kGp2, path, full, &error));
+
+  // Slower finish leaves the 10-minute best untouched via header-only check.
+  g.start();
+  g.frame(0.1f);
+  g.finish(610.0);
+  CHECK(g.notices.empty());
+  ghosts::Run back;
+  REQUIRE(ghosts::read(ghosts::kGp2, path, &back, &error));
+  CHECK(back.time_ms == 600000u);
+  CHECK(back.frame_count() == ghosts::kMaxFrames);
+  CHECK(back.frames == full.frames);
+
+  // Faster finish replaces it.
+  g.start();
+  g.frame(0.2f);
+  g.finish(590.0);
+  REQUIRE(g.notices.size() == 1);
+  REQUIRE(ghosts::read(ghosts::kGp2, path, &back, &error));
+  CHECK(back.time_ms == 590000u);
+  CHECK(back.frame_count() == 2);
+
+  // Oversized file (> kHeaderSize + kMaxFrames * kFrameSize) is refused without
+  // reading past the limit, and a damaged existing file does not block saving.
+  const fs::path big = g.own / "too_big.ghost";
+  {
+    std::ofstream out(big, std::ios::binary | std::ios::trunc);
+    std::vector<char> junk(32 + ghosts::kMaxFrames * ghosts::kFrameSize + 1, 0);
+    out.write(junk.data(), static_cast<std::streamsize>(junk.size()));
+  }
+  CHECK_FALSE(ghosts::read(ghosts::kGp2, big, &back, &error));
+  CHECK(error == "too large");
+
+  // Truncated existing best is treated as invalid so a valid run replaces it.
+  {
+    std::ofstream out(path, std::ios::binary | std::ios::trunc);
+    out.write("OGPGHOST", 8);
+  }
+  g.start();
+  g.frame(0.3f);
+  g.finish(620.0);
+  REQUIRE(ghosts::read(ghosts::kGp2, path, &back, &error));
+  CHECK(back.time_ms == 620000u);
+}
