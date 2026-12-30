@@ -49,7 +49,21 @@ class VertexLoader {
   // Configures the loader for vertex attribute table `vat` from the CP
   // registers (indexed by CP register address). Indexed attributes are read
   // from `ram` (guest MEM1, `ram_size` bytes). Cheap when nothing changed.
-  void setup(const u32* cp, u8 vat, const u8* ram, u32 ram_size);
+  GX_INLINE void setup(const u32* cp, u8 vat, const u8* ram, u32 ram_size) {
+    if (keyed_ && ram == key_ram_ && ram_size == key_ram_size_ && cp[0x50] == key_[0] && cp[0x60] == key_[1] &&
+        cp[0x70 + vat] == key_[2] && cp[0x80 + vat] == key_[3] && cp[0x90 + vat] == key_[4]) [[likely]] {
+      bool same = true;
+      for (u32 m = used_arrays_mask_; m; m &= m - 1) {
+        const u32 a = static_cast<u32>(std::countr_zero(m));
+        if (cp[0xA0 + a] != key_[5 + a] || cp[0xB0 + a] != key_[21 + a]) {
+          same = false;
+          break;
+        }
+      }
+      if (same) [[likely]] return;
+    }
+    setup_slow(cp, vat, ram, ram_size);
+  }
 
   // Bytes per vertex in the command stream.
   u32 size() const { return size_; }
@@ -94,29 +108,53 @@ class VertexLoader {
   u32 fast_color_stride() const { return array_stride_[ARRAY_COLOR0]; }
   u32 fast_tex_base() const { return array_base_[ARRAY_TEX0]; }
   u32 fast_tex_stride() const { return array_stride_[ARRAY_TEX0]; }
+  u32 fast_tex1_base() const { return array_base_[ARRAY_TEX0 + 1]; }
+  u32 fast_tex1_stride() const { return array_stride_[ARRAY_TEX0 + 1]; }
   u8 fast_default_posmtx() const { return default_posmtx_; }
   u8 fast_default_texmtx(u32 i) const { return default_texmtx_[i]; }
-  bool fast_lit_layout() const {
-    if (matrix_flags_ != 0 || pos_.type != INDEX16 || pos_.format < 4 || pos_.count != 3) return false;
-    if (normal_index3_ || !(normal_.type == INDEX16 || normal_.type == INDEX8) || normal_.format < 4 ||
-        normal_.count != 3)
+  // Broader indexed unlit layout for the general 4-wide SIMD unlit loop:
+  // INDEX8/INDEX16 float3 positions, no normals or colour 1, absent/DIRECT/
+  // INDEX8/INDEX16 RGBA8 colour 0, and 0..2 INDEX8/INDEX16 float2 texcoords.
+  bool fast_unlit_indexed_layout() const {
+    if (matrix_flags_ != 0 || !(pos_.type == INDEX8 || pos_.type == INDEX16) || pos_.count != 3 || pos_.format < 4)
       return false;
+    if (normal_.type != NOT_PRESENT || color_[1].type != NOT_PRESENT) return false;
+    if (color_[0].type != NOT_PRESENT && color_[0].format < 5) return false;
+    if (num_tex_slots_ > 2) return false;
+    for (u32 s = 0; s < num_tex_slots_; ++s) {
+      if (tex_slots_[s] != s) return false;
+      if (!(tex_[s].type == INDEX8 || tex_[s].type == INDEX16) || tex_[s].format < 4 || tex_[s].count != 2)
+        return false;
+    }
+    return true;
+  }
+  bool fast_lit_layout() const {
+    if (matrix_flags_ != 0 || !(pos_.type == INDEX8 || pos_.type == INDEX16) || pos_.format < 4 || pos_.count != 3)
+      return false;
+    if (normal_index3_ || !(normal_.type == INDEX16 || normal_.type == INDEX8) || normal_.count != 3) return false;
+    if (normal_.format != 1 && normal_.format != 3 && normal_.format < 4) return false;  // s8, s16, or f32
     if (color_[1].type != NOT_PRESENT) return false;
     if (color_[0].type != NOT_PRESENT) {
       if (color_[0].type != DIRECT && color_[0].type != INDEX8 && color_[0].type != INDEX16) return false;
       if (color_[0].format < 5) return false;
     }
-    if (num_tex_slots_ > 1) return false;
-    if (num_tex_slots_ == 1 && !(tex_slots_[0] == 0 && tex_[0].type == INDEX16 && tex_[0].format >= 4 &&
-                                 tex_[0].count == 2))
-      return false;
+    if (num_tex_slots_ > 2) return false;
+    for (u32 s = 0; s < num_tex_slots_; ++s) {
+      if (tex_slots_[s] != s) return false;
+      if (!(tex_[s].type == INDEX8 || tex_[s].type == INDEX16) || tex_[s].format < 4 || tex_[s].count != 2)
+        return false;
+    }
     return true;
   }
+  u32 fast_pos_type() const { return pos_.type; }
   u32 fast_norm_type() const { return normal_.type; }
+  u32 fast_norm_format() const { return normal_.format; }
   u32 fast_norm_base() const { return array_base_[ARRAY_NORMAL]; }
   u32 fast_norm_stride() const { return array_stride_[ARRAY_NORMAL]; }
   u32 fast_color_type() const { return color_[0].type; }
-  bool fast_has_tex() const { return num_tex_slots_ == 1; }
+  u32 fast_tex_type(u32 s) const { return tex_[s].type; }
+  u32 fast_num_tex() const { return num_tex_slots_; }
+  bool fast_has_tex() const { return num_tex_slots_ >= 1; }
 
  private:
   enum : u32 { NOT_PRESENT = 0, DIRECT = 1, INDEX8 = 2, INDEX16 = 3 };
@@ -168,6 +206,7 @@ class VertexLoader {
     const u32 addr = (array_base_[array] + index * array_stride_[array]) & 0x1FFFFFFF;
     return u64{addr} + bytes <= ram_size_ ? ram_ + addr : nullptr;
   }
+  void setup_slow(const u32* cp, u8 vat, const u8* ram, u32 ram_size);
   void load_normals(const u8*& src, InputVertex& v) const;
   GX_INLINE void load_fast(const u8* src, InputVertex& v) const;
   GX_INLINE void load_colors(const u8*& src, InputVertex& v) const;
@@ -177,6 +216,7 @@ class VertexLoader {
   u32 key_[5 + 32] = {};
   const u8* key_ram_ = nullptr;
   u32 key_ram_size_ = 0;
+  u32 used_arrays_mask_ = 0;
   bool keyed_ = false;
 
   u32 size_ = 0;

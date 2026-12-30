@@ -446,6 +446,387 @@ TEST_CASE("the fused loops give the general path's vertices") {
   CHECK(fused.vertices() > 50000);
 }
 
+TEST_CASE("all fused SIMD vertex paths are bit-exact against the generic path") {
+  // Exercises every fused path: specialized unlit (modes 1..7), general indexed
+  // unlit (INDEX8/INDEX16, 0..2 texgens, abc1/stq/dual/post_norm), lit SIMD
+  // (s8/s16/f32 normals, 0..2 texgens, all 4 attenuation x 3 diffuse modes),
+  // all primitive types, odd vertex counts, cull modes, positive/negative vp.ht,
+  // explicit skip indices, and NaN coordinates.
+  constexpr u32 kMem = 1 << 20;
+  std::vector<u8> ram(kMem, 0);
+  Rng rng{0x10ACED00CAFEBABEull};
+  auto put_be32 = [&](u32 addr, u32 v) {
+    ram[addr] = static_cast<u8>(v >> 24);
+    ram[addr + 1] = static_cast<u8>(v >> 16);
+    ram[addr + 2] = static_cast<u8>(v >> 8);
+    ram[addr + 3] = static_cast<u8>(v);
+  };
+  auto put_be16 = [&](u32 addr, u16 v) {
+    ram[addr] = static_cast<u8>(v >> 8);
+    ram[addr + 1] = static_cast<u8>(v);
+  };
+  // Populate position (array 0), normal f32/s16/s8 (array 1), color (array 2),
+  // tex0 (array 4), tex1 (array 5).
+  constexpr u32 kPosBase = 0x00000, kNormBase = 0x20000, kColBase = 0x40000, kTex0Base = 0x60000, kTex1Base = 0x80000;
+  for (u32 i = 0; i < 512; ++i) {
+    put_be32(kPosBase + i * 12 + 0, std::bit_cast<u32>(rng.real(-40, 40)));
+    put_be32(kPosBase + i * 12 + 4, std::bit_cast<u32>(rng.real(-40, 40)));
+    put_be32(kPosBase + i * 12 + 8, std::bit_cast<u32>(rng.real(-60, -2)));
+    // Normals: f32 at stride 12 (first 256) and s16/s8 packed cleanly when stride changes
+    put_be32(kNormBase + i * 12 + 0, std::bit_cast<u32>(rng.real(-1.5f, 1.5f)));
+    put_be32(kNormBase + i * 12 + 4, std::bit_cast<u32>(rng.real(-1.5f, 1.5f)));
+    put_be32(kNormBase + i * 12 + 8, std::bit_cast<u32>(rng.real(-1.5f, 1.5f)));
+    for (u32 b = 0; b < 4; ++b) ram[kColBase + i * 4 + b] = static_cast<u8>(rng.next());
+    put_be32(kTex0Base + i * 8 + 0, std::bit_cast<u32>(i == 11 ? std::numeric_limits<float>::quiet_NaN() : rng.real(-4, 4)));
+    put_be32(kTex0Base + i * 8 + 4, std::bit_cast<u32>(rng.real(-4, 4)));
+    put_be32(kTex1Base + i * 8 + 0, std::bit_cast<u32>(rng.real(-4, 4)));
+    put_be32(kTex1Base + i * 8 + 4, std::bit_cast<u32>(rng.real(-4, 4)));
+  }
+  constexpr u32 kNormS16Base = 0xA0000, kNormS8Base = 0xB0000;
+  for (u32 i = 0; i < 512; ++i) {
+    put_be16(kNormS16Base + i * 6 + 0, static_cast<u16>(static_cast<s16>(rng.below(32768) - 16384)));
+    put_be16(kNormS16Base + i * 6 + 2, static_cast<u16>(static_cast<s16>(rng.below(32768) - 16384)));
+    put_be16(kNormS16Base + i * 6 + 4, static_cast<u16>(static_cast<s16>(rng.below(32768) - 16384)));
+    ram[kNormS8Base + i * 3 + 0] = static_cast<u8>(static_cast<s8>(rng.below(128) - 64));
+    ram[kNormS8Base + i * 3 + 1] = static_cast<u8>(static_cast<s8>(rng.below(128) - 64));
+    ram[kNormS8Base + i * 3 + 2] = static_cast<u8>(static_cast<s8>(rng.below(128) - 64));
+  }
+
+  auto mem_read = [](void* ctx, u32 addr, u32 size) -> const u8* {
+    auto* r = static_cast<const std::vector<u8>*>(ctx);
+    addr &= 0x1FFFFFFF;
+    return u64{addr} + size <= r->size() ? r->data() + addr : nullptr;
+  };
+  Output out_simd, out_gen;
+  Frontend fe_simd(mem_read, &ram), fe_gen(mem_read, &ram);
+  fe_simd.set_ram(ram.data(), kMem);
+  fe_gen.set_ram(ram.data(), kMem);
+  fe_simd.set_output(&out_simd);
+  fe_gen.set_output(&out_gen);
+  fe_simd.set_generic_vertices(false);
+  fe_gen.set_generic_vertices(true);
+
+  auto bp_both = [&](u8 reg, u32 val) {
+    fe_simd.bp_write(reg, val);
+    fe_gen.bp_write(reg, val);
+  };
+  auto xf_both = [&](u16 addr, u32 val) {
+    const u8 w[4] = {static_cast<u8>(val >> 24), static_cast<u8>(val >> 16), static_cast<u8>(val >> 8), static_cast<u8>(val)};
+    fe_simd.xf_write(addr, w);
+    fe_gen.xf_write(addr, w);
+  };
+  auto xff_both = [&](u16 addr, float f) { xf_both(addr, std::bit_cast<u32>(f)); };
+
+  bp_both(BP_SCISSOR_TL, 0);
+  bp_both(BP_SCISSOR_BR, (639u << 12) | 527u);
+  bp_both(BP_SCISSOR_OFFSET, 0);
+  for (u16 i = 0; i < 64 * 4; ++i) xff_both(XF_POS_MATRICES + i, (i % 4 == 3) ? rng.real(-10, 10) : rng.real(-1.5f, 1.5f));
+  for (u16 i = 0; i < 32 * 3; ++i) xff_both(XF_NORMAL_MATRICES + i, rng.real(-1.5f, 1.5f));
+  for (u16 i = 0; i < 64 * 4; ++i) xff_both(XF_POST_MATRICES + i, rng.real(-1.5f, 1.5f));
+  for (u16 l = 0; l < 4; ++l) {
+    const u16 b = XF_LIGHTS + 16 * l;
+    xf_both(b + 3, static_cast<u32>(rng.next()));
+    for (u16 k = 4; k < 16; ++k) xff_both(b + k, rng.real(-20, 20));
+  }
+  xff_both(XF_PROJECTION + 0, 1.4f), xff_both(XF_PROJECTION + 1, 0.05f), xff_both(XF_PROJECTION + 2, 1.8f);
+  xff_both(XF_PROJECTION + 3, -0.04f), xff_both(XF_PROJECTION + 4, -1.0001f), xff_both(XF_PROJECTION + 5, -0.5f);
+  xf_both(XF_PROJECTION + 6, 0);
+  xff_both(XF_VIEWPORT + 0, 320.0f), xff_both(XF_VIEWPORT + 2, 16777215.0f);
+  xff_both(XF_VIEWPORT + 3, 662.0f), xff_both(XF_VIEWPORT + 4, 606.0f), xff_both(XF_VIEWPORT + 5, 16777215.0f);
+  xf_both(XF_AMBIENT0, 0x203040FFu), xf_both(XF_AMBIENT0 + 1, 0x10182080u);
+  xf_both(XF_MATERIAL0, 0xD0C0B0E0u), xf_both(XF_MATERIAL0 + 1, 0x90807060u);
+  xf_both(XF_MATRIX_INDEX_A, 0 | (3u << 6) | (6u << 12));
+  xf_both(XF_MATRIX_INDEX_B, 0);
+
+  u32 cp[0x100] = {};
+  cp[0xA0] = kPosBase, cp[0xB0] = 12;
+  cp[0xA2] = kColBase, cp[0xB2] = 4;
+  cp[0xA4] = kTex0Base, cp[0xB4] = 8;
+  cp[0xA5] = kTex1Base, cp[0xB5] = 8;
+  cp[0x70] = 0x41377009;  // f32 pos3, f32 norm3, RGBA8 col0/1, f32 tex0(st)
+  cp[0x80] = (1u << 0) | (4u << 1);  // f32 tex1(st)
+
+  auto push_idx = [](std::vector<u8>& st, u32 type, u32 idx) {
+    if (type == 3) st.push_back(static_cast<u8>(idx >> 8));
+    if (type >= 2) st.push_back(static_cast<u8>(idx));
+  };
+
+  auto check_draw = [&](u8 prim, u16 count, const std::vector<u8>& st) {
+    fe_simd.draw(prim, 0, count, st, cp);
+    fe_gen.draw(prim, 0, count, st, cp);
+  };
+
+  constexpr u16 kCounts[] = {1, 2, 3, 4, 5, 6, 7, 17, 50};
+  constexpr u8 kPrims[] = {0, 2, 3, 4};
+
+  // 1) Unlit specialized + general indexed SIMD (INDEX8/INDEX16, 0..2 texgens, dual/post_norm, flip, skip).
+  u32 case_idx = 0;
+  for (u32 pos_t : {2u, 3u}) {
+    for (u32 col_t : {0u, 1u, 2u, 3u}) {
+      for (u32 vtex : {0u, 1u, 2u}) {
+        for (u32 ntex : {0u, 1u, 2u}) {
+          const u32 c_i = case_idx++;
+          xff_both(XF_VIEWPORT + 1, (c_i & 1) ? 264.0f : -264.0f);
+          bp_both(BP_GENMODE, (c_i % 4) << 14);
+          xf_both(XF_NUM_COLORS, c_i % 3);
+          xf_both(XF_COLOR0_CTRL, (c_i & 2) ? 1u : 0u);
+          xf_both(XF_ALPHA0_CTRL, (c_i & 4) ? 1u : 0u);
+          xf_both(XF_COLOR0_CTRL + 1, (c_i & 1) ? 1u : 0u);
+          xf_both(XF_ALPHA0_CTRL + 1, (c_i & 2) ? 1u : 0u);
+          xf_both(XF_DUAL_TEX, (c_i >> 1) & 1u);
+          xf_both(XF_NUM_TEXGENS, ntex);
+          constexpr u32 kSrcs[3] = {0, 5, 6};
+          for (u16 t = 0; t < ntex; ++t) {
+            const u32 src = kSrcs[(c_i + t) % 3];
+            const u32 stq = (ntex == 1 && pos_t == 3 && col_t != 2 && vtex <= 1 && src != 6 && (c_i & 1)) ? 0u : ((c_i >> 2) & 1u);
+            const u32 abc1 = stq ? ((c_i >> 3) & 1u) : 0u;
+            xf_both(XF_TEXGEN + t, (stq << 1) | (abc1 << 2) | (src << 7));
+            xf_both(XF_POST_TEXGEN + t, ((c_i + t * 3) & 63u) | (((c_i >> 2) & 1u) << 8));
+          }
+          const u32 tex0_t = vtex >= 1 ? (2u + ((c_i + 0) & 1u)) : 0u;
+          const u32 tex1_t = vtex >= 2 ? (2u + ((c_i + 1) & 1u)) : 0u;
+          cp[0x50] = (pos_t << 9) | (col_t << 13);
+          cp[0x60] = tex0_t | (tex1_t << 2);
+          const u16 count = kCounts[c_i % std::size(kCounts)];
+          const u8 prim = kPrims[c_i % std::size(kPrims)];
+          std::vector<u8> st;
+          for (u32 v = 0; v < count; ++v) {
+            u32 pi = (v == 3 && (c_i % 5 == 0)) ? (pos_t == 2 ? 0xFFu : 0xFFFFu) : (v % 240);
+            push_idx(st, pos_t, pi);
+            if (col_t == 1) {
+              for (u32 b = 0; b < 4; ++b) st.push_back(static_cast<u8>(v * 19 + b * 41));
+            } else {
+              push_idx(st, col_t, v % 240);
+            }
+            push_idx(st, tex0_t, v % 240);
+            push_idx(st, tex1_t, (v + 5) % 240);
+          }
+          check_draw(prim, count, st);
+        }
+      }
+    }
+  }
+
+  // 2) Lit SIMD: s8/s16/f32 normals x INDEX8/INDEX16 x all 4 attenuation x 3 diffuse x 0..2 texgens.
+  constexpr u32 kNormFmts[3] = {1, 3, 4};  // s8, s16, f32
+  constexpr u32 kNormBases[3] = {kNormS8Base, kNormS16Base, kNormBase};
+  constexpr u32 kNormStrides[3] = {3, 6, 12};
+  for (u32 nf_i = 0; nf_i < 3; ++nf_i) {
+    cp[0xA1] = kNormBases[nf_i];
+    cp[0xB1] = kNormStrides[nf_i];
+    cp[0x70] = (0x41377009u & ~(7u << 10)) | (kNormFmts[nf_i] << 10);
+    for (u32 att = 0; att < 4; ++att) {
+      for (u32 diff = 0; diff < 3; ++diff) {
+        const u32 c_i = nf_i * 12 + att * 3 + diff;
+        const u32 pos_t = (c_i & 1) ? 2u : 3u;
+        const u32 norm_t = (c_i & 2) ? 2u : 3u;
+        const u32 col_t = c_i % 4;
+        const u32 vtex = c_i % 3;
+        const u32 tex0_t = vtex >= 1 ? (2u + (c_i & 1u)) : 0u;
+        const u32 tex1_t = vtex >= 2 ? (2u + ((c_i >> 1) & 1u)) : 0u;
+        const u32 ntex = (c_i + 1) % 3;
+        xff_both(XF_VIEWPORT + 1, (c_i & 1) ? 264.0f : -264.0f);
+        bp_both(BP_GENMODE, (c_i % 4) << 14);
+        xf_both(XF_NUM_COLORS, 1u + (c_i & 1u));
+        const u32 light_mask = 0x5u | ((c_i & 1u) << 1);  // 2-3 lights
+        const u32 ctrl0 = (c_i & 1u) | (1u << 1) | ((light_mask & 0xFu) << 2) | (((c_i >> 1) & 1u) << 6) |
+                          (diff << 7) | (att << 9);
+        xf_both(XF_COLOR0_CTRL, ctrl0);
+        xf_both(XF_ALPHA0_CTRL, (c_i >> 2) & 1u);
+        xf_both(XF_COLOR0_CTRL + 1, (c_i & 2) ? (ctrl0 ^ 0x41u) : ((c_i & 1u) ? 1u : 0u));
+        xf_both(XF_ALPHA0_CTRL + 1, (c_i & 1u));
+        xf_both(XF_DUAL_TEX, c_i & 1u);
+        xf_both(XF_NUM_TEXGENS, ntex);
+        constexpr u32 kLitSrcs[4] = {0, 1, 5, 6};
+        for (u16 t = 0; t < ntex; ++t) {
+          const u32 src = kLitSrcs[(c_i + t) % 4];
+          xf_both(XF_TEXGEN + t, (((c_i >> 1) & 1u) << 1) | (((c_i >> 2) & 1u) << 2) | (src << 7));
+          xf_both(XF_POST_TEXGEN + t, ((c_i * 3 + t) & 63u) | (((c_i >> 1) & 1u) << 8));
+        }
+        cp[0x50] = (pos_t << 9) | (norm_t << 11) | (col_t << 13);
+        cp[0x60] = tex0_t | (tex1_t << 2);
+        const u16 count = kCounts[c_i % std::size(kCounts)];
+        const u8 prim = kPrims[c_i % std::size(kPrims)];
+        std::vector<u8> st;
+        for (u32 v = 0; v < count; ++v) {
+          u32 pi = (v == 2 && (c_i % 4 == 0)) ? (pos_t == 2 ? 0xFFu : 0xFFFFu) : (v % 240);
+          push_idx(st, pos_t, pi);
+          push_idx(st, norm_t, v % 240);
+          if (col_t == 1) {
+            for (u32 b = 0; b < 4; ++b) st.push_back(static_cast<u8>(v * 23 + b * 37));
+          } else {
+            push_idx(st, col_t, v % 240);
+          }
+          push_idx(st, tex0_t, v % 240);
+          push_idx(st, tex1_t, (v + 3) % 240);
+        }
+        check_draw(prim, count, st);
+      }
+    }
+  }
+
+  bp_both(BP_EFB_TL, 0);
+  bp_both(BP_EFB_WH, 639u | (479u << 10));
+  bp_both(BP_COPY_Y_SCALE, 256);
+  bp_both(BP_EFB_ADDR, 0x000E0000 >> 5);
+  bp_both(BP_TRIGGER_EFB_COPY, 1u << 14);
+
+  REQUIRE(out_simd.frames.size() == 1);
+  REQUIRE(out_gen.frames.size() == 1);
+  const Frame& fs = *out_simd.frames[0];
+  const Frame& fg = *out_gen.frames[0];
+  REQUIRE(fs.vertices.size() == fg.vertices.size());
+  REQUIRE(fs.indices.size() == fg.indices.size());
+  CHECK(fs.vertices.size() > 500);
+  CHECK(fs.indices.size() > 500);
+  CHECK(std::memcmp(fs.vertices.data(), fg.vertices.data(), fs.vertices.size() * sizeof(Vertex)) == 0);
+  CHECK(std::memcmp(fs.indices.data(), fg.indices.data(), fs.indices.size() * sizeof(u32)) == 0);
+
+  // Also verify NaN position coordinates are replaced with 1.0f by position-source texgens.
+  put_be32(kPosBase + 0, std::bit_cast<u32>(std::numeric_limits<float>::quiet_NaN()));
+  bp_both(BP_GENMODE, 0);  // no cull
+  xf_both(XF_NUM_COLORS, 1);
+  xf_both(XF_COLOR0_CTRL, 0), xf_both(XF_ALPHA0_CTRL, 0);
+  xf_both(XF_DUAL_TEX, 0);
+  xf_both(XF_NUM_TEXGENS, 1);
+  xf_both(XF_TEXGEN, 0);  // source = 0 (position)
+  cp[0x50] = 3u << 9;
+  cp[0x60] = 0;
+  std::vector<u8> nan_tri = {0, 0, 0, 1, 0, 2};
+  check_draw(2, 3, nan_tri);
+  bp_both(BP_TRIGGER_EFB_COPY, 1u << 14);
+  REQUIRE(out_simd.frames.size() == 2);
+  REQUIRE(out_gen.frames.size() == 2);
+  const Vertex& ns = out_simd.frames[1]->vertices[0];
+  const Vertex& ng = out_gen.frames[1]->vertices[0];
+  CHECK(std::isnan(ns.pos[0]));
+  CHECK(std::isnan(ng.pos[0]));
+  CHECK(std::memcmp(ns.tex, ng.tex, sizeof(ns.tex)) == 0);
+}
+
+TEST_CASE("cull-only BP_GENMODE toggles, TLUT updates, and EFB copy invalidation") {
+  constexpr u32 kMem = 1 << 20;
+  std::vector<u8> ram(kMem, 0);
+  auto mem_read = [](void* ctx, u32 addr, u32 size) -> const u8* {
+    auto* r = static_cast<const std::vector<u8>*>(ctx);
+    addr &= 0x1FFFFFFF;
+    return u64{addr} + size <= r->size() ? r->data() + addr : nullptr;
+  };
+  Output out;
+  Frontend fe(mem_read, &ram);
+  fe.set_ram(ram.data(), kMem);
+  fe.set_output(&out);
+
+  auto xf = [&](u16 addr, u32 val) {
+    const u8 w[4] = {static_cast<u8>(val >> 24), static_cast<u8>(val >> 16), static_cast<u8>(val >> 8), static_cast<u8>(val)};
+    fe.xf_write(addr, w);
+  };
+  auto xff = [&](u16 addr, float f) { xf(addr, std::bit_cast<u32>(f)); };
+
+  // Identity model-view and simple ortho projection for predictable winding.
+  for (u16 i = 0; i < 12; ++i) xff(XF_POS_MATRICES + i, (i == 0 || i == 5 || i == 10) ? 1.0f : 0.0f);
+  xff(XF_PROJECTION + 0, 1.0f), xff(XF_PROJECTION + 1, 0.0f);
+  xff(XF_PROJECTION + 2, 1.0f), xff(XF_PROJECTION + 3, 0.0f);
+  xff(XF_PROJECTION + 4, 1.0f), xff(XF_PROJECTION + 5, 0.0f);
+  xf(XF_PROJECTION + 6, 1);  // ortho
+  xff(XF_VIEWPORT + 0, 320.0f), xff(XF_VIEWPORT + 1, -240.0f), xff(XF_VIEWPORT + 2, 16777215.0f);
+  xff(XF_VIEWPORT + 3, 662.0f), xff(XF_VIEWPORT + 4, 582.0f), xff(XF_VIEWPORT + 5, 16777215.0f);
+  xf(XF_NUM_COLORS, 1);
+  xf(XF_NUM_TEXGENS, 0);
+  fe.bp_write(BP_SCISSOR_TL, 0);
+  fe.bp_write(BP_SCISSOR_BR, (639u << 12) | 479u);
+  fe.bp_write(BP_SCISSOR_OFFSET, 0);
+
+  // Set up 1 TEV stage using texture map 0 (C8 16x16 texture at 0x10000, TLUT at 0x20000).
+  constexpr u32 kTexAddr = 0x10000, kTlutAddr = 0x20000, kEfbDest = 0x40000;
+  for (u32 i = 0; i < 256; ++i) ram[kTexAddr + i] = static_cast<u8>(i);
+  for (u32 i = 0; i < 512; ++i) ram[kTlutAddr + i] = static_cast<u8>(i ^ 0xA5);
+
+  fe.bp_write(BP_TREF, 1u << 6);  // stage 0 uses texmap 0
+  fe.bp_write(BP_LOAD_TLUT0, kTlutAddr >> 5);
+  fe.bp_write(BP_LOAD_TLUT1, (16u << 10) | 0u);  // load 256 entries (16 * 16) into TMEM offset 0
+  fe.bp_write(BP_TX_SETMODE0, 0);
+  fe.bp_write(BP_TX_SETMODE1, 0);
+  fe.bp_write(BP_TX_SETIMAGE0, 15u | (15u << 10) | (static_cast<u32>(TexFormat::C8) << 20));
+  fe.bp_write(BP_TX_SETIMAGE1, 0);
+  fe.bp_write(BP_TX_SETIMAGE3, kTexAddr >> 5);
+  fe.bp_write(BP_TX_SETTLUT, (static_cast<u32>(TlutFormat::RGB5A3) << 10) | 0u);
+
+  // Two DIRECT float3 triangles with opposite windings (one CCW, one CW).
+  u32 cp[0x100] = {};
+  cp[0x50] = 1u << 9;          // DIRECT pos
+  cp[0x70] = 1u | (4u << 1);   // xyz f32
+  auto push_v = [](std::vector<u8>& st, float x, float y, float z) {
+    for (float f : {x, y, z}) {
+      const u32 u = std::bit_cast<u32>(f);
+      st.push_back(static_cast<u8>(u >> 24));
+      st.push_back(static_cast<u8>(u >> 16));
+      st.push_back(static_cast<u8>(u >> 8));
+      st.push_back(static_cast<u8>(u));
+    }
+  };
+  std::vector<u8> two_tris;
+  push_v(two_tris, -0.5f, -0.5f, -1.0f);
+  push_v(two_tris, 0.5f, -0.5f, -1.0f);
+  push_v(two_tris, 0.0f, 0.5f, -1.0f);
+  push_v(two_tris, -0.5f, -0.5f, -1.0f);
+  push_v(two_tris, 0.0f, 0.5f, -1.0f);
+  push_v(two_tris, 0.5f, -0.5f, -1.0f);
+
+  // Toggle cull modes 0, 1, 2, 3, 0: 1 stage (bits 10..13 = 0).
+  fe.bp_write(BP_GENMODE, 0u << 14);
+  fe.draw(2, 0, 6, two_tris, cp);  // keeps 2 tris (6 indices)
+  fe.bp_write(BP_GENMODE, 1u << 14);
+  fe.draw(2, 0, 6, two_tris, cp);  // keeps 1 tri (3 indices)
+  fe.bp_write(BP_GENMODE, 2u << 14);
+  fe.draw(2, 0, 6, two_tris, cp);  // keeps 1 tri (3 indices)
+  fe.bp_write(BP_GENMODE, 3u << 14);
+  fe.draw(2, 0, 6, two_tris, cp);  // keeps 0 tris (0 indices)
+  fe.bp_write(BP_GENMODE, 0u << 14);
+  fe.draw(2, 0, 6, two_tris, cp);  // keeps 2 tris (6 indices)
+
+  // Reload identical TLUT: must NOT trigger a new upload.
+  fe.bp_write(BP_LOAD_TLUT0, kTlutAddr >> 5);
+  fe.bp_write(BP_LOAD_TLUT1, (16u << 10) | 0u);
+  fe.draw(2, 0, 6, two_tris, cp);  // keeps 2 tris (6 indices)
+
+  // Modify TLUT and reload: MUST trigger a 2nd texture upload!
+  ram[kTlutAddr + 10] ^= 0xFF;
+  fe.bp_write(BP_LOAD_TLUT0, kTlutAddr >> 5);
+  fe.bp_write(BP_LOAD_TLUT1, (16u << 10) | 0u);
+  fe.draw(2, 0, 6, two_tris, cp);  // keeps 2 tris (6 indices)
+
+  // EFB texture copy (RGBA8 32x32) to kEfbDest, bind it (should reuse EFB copy, 0 uploads).
+  fe.bp_write(BP_EFB_TL, 0);
+  fe.bp_write(BP_EFB_WH, 31u | (31u << 10));
+  fe.bp_write(BP_EFB_ADDR, kEfbDest >> 5);
+  fe.bp_write(BP_TRIGGER_EFB_COPY, 6u << 4);  // RGBA8 texture copy (not XFB)
+  fe.bp_write(BP_TX_SETIMAGE0, 31u | (31u << 10) | (static_cast<u32>(TexFormat::RGBA8) << 20));
+  fe.bp_write(BP_TX_SETIMAGE3, kEfbDest >> 5);
+  fe.draw(2, 0, 6, two_tris, cp);
+
+  // End frame 1.
+  fe.bp_write(BP_EFB_WH, 639u | (479u << 10));
+  fe.bp_write(BP_COPY_Y_SCALE, 256);
+  fe.bp_write(BP_EFB_ADDR, 0x00080000 >> 5);
+  fe.bp_write(BP_TRIGGER_EFB_COPY, 1u << 14);
+  REQUIRE(out.frames.size() == 1);
+  const Frame& f1 = *out.frames[0];
+  CHECK(f1.indices.size() == 6 + 3 + 3 + 0 + 6 + 6 + 6 + 6);
+  CHECK(f1.uploads.size() == 2);  // initial C8 + modified TLUT only (EFB copy reused handle!)
+  // The first 6 draws (before TLUT modification) share the exact same DrawState and merge into 1 DrawCmd!
+  CHECK(f1.draws[0].index_count == 6 + 3 + 3 + 0 + 6 + 6);
+
+  // Frame 2: overwrite kEfbDest in guest RAM -> must invalidate the EFB copy and upload RAM texture!
+  ram[kEfbDest + 128] ^= 0x5A;
+  fe.bp_write(BP_TX_SETIMAGE3, kEfbDest >> 5);
+  fe.draw(2, 0, 6, two_tris, cp);
+  fe.bp_write(BP_EFB_ADDR, 0x00080000 >> 5);
+  fe.bp_write(BP_TRIGGER_EFB_COPY, 1u << 14);
+  REQUIRE(out.frames.size() == 2);
+  CHECK(out.frames[1]->uploads.size() == 1);
+}
+
 // Not run by default: test_vertex_pipeline -tc=benchmark --no-skip
 TEST_CASE("benchmark" * doctest::skip()) {
   Test t(7);

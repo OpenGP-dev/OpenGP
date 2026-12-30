@@ -143,3 +143,132 @@ TEST_CASE("commands wait in the FIFO while reading is off, and run in order afte
   CHECK(m.raised(hw::INT_PE_TOKEN));
   CHECK(m.read(kPeToken) == 3);
 }
+
+TEST_CASE("SPSC ring wraparound past capacity preserves pointer accounting and drains cleanly") {
+  Machine m;
+  constexpr int kTotalBursts = 100000;  // exceeds kMaxQueued (65536) to force wraparound + backpressure
+  constexpr int kCheckEvery = 4096;
+  u32 at = kFifo;
+  auto advance = [&](int n) {
+    for (int i = 0; i < n; ++i) at = at == kFifoEnd ? kFifo : at + 32;
+  };
+  const u8 nop[32] = {};
+  u16 last_tok = 0;
+  for (int i = 1; i <= kTotalBursts; ++i) {
+    if (i % kCheckEvery == 0) {
+      last_tok = static_cast<u16>(i / kCheckEvery);
+      m.token(last_tok);
+      advance(1);
+      REQUIRE(m.cp32(0x34) == at);
+      REQUIRE(m.cp32(0x38) == at);
+      REQUIRE(m.cp32(0x30) == 0);
+      REQUIRE((m.read(kCpStatus) & 0xC) == 0xC);
+      REQUIRE(m.wait(hw::INT_PE_TOKEN));
+      REQUIRE(m.read(kPeToken) == last_tok);
+      m.write(kPeCtrl, m.read(kPeCtrl) | kClearToken);
+    } else {
+      m.gpu->on_gather_burst(nop);
+      advance(1);
+    }
+  }
+  REQUIRE(m.cp32(0x34) == at);
+  REQUIRE(m.cp32(0x38) == at);
+  REQUIRE(m.cp32(0x30) == 0);
+  CHECK((m.read(kCpStatus) & 0xC) == 0xC);
+}
+
+TEST_CASE("single-burst wake-from-sleep never loses a wakeup") {
+  Machine m;
+  for (int i = 1; i <= 400; ++i) {
+    // Let the worker settle into its sleep wait between single bursts.
+    if (i % 4 == 0) std::this_thread::sleep_for(std::chrono::microseconds(50));
+    else std::this_thread::yield();
+    const u16 tok = static_cast<u16>(i);
+    m.token(tok);
+    REQUIRE(m.wait(hw::INT_PE_TOKEN));
+    REQUIRE(m.read(kPeToken) == tok);
+    m.write(kPeCtrl, m.read(kPeCtrl) | kClearToken);
+  }
+}
+
+TEST_CASE("large inline primitives straddling burst and batch boundaries decode cleanly") {
+  Machine m;
+  // Configure a minimal CP/VAT layout: 12-byte DIRECT float3 positions (VCD lo = 1<<9, VAT A = 1 | (4<<1)).
+  auto send_stream = [&](const std::vector<u8>& bytes) {
+    for (std::size_t off = 0; off < bytes.size(); off += 32) {
+      u8 burst[32] = {};
+      const std::size_t n = std::min<std::size_t>(32, bytes.size() - off);
+      std::copy_n(bytes.data() + off, n, burst);
+      m.gpu->on_gather_burst(burst);
+    }
+  };
+  auto push_cp = [](std::vector<u8>& out, u8 reg, u32 val) {
+    out.push_back(0x08);
+    out.push_back(reg);
+    out.push_back(static_cast<u8>(val >> 24));
+    out.push_back(static_cast<u8>(val >> 16));
+    out.push_back(static_cast<u8>(val >> 8));
+    out.push_back(static_cast<u8>(val));
+  };
+  auto push_bp = [](std::vector<u8>& out, u8 reg, u32 val) {
+    out.push_back(0x61);
+    out.push_back(reg);
+    out.push_back(static_cast<u8>(val >> 16));
+    out.push_back(static_cast<u8>(val >> 8));
+    out.push_back(static_cast<u8>(val));
+  };
+
+  std::vector<u8> init;
+  push_cp(init, 0x50, 1u << 9);          // DIRECT position
+  push_cp(init, 0x60, 0);                // no texcoords
+  push_cp(init, 0x70, 1u | (4u << 1));   // xyz float32
+  send_stream(init);
+
+  // Send 16 large inline primitives (192..768 vertices = 2.3 KB..9.2 KB each, straddling
+  // 32-byte burst and 64-burst batch boundaries), interleaved with nullptr zero-fill bursts.
+  for (int r = 1; r <= 16; ++r) {
+    const u16 count = static_cast<u16>(192 + (r % 4) * 192);
+    std::vector<u8> cmd;
+    cmd.push_back(0x00);  // unaligned offset before draw
+    cmd.push_back(0x98);  // GX_TRIANGLESTRIP, VAT 0
+    cmd.push_back(static_cast<u8>(count >> 8));
+    cmd.push_back(static_cast<u8>(count));
+    cmd.resize(cmd.size() + std::size_t{count} * 12, 0);
+    const u16 tok = static_cast<u16>(0x1000 + r);
+    push_bp(cmd, 0x48, tok);
+    send_stream(cmd);
+    m.gpu->on_gather_burst(nullptr);  // nullptr burst = 32 NOP bytes
+    REQUIRE(m.wait(hw::INT_PE_TOKEN));
+    REQUIRE(m.read(kPeToken) == tok);
+    m.write(kPeCtrl, m.read(kPeCtrl) | kClearToken);
+  }
+  CHECK(m.cp32(0x30) == 0);
+  CHECK((m.read(kCpStatus) & 0xC) == 0xC);
+}
+
+TEST_CASE("interleaved CpWrite read toggles and gather bursts execute in strict FIFO order") {
+  Machine m;
+  u32 at = kFifo;
+  auto send_ram_token = [&](u16 tok) {
+    const u8 burst[32] = {0x61, 0x48, 0, static_cast<u8>(tok >> 8), static_cast<u8>(tok)};
+    std::copy(burst, burst + 32, m.hw->ram(at, 32));
+    at = at == kFifoEnd ? kFifo : at + 32;
+    m.gpu->on_gather_burst(burst);
+  };
+  for (int round = 0; round < 32; ++round) {
+    const u16 base_tok = static_cast<u16>(round * 10 + 1);
+    m.write(kCpCtrl, 0x10);  // pause FIFO reading
+    send_ram_token(base_tok);
+    send_ram_token(static_cast<u16>(base_tok + 1));
+    send_ram_token(static_cast<u16>(base_tok + 2));
+    REQUIRE(m.cp32(0x30) == 96);
+    REQUIRE(!m.raised(hw::INT_PE_TOKEN));
+
+    m.write(kCpCtrl, 0x11);  // resume FIFO reading
+    send_ram_token(static_cast<u16>(base_tok + 3));
+    REQUIRE(m.cp32(0x30) == 0);
+    REQUIRE(m.wait(hw::INT_PE_TOKEN));
+    REQUIRE(m.read(kPeToken) == static_cast<u16>(base_tok + 3));
+    m.write(kPeCtrl, m.read(kPeCtrl) | kClearToken);
+  }
+}

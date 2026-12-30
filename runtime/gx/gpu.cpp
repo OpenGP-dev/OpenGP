@@ -5,8 +5,15 @@
 
 #include "gx/gpu.h"
 
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
+
+#if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
+#include <intrin.h>
+#elif defined(__x86_64__) || defined(__i386__)
+#include <immintrin.h>
+#endif
 
 #include "os/activity.h"
 #include "os/crash.h"
@@ -58,6 +65,16 @@ constexpr u16 PE_TOKEN_CLEAR = 1u << 2;
 constexpr u16 PE_FINISH_CLEAR = 1u << 3;
 
 constexpr u32 kFifoPointerMask = 0x03FFFFE0;
+
+inline void cpu_pause() {
+#if defined(__aarch64__) || defined(_M_ARM64)
+  // On Apple Silicon, `yield` is a no-op; `isb` backs off cleanly for ~15-20 ns
+  // without hammering the shared cache line.
+  __asm__ volatile("isb" ::: "memory");
+#elif defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
+  _mm_pause();
+#endif
+}
 
 // Reads/writes the low or high half of a 32-bit register.
 u16 half(u32 reg, u32 offset) { return static_cast<u16>((offset & 2) ? reg >> 16 : reg); }
@@ -113,17 +130,21 @@ class PeDevice : public hw::Device {
 };
 
 Gpu::Gpu(hw::Hardware& hw)
-    : hw_(hw), frontend_(&Gpu::read_memory, this), decoder_(*this, &Gpu::read_display_list, this) {
+    : hw_(hw),
+      frontend_(&Gpu::read_memory, this),
+      decoder_(*this, &Gpu::read_display_list, this),
+      ring_bytes_(new BurstBytes[kMaxQueued]),
+      ring_meta_(new u32[kMaxQueued]) {
   frontend_.set_ram(hw.ram(0, 0), hw.mem1_size());
   worker_ = std::thread([this] { worker_loop(); });
 }
 
 Gpu::~Gpu() {
   {
-    std::lock_guard lock(queue_mutex_);
-    stop_ = true;
+    std::lock_guard lock(wake_mutex_);
+    stop_.store(true, std::memory_order_release);
   }
-  queue_cv_.notify_one();
+  worker_cv_.notify_one();
   worker_.join();
 }
 
@@ -208,59 +229,267 @@ void Gpu::cp_reg_write(u32 offset, u16 v) {
 
 // ---- The worker's queue ----
 
-void Gpu::enqueue(const Op& op, bool may_wait) {
-  std::unique_lock lock(queue_mutex_);
-  if (may_wait && queue_.size() >= kMaxQueued) {
-    os::g_guest_wait.set("waiting for the GX thread to catch up");
-    idle_cv_.wait(lock, [this] { return queue_.size() < kMaxQueued; });
-    os::g_guest_wait.set(nullptr);
+void Gpu::wake_worker() {
+  // Take and release wake_mutex_ so the worker cannot sit between checking its
+  // predicate and entering worker_cv_.wait(). Never clear worker_sleeping_
+  // here: only the worker clears it once awake and leaving wait(), preventing
+  // a stale wake from leaving a re-sleeping worker with worker_sleeping_=false.
+  {
+    std::lock_guard lock(wake_mutex_);
   }
-  queue_.push_back(op);
-  // The worker takes all there is at once: only the first needs to wake it.
-  const bool wake = queue_.size() == 1 && !busy_;
-  lock.unlock();
-  if (wake) queue_cv_.notify_one();
+  worker_cv_.notify_one();
+}
+
+void Gpu::wait_for_room(u64 tail) {
+  os::g_guest_wait.set("waiting for the GX thread to catch up");
+  {
+    std::unique_lock lock(wake_mutex_);
+    guest_waiting_.store(true, std::memory_order_seq_cst);
+    guest_cv_.wait(lock, [this, tail] {
+      head_cache_ = head_.load(std::memory_order_seq_cst);
+      return tail - head_cache_ < kMaxQueued;
+    });
+    guest_waiting_.store(false, std::memory_order_relaxed);
+  }
+  os::g_guest_wait.set(nullptr);
+}
+
+void Gpu::wait_for_overflow() {
+  os::g_guest_wait.set("waiting for the GX thread to catch up");
+  {
+    std::unique_lock lock(wake_mutex_);
+    guest_waiting_.store(true, std::memory_order_seq_cst);
+    guest_cv_.wait(lock, [this] { return !has_overflow_.load(std::memory_order_acquire); });
+    guest_waiting_.store(false, std::memory_order_relaxed);
+  }
+  os::g_guest_wait.set(nullptr);
 }
 
 void Gpu::enqueue_cp_write(u32 offset, u16 value) {
   // From a register write, with the hardware's lock held: it can't wait.
-  enqueue({Op::Kind::CpWrite, static_cast<u16>(offset), value, {}}, false);
+  if (!has_overflow_.load(std::memory_order_relaxed)) [[likely]] {
+    const u64 t = tail_.load(std::memory_order_relaxed);
+    if (t - head_cache_ < kMaxQueued ||
+        t - (head_cache_ = head_.load(std::memory_order_acquire)) < kMaxQueued) [[likely]] {
+      ring_meta_[t & kRingMask] = kMetaCpWriteBit | ((offset & 0x7FFFu) << 16) | value;
+      tail_.store(t + 1, std::memory_order_seq_cst);
+      if (worker_sleeping_.load(std::memory_order_seq_cst)) [[unlikely]] wake_worker();
+      return;
+    }
+  }
+  // Rare fallback: ring is full (or overflow is active) while hardware lock is held.
+  Op op{};
+  op.kind = Op::Kind::CpWrite;
+  op.offset = static_cast<u16>(offset);
+  op.value = value;
+  bool notify = false;
+  {
+    std::lock_guard lock(wake_mutex_);
+    overflow_.push_back(op);
+    has_overflow_.store(true, std::memory_order_seq_cst);
+    notify = worker_sleeping_.load(std::memory_order_relaxed);
+  }
+  if (notify) worker_cv_.notify_one();
 }
 
 void Gpu::on_gather_burst(const u8* bytes) {
-  Op op{Op::Kind::Burst, 0, 0, {}};
-  if (bytes) std::memcpy(op.bytes, bytes, sizeof(op.bytes));
-  enqueue(op, true);
+  if (has_overflow_.load(std::memory_order_relaxed)) [[unlikely]] wait_for_overflow();
+  const u64 t = tail_.load(std::memory_order_relaxed);
+  if (t - head_cache_ >= kMaxQueued) [[unlikely]] {
+    head_cache_ = head_.load(std::memory_order_acquire);
+    if (t - head_cache_ >= kMaxQueued) wait_for_room(t);
+  }
+  const std::size_t idx = static_cast<std::size_t>(t & kRingMask);
+  ring_meta_[idx] = 0;
+  if (bytes) std::memcpy(ring_bytes_[idx].data, bytes, 32);
+  else std::memset(ring_bytes_[idx].data, 0, 32);
+  tail_.store(t + 1, std::memory_order_seq_cst);
+  if (worker_sleeping_.load(std::memory_order_seq_cst)) [[unlikely]] wake_worker();
 }
 
 void Gpu::flush() {
-  std::unique_lock lock(queue_mutex_);
-  if (queue_.empty() && !busy_) return;
+  const u64 target = tail_.load(std::memory_order_relaxed);
+  auto done = [this, target] {
+    return head_.load(std::memory_order_acquire) == target &&
+           !has_overflow_.load(std::memory_order_acquire) &&
+           !overflow_busy_.load(std::memory_order_acquire);
+  };
+  if (done()) [[likely]] return;
+  for (int spin = 0; spin < 64; ++spin) {
+    cpu_pause();
+    if (done()) return;
+  }
   os::g_guest_wait.set("waiting for the GX thread to finish");
-  idle_cv_.wait(lock, [this] { return queue_.empty() && !busy_; });
+  {
+    std::unique_lock lock(wake_mutex_);
+    guest_waiting_.store(true, std::memory_order_seq_cst);
+    guest_cv_.wait(lock, [this, target] {
+      return head_.load(std::memory_order_seq_cst) == target &&
+             !has_overflow_.load(std::memory_order_acquire) &&
+             !overflow_busy_.load(std::memory_order_acquire);
+    });
+    guest_waiting_.store(false, std::memory_order_relaxed);
+  }
   os::g_guest_wait.set(nullptr);
 }
 
 void Gpu::worker_loop() {
   os::set_interactive_thread();
   os::prepare_thread_for_crashes();  // it reads what the game points it to
-  std::vector<Op> ops;
-  std::unique_lock lock(queue_mutex_);
+  pending_.reserve(16384);
+  std::vector<Op> local_overflow;
+  u64 h = 0;
+
   for (;;) {
-    busy_ = false;
-    if (queue_.empty()) idle_cv_.notify_all();
-    queue_cv_.wait(lock, [this] { return !queue_.empty() || stop_; });
-    if (stop_) return;
-    ops.clear();
-    ops.swap(queue_);
-    busy_ = true;
-    idle_cv_.notify_all();  // there is room again
-    lock.unlock();
-    for (const Op& op : ops) {
-      if (op.kind == Op::Kind::Burst) process_burst(op.bytes);
-      else cp_reg_write(op.offset, op.value);
+    if (stop_.load(std::memory_order_relaxed)) [[unlikely]] return;
+
+    const u64 t = tail_.load(std::memory_order_acquire);
+    if (h != t) {
+      constexpr u64 kMaxBatch = 1024;
+      const u64 limit = std::min(t, h + kMaxBatch);
+      while (h < limit) {
+        const u32 meta = ring_meta_[h & kRingMask];
+        if (meta & kMetaCpWriteBit) {
+          cp_reg_write((meta >> 16) & 0x7FFFu, static_cast<u16>(meta));
+          ++h;
+          continue;
+        }
+        u64 batch_end = h + 1;
+        while (batch_end < limit && ring_meta_[batch_end & kRingMask] == 0) ++batch_end;
+        process_burst_batch(h, batch_end);
+        h = batch_end;
+      }
+      head_.store(h, std::memory_order_seq_cst);
+      if (guest_waiting_.load(std::memory_order_seq_cst)) [[unlikely]] {
+        std::lock_guard lock(wake_mutex_);
+        guest_cv_.notify_all();
+      }
+      continue;
     }
-    lock.lock();
+
+    if (has_overflow_.load(std::memory_order_acquire)) [[unlikely]] {
+      local_overflow.clear();
+      {
+        std::lock_guard lock(wake_mutex_);
+        local_overflow.swap(overflow_);
+        if (!local_overflow.empty()) overflow_busy_.store(true, std::memory_order_seq_cst);
+        has_overflow_.store(false, std::memory_order_seq_cst);
+        if (guest_waiting_.load(std::memory_order_seq_cst)) guest_cv_.notify_all();
+      }
+      if (!local_overflow.empty()) {
+        for (const Op& op : local_overflow) {
+          if (op.kind == Op::Kind::Burst) process_burst(op.bytes);
+          else cp_reg_write(op.offset, op.value);
+        }
+        overflow_busy_.store(false, std::memory_order_seq_cst);
+        if (guest_waiting_.load(std::memory_order_seq_cst)) {
+          std::lock_guard lock(wake_mutex_);
+          guest_cv_.notify_all();
+        }
+        continue;
+      }
+    }
+
+    std::unique_lock lock(wake_mutex_);
+    if (stop_.load(std::memory_order_relaxed)) return;
+    worker_sleeping_.store(true, std::memory_order_seq_cst);
+    if (tail_.load(std::memory_order_seq_cst) != h || has_overflow_.load(std::memory_order_acquire)) {
+      worker_sleeping_.store(false, std::memory_order_relaxed);
+      continue;
+    }
+    if (guest_waiting_.load(std::memory_order_seq_cst)) guest_cv_.notify_all();
+    worker_cv_.wait(lock, [this, h] {
+      return stop_.load(std::memory_order_relaxed) ||
+             tail_.load(std::memory_order_acquire) != h ||
+             has_overflow_.load(std::memory_order_acquire);
+    });
+    worker_sleeping_.store(false, std::memory_order_relaxed);
+  }
+}
+
+void Gpu::decode_pending() {
+  const std::size_t avail = pending_.size() - pending_pos_;
+  if (avail == 0) return;
+  const std::size_t used = decoder_.run(std::span<const u8>{pending_.data() + pending_pos_, avail});
+  pending_pos_ += used;
+  if (pending_pos_ == pending_.size()) {
+    pending_.clear();
+    pending_pos_ = 0;
+  } else if (pending_pos_ >= 4096 || (pending_pos_ >= 256 && pending_pos_ * 2 >= pending_.size())) {
+    const std::size_t rem = pending_.size() - pending_pos_;
+    std::memmove(pending_.data(), pending_.data() + pending_pos_, rem);
+    pending_.resize(rem);
+    pending_pos_ = 0;
+  }
+}
+
+void Gpu::process_burst_batch(u64 start, u64 end) {
+  while (start < end) {
+    const bool bp_enabled = (cp_ctrl_ & CTRL_BP_ENABLE) != 0;
+    if (!(cp_ctrl_ & CTRL_GP_LINK) || !(cp_ctrl_ & CTRL_GP_READ_ENABLE) || rw_distance_ >= 32 ||
+        (bp_enabled && rptr_ == breakpoint_)) {
+      process_burst(ring_bytes_[start & kRingMask].data);
+      ++start;
+      continue;
+    }
+    // Pace every 64 bursts and stay contiguous within ring_bytes_ (no wrap).
+    const std::size_t idx = static_cast<std::size_t>(start & kRingMask);
+    const u32 until_pace = 64u - (bursts_ & 63u);
+    const u64 until_wrap = kMaxQueued - idx;
+    const u64 max_run = std::min<u64>({end - start, until_pace, until_wrap});
+    u64 count = 0;
+    if (!bp_enabled) {
+      count = max_run;
+    } else {
+      u32 r = rptr_;
+      while (count < max_run && r != breakpoint_) {
+        r = (r == end_) ? base_ : r + 32;
+        ++count;
+      }
+    }
+    if (count == 0) {
+      process_burst(ring_bytes_[idx].data);
+      ++start;
+      continue;
+    }
+    // Advance write and read pointers for all `count` bursts.
+    u32 w = wptr_, r = rptr_;
+    if (base_ <= end_ && w >= base_ && w <= end_ && r >= base_ && r <= end_ && ((w - base_) & 31u) == 0 &&
+        ((r - base_) & 31u) == 0 && ((end_ - base_) & 31u) == 0) {
+      const u64 span = u64{end_ - base_} + 32u;
+      const u64 bytes = count * 32u;
+      w = base_ + static_cast<u32>((u64{w - base_} + bytes) % span);
+      r = base_ + static_cast<u32>((u64{r - base_} + bytes) % span);
+    } else {
+      for (u64 k = 0; k < count; ++k) {
+        w = (w == end_) ? base_ : w + 32;
+        r = (r == end_) ? base_ : r + 32;
+      }
+    }
+    wptr_ = w;
+    rptr_ = r;
+    bursts_ += static_cast<u32>(count);
+    start += count;
+    if ((bursts_ & 63u) == 0) frontend_.wait_for_output();
+
+    const u8* src = ring_bytes_[idx].data;
+    const std::size_t nbytes = static_cast<std::size_t>(count) * 32;
+    if (pending_.empty()) {
+      // Zero-copy decode directly from the contiguous ring buffer slice.
+      const std::size_t used = decoder_.run(std::span<const u8>{src, nbytes});
+      if (used < nbytes) {
+        const std::size_t rem = nbytes - used;
+        pending_.resize(rem);
+        std::memcpy(pending_.data(), src + used, rem);
+        pending_pos_ = 0;
+      }
+    } else {
+      const std::size_t old_size = pending_.size();
+      pending_.resize(old_size + nbytes);
+      std::memcpy(pending_.data() + old_size, src, nbytes);
+      decode_pending();
+    }
+    update_cp_interrupt();
   }
 }
 
@@ -281,30 +510,38 @@ void Gpu::process_burst(const u8* bytes) {
     return;
   }
   // The burst itself, not what is in RAM by now.
-  pending_.insert(pending_.end(), bytes, bytes + 32);
+  const std::size_t old_size = pending_.size();
+  pending_.resize(old_size + 32);
+  std::memcpy(pending_.data() + old_size, bytes, 32);
   rptr_ = rptr_ == end_ ? base_ : rptr_ + 32;
   rw_distance_ -= 32;
-  const std::size_t used = decoder_.run(pending_);
-  pending_.erase(pending_.begin(), pending_.begin() + static_cast<std::ptrdiff_t>(used));
+  decode_pending();
   update_cp_interrupt();
 }
 
 void Gpu::run() {
   if (running_) return;
   running_ = true;
+  const bool bp_enabled = (cp_ctrl_ & CTRL_BP_ENABLE) != 0;
   while ((cp_ctrl_ & CTRL_GP_READ_ENABLE) && rw_distance_ >= 32) {
-    if ((cp_ctrl_ & CTRL_BP_ENABLE) && rptr_ == breakpoint_) break;
-    const u8* src = hw_.ram(rptr_, 32);
-    if (!src) {
-      std::fprintf(stderr, "[gx] FIFO read pointer out of range: %08X\n", rptr_);
-      rw_distance_ = 0;
-      break;
+    if (bp_enabled && rptr_ == breakpoint_) break;
+    u32 batched = 0;
+    while (batched < 64 && rw_distance_ >= 32 && !(bp_enabled && rptr_ == breakpoint_)) {
+      const u8* src = hw_.ram(rptr_, 32);
+      if (!src) {
+        std::fprintf(stderr, "[gx] FIFO read pointer out of range: %08X\n", rptr_);
+        rw_distance_ = 0;
+        break;
+      }
+      const std::size_t old_size = pending_.size();
+      pending_.resize(old_size + 32);
+      std::memcpy(pending_.data() + old_size, src, 32);
+      rptr_ = rptr_ == end_ ? base_ : rptr_ + 32;
+      rw_distance_ -= 32;
+      ++batched;
     }
-    pending_.insert(pending_.end(), src, src + 32);
-    rptr_ = rptr_ == end_ ? base_ : rptr_ + 32;
-    rw_distance_ -= 32;
-    const std::size_t used = decoder_.run(pending_);
-    pending_.erase(pending_.begin(), pending_.begin() + static_cast<std::ptrdiff_t>(used));
+    if (batched == 0) break;
+    decode_pending();
   }
   update_cp_interrupt();
   running_ = false;

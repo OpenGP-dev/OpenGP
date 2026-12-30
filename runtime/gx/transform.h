@@ -36,24 +36,40 @@ class XfUnit {
   float f(u16 addr) const { return addr < XF_END ? fmem_[addr] : 0.0f; }
   void write(u16 addr, u32 value) {
     if (addr >= XF_END) return;
+    if (mem_[addr] == value) return;
     mem_[addr] = value;
     fmem_[addr] = std::bit_cast<float>(value);
-    if (addr >= XF_LIGHTS) dirty_ = true;  // registers and lights are decoded by prepare()
+    if (addr < XF_LIGHTS) return;  // matrices are read directly from fmem_
+    if (addr < XF_LIGHTS + 128) {
+      dirty_lights_ |= static_cast<u8>(1u << ((addr - XF_LIGHTS) >> 4));
+      dirty_ = true;
+    } else if (addr >= XF_NUM_COLORS && addr <= XF_ALPHA0_CTRL + 1) {
+      dirty_channels_ = true;
+      dirty_ = true;
+    } else if (addr == XF_DUAL_TEX || (addr >= XF_NUM_TEXGENS && addr < XF_END)) {
+      dirty_texgens_ = true;
+      dirty_ = true;
+    } else if (addr >= XF_PROJECTION && addr <= XF_PROJECTION + 6) {
+      dirty_proj_ = true;
+      dirty_ = true;
+    }
   }
 
   // Viewport: half width/height (height is negative for the usual y-down
   // EFB), depth range and origin (x/y include the 342 pixel offset).
-  float viewport_wd() const { return f(XF_VIEWPORT + 0); }
-  float viewport_ht() const { return f(XF_VIEWPORT + 1); }
-  float viewport_zrange() const { return f(XF_VIEWPORT + 2); }
-  float viewport_x() const { return f(XF_VIEWPORT + 3); }
-  float viewport_y() const { return f(XF_VIEWPORT + 4); }
-  float viewport_farz() const { return f(XF_VIEWPORT + 5); }
-  u32 num_texgens() const { return reg(XF_NUM_TEXGENS) & 0xF; }
-  bool perspective() const { return reg(XF_PROJECTION + 6) == 0; }
+  float viewport_wd() const { return fmem_[XF_VIEWPORT + 0]; }
+  float viewport_ht() const { return fmem_[XF_VIEWPORT + 1]; }
+  float viewport_zrange() const { return fmem_[XF_VIEWPORT + 2]; }
+  float viewport_x() const { return fmem_[XF_VIEWPORT + 3]; }
+  float viewport_y() const { return fmem_[XF_VIEWPORT + 4]; }
+  float viewport_farz() const { return fmem_[XF_VIEWPORT + 5]; }
+  u32 num_texgens() const { return mem_[XF_NUM_TEXGENS] & 0xF; }
+  bool perspective() const { return mem_[XF_PROJECTION + 6] == 0; }
 
   // Decodes the registers for the next draws (cheap if nothing changed).
-  void prepare();
+  GX_INLINE void prepare() {
+    if (dirty_) [[unlikely]] prepare_slow();
+  }
   // Starts a draw (after prepare()): `out` is the vertex the draw's
   // transform() calls fill. Sets the texture coordinates no generator
   // writes.
@@ -66,11 +82,11 @@ class XfUnit {
 
   // Fast path for the common layout: unlit, perspective, one regular
   // position/texcoord texgen without abc1/stq (the first texture coordinate
-  // only).
-  bool fast_unlit_tex1() const {
-    return !lighting_ && !normals_ && perspective_ && num_texgens_ == 1 && texgens_[0].type == 0 &&
-           (texgens_[0].source == 0 || texgens_[0].source == 5) && !texgens_[0].abc1 && !texgens_[0].stq;
-  }
+  // only). Cached by prepare().
+  bool fast_unlit_tex1() const { return fast_unlit_tex1_; }
+  // Broader unlit fast path: unlit, perspective, 0..2 regular texgens from
+  // position, texcoord 0 or texcoord 1 (including abc1/stq). Cached by prepare().
+  bool fast_unlit_ok() const { return fast_unlit_ok_; }
   u32 fast_num_colors() const { return num_colors_; }
   bool fast_color_from_vertex(u32 c) const { return color_[c].material_from_vertex; }
   bool fast_alpha_from_vertex(u32 c) const { return alpha_[c].material_from_vertex; }
@@ -86,22 +102,9 @@ class XfUnit {
   const float* fast_post_row() const { return &fmem_[XF_POST_MATRICES + texgens_[0].post_row * 4]; }
 
   // Fused-transform preconditions for the common lit layouts: perspective,
-  // normals, at most two regular texgens (from the position, the normal or
-  // texture coordinate 0) and unlit alpha channels.
-  bool fast_lit_ok() const {
-    if (!lighting_ || !normals_ || !perspective_) return false;
-    if (num_colors_ < 1 || num_colors_ > 2) return false;
-    if (num_texgens_ > 2) return false;
-    for (u32 i = 0; i < num_texgens_; ++i) {
-      const TexGen& t = texgens_[i];
-      if (t.type != 0) return false;
-      // Position, normal or texture coordinate 0; tangent/binormal unused.
-      if (t.source != 0 && t.source != 1 && t.source != 5) return false;
-    }
-    for (u32 c = 0; c < 2; ++c)
-      if (alpha_[c].lighting) return false;
-    return true;
-  }
+  // normals, at most two regular texgens (from position, normal, texcoord 0
+  // or texcoord 1) and unlit alpha channels. Cached by prepare().
+  bool fast_lit_ok() const { return fast_lit_ok_; }
   u32 fast_lit_ncolors() const { return num_colors_; }
   u32 fast_lit_ntexgens() const { return num_texgens_; }
   u32 fast_tg_source(u32 i) const { return texgens_[i].source; }
@@ -121,6 +124,7 @@ class XfUnit {
   const float* fast_light_color(u32 i) const { return lights_[i].color; }
   const float* fast_light_cosatt(u32 i) const { return lights_[i].cosatt; }
   const float* fast_light_distatt(u32 i) const { return lights_[i].distatt; }
+  const float* fast_light_distatt_norm(u32 i) const { return lights_[i].distatt_norm; }
   const float* fast_light_pos(u32 i) const { return lights_[i].pos; }
   const float* fast_light_dir(u32 i) const { return lights_[i].dir; }
   const float* fast_normal_matrix(u32 row) const { return &fmem_[XF_NORMAL_MATRICES + (row & 31) * 3]; }
@@ -135,7 +139,7 @@ class XfUnit {
   };
   struct Light {
     float color[4];  // RGBA
-    float cosatt[3], distatt[3], pos[3], dir[3];
+    float cosatt[3], distatt[3], distatt_norm[3], pos[3], dir[3];
   };
   struct TexGen {
     bool stq, abc1;
@@ -147,6 +151,7 @@ class XfUnit {
   };
 
   // A vertex with lighting or normals (the general case, out of line).
+  void prepare_slow();
   void transform_lit(const InputVertex& in, TransformedVertex& out) const;
   // Texture coordinate generator `i` of the types that need no normals or
   // lights (regular, colour).
@@ -159,12 +164,15 @@ class XfUnit {
 
   // Decoded by prepare().
   bool dirty_ = true;
+  bool dirty_proj_ = true, dirty_channels_ = true, dirty_texgens_ = true;
+  u8 dirty_lights_ = 0xFF;
   bool perspective_ = true;
   float proj_[6] = {};
   Channel color_[2] = {}, alpha_[2] = {};
   u8 material_[2][4] = {}, ambient_[2][4] = {};
   Light lights_[8] = {};
-  bool lighting_ = false, normals_ = false, dual_tex_ = false;
+  bool lighting_ = false, texgen_normals_ = false, normals_ = false, dual_tex_ = false;
+  bool fast_unlit_tex1_ = false, fast_unlit_ok_ = false, fast_lit_ok_ = false;
   u32 num_colors_ = 1, num_texgens_ = 0;
   TexGen texgens_[8] = {};
 };

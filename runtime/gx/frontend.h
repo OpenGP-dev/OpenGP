@@ -126,7 +126,7 @@ class Frontend {
   TextureBinding bind_texture(u32 map, s32* size);
   u32 new_handle() { return next_handle_++; }
 
-  void assemble(u8 primitive, u32 base, u16 count, const Viewport& vp);
+  void assemble(u8 primitive, u32 base, u16 count, const Viewport& vp, bool any_skip);
 
   MemoryReader read_;
   void* context_;
@@ -164,13 +164,27 @@ class Frontend {
   bool generic_vertices_ = false;
   VertexLoader loader_;
   InputVertex input_{};  // kept across vertices: absent normals reuse the last values
-  // GX clip-space positions of the current draw (for culling).
-  std::vector<std::array<float, 4>, UninitAllocator<std::array<float, 4>>> clip_;
-  std::vector<u8> skip_;
+  // GX clip-space positions (x, y, w) of the current draw in SoA layout for
+  // 4-wide SIMD backface culling (padded for aligned 4-wide stores).
+  std::vector<float, UninitAllocator<float>> clip_x_, clip_y_, clip_w_;
+  std::vector<u8, UninitAllocator<u8>> skip_;
 
-  // State caching: rebuilt when registers change.
+  // Per-frame tick accumulators, flushed into `stats_` at frame end (or
+  // periodically) to avoid per-draw atomic stores and tick-rate conversions.
+  u64 draw_ticks_ = 0, state_ticks_ = 0, texture_ticks_ = 0, transform_ticks_ = 0;
+  u64 vertices_pending_ = 0;
+  u32 draws_since_flush_ = 0;
+  u32 draw_sample_ = 0;
+  void flush_stats();
+
+  // State caching: rebuilt when registers change. Texture maps are tracked
+  // per-unit so changing map 0 (or toggling BP_GENMODE cull mode) never
+  // re-binds or re-hashes unaffected textures/TLUTs.
   bool state_dirty_ = true;
-  bool textures_dirty_ = true;
+  bool tex_used_dirty_ = true;
+  u8 dirty_tex_mask_ = 0xFF;
+  u8 active_tex_mask_ = 0;
+  float inv_efb_width_ = 2.0f / static_cast<float>(kEfbWidth);
   DrawState state_;
   s32 texsizes_[8][2] = {};
   u32 state_index_ = ~0u;  // index of state_ in the current frame's states
@@ -202,6 +216,11 @@ class Frontend {
   };
   std::unordered_map<u64, MemoryHash> memory_hashes_;
   u64 memory_hash(const u8* data, u32 address, u32 size);
+  // TMEM range hashes (TLUTs and preloaded textures), invalidated only when
+  // load_tlut() or preload_tmem() modifies TMEM contents.
+  std::unordered_map<u64, MemoryHash> tmem_hashes_;
+  u64 tmem_gen_ = 1;
+  u64 tmem_hash(u32 offset, u32 size);
   u32 next_handle_ = 1;
   std::vector<u32> scratch_;
 
