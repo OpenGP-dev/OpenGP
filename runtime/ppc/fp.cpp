@@ -40,6 +40,47 @@ constexpr std::array<BaseAndDec, 32> fres_expected = {{
 
 }  // namespace
 
+double force_25bit_subnormal(u64 integral) noexcept {
+  // Subnormals are "normalized" before rounding, which moves the rounding bit.
+  const u64 fraction = integral & DOUBLE_FRAC;
+  s64 keep_mask = static_cast<s64>(0xFFFFFFFFF8000000ULL);
+  u64 round = 0x8000000;
+  const u32 shift = static_cast<u32>(std::countl_zero(fraction)) - (63 - 52);
+  keep_mask >>= shift;
+  round >>= shift;
+  integral = (integral & static_cast<u64>(keep_mask)) + (integral & round);
+  return std::bit_cast<double>(integral);
+}
+
+double ni_nan2(double a, double b) noexcept {
+  if (std::isnan(a)) return make_quiet(a);
+  if (std::isnan(b)) return make_quiet(b);
+  return PPC_NAN;
+}
+
+double ni_nan3(double a, double b, double c) noexcept {
+  if (std::isnan(a)) return make_quiet(a);
+  if (std::isnan(b)) return make_quiet(b);
+  if (std::isnan(c)) return make_quiet(c);
+  return PPC_NAN;
+}
+
+double ni_madd_tiebreak(double a, double c_round, double b_sign, double result) noexcept {
+  // Exactly halfway between two singles: use the FMA's rounding error
+  // (2Sum) to decide the direction a single rounding would have taken.
+  const double a_prime = b_sign - result;
+  const double b_prime = result + a_prime;
+  const double delta_a = std::fma(a, c_round, a_prime);
+  const double delta_b = b_sign - b_prime;
+  const double error = delta_a + delta_b;
+  if (error != 0.0) {
+    const u64 result_bits = std::bit_cast<u64>(result);
+    if ((error > 0.0) == (result > 0.0)) return std::bit_cast<double>(result_bits + 1);
+    return std::bit_cast<double>(result_bits - 1);
+  }
+  return result;
+}
+
 double approximate_reciprocal_square_root(double val) {
   s64 integral = std::bit_cast<s64>(val);
   s64 mantissa = integral & ((1LL << 52) - 1);

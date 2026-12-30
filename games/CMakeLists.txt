@@ -98,6 +98,11 @@ function(opengp_game dir)
     OPENGP_GAME_TITLE="${title}"
     OPENGP_DOL_SHA1="${dol_sha1}"
     OPENGP_SYMBOLS="${src}/config/symbols.txt")
+  if(APPLE)
+    # Keep the Mach-O export trie minimal (only _main) so dyld does not scan
+    # runtime/C++ weak symbols at process launch.
+    target_link_options(${executable} PRIVATE -Wl,-exported_symbol,_main)
+  endif()
   set_target_properties(${executable} PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${bin})
 endfunction()
 
