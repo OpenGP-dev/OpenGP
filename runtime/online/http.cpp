@@ -2,9 +2,12 @@
 
 #include "online/http.h"
 
+#include <algorithm>
 #include <cerrno>
+#include <cstdio>
 #include <cstdlib>
 #include <mutex>
+#include <random>
 #include <vector>
 
 #ifdef _WIN32
@@ -55,6 +58,9 @@ namespace {
 // The config's pipe is filled before curl starts, so it must fit in the
 // pipe's buffer (16 KB at least everywhere).
 constexpr std::size_t kMaxConfig = 16 * 1024;
+constexpr std::size_t kMaxBatchConfig = 15 * 1024;
+constexpr std::size_t kMaxSingleResponse = 1024 * 1024;
+constexpr std::size_t kMaxBatchResponse = 4 * 1024 * 1024;
 
 // A quoted value in a curl config file.
 std::string config_string(const std::string& s) {
@@ -72,8 +78,16 @@ std::string config_string(const std::string& s) {
   return out + "\"";
 }
 
+std::string random_marker() {
+  std::random_device device;
+  char buf[17];
+  for (int i = 0; i < 2; ++i) std::snprintf(buf + i * 8, 9, "%08x", static_cast<unsigned>(device()));
+  return std::string("__OGP_") + buf + "__";
+}
+
 struct Run {
   int exit_code = -1;  // -1: curl couldn't be started (or was cancelled)
+  bool too_large = false;
   std::string output;
 };
 
@@ -86,7 +100,7 @@ std::wstring widen(const std::string& s) {
   return w;
 }
 
-Run run_curl(const std::string& config, Cancel* cancel) {
+Run run_curl(const std::string& config, Cancel* cancel, std::size_t max_output) {
   Run run;
   // The copy of curl that comes with Windows, not one that happens to be first
   // on the PATH.
@@ -143,7 +157,14 @@ Run run_curl(const std::string& config, Cancel* cancel) {
   }
   char buf[4096];
   DWORD n = 0;
-  while (ReadFile(out_read, buf, sizeof(buf), &n, nullptr) && n > 0) run.output.append(buf, n);
+  while (ReadFile(out_read, buf, sizeof(buf), &n, nullptr) && n > 0) {
+    if (run.output.size() + n > max_output) {
+      run.too_large = true;
+      TerminateProcess(pi.hProcess, 1);
+      break;
+    }
+    run.output.append(buf, n);
+  }
   CloseHandle(out_read);
   WaitForSingleObject(pi.hProcess, INFINITE);
   DWORD code = 0;
@@ -151,14 +172,14 @@ Run run_curl(const std::string& config, Cancel* cancel) {
   {
     std::lock_guard lock(cancel->state().mutex);
     cancel->state().process = nullptr;
-    run.exit_code = cancel->state().cancelled ? -1 : static_cast<int>(code);
+    run.exit_code = cancel->state().cancelled || run.too_large ? -1 : static_cast<int>(code);
   }
   CloseHandle(pi.hProcess);
   CloseHandle(pi.hThread);
   return run;
 }
 #else
-Run run_curl(const std::string& config, Cancel* cancel) {
+Run run_curl(const std::string& config, Cancel* cancel, std::size_t max_output) {
   Run run;
   int in[2], out[2];
   if (pipe(in) != 0) return run;
@@ -209,6 +230,11 @@ Run run_curl(const std::string& config, Cancel* cancel) {
       if (errno == EINTR) continue;
       break;
     }
+    if (run.output.size() + static_cast<std::size_t>(n) > max_output) {
+      run.too_large = true;
+      kill(pid, SIGKILL);
+      break;
+    }
     run.output.append(buf, static_cast<std::size_t>(n));
   }
   close(out[0]);
@@ -219,7 +245,8 @@ Run run_curl(const std::string& config, Cancel* cancel) {
   {
     std::lock_guard lock(cancel->state().mutex);
     cancel->state().pid = 0;
-    run.exit_code = cancel->state().cancelled || waited != pid || !WIFEXITED(status) ? -1 : WEXITSTATUS(status);
+    run.exit_code =
+        cancel->state().cancelled || run.too_large || waited != pid || !WIFEXITED(status) ? -1 : WEXITSTATUS(status);
   }
   return run;
 }
@@ -236,6 +263,20 @@ std::string curl_error(int code) {
     case 60: return "a secure connection to the server can't be made";
     default: return "curl stopped with error " + std::to_string(code);
   }
+}
+
+std::string curl_batch_entry(const Request& request, const std::string& marker) {
+  std::string c;
+  c.reserve(256 + request.url.size() + request.body.size());
+  c += "proto = \"=https,http\"\n";
+  c += "connect-timeout = 10\n";
+  c += "max-time = " + std::to_string(request.timeout_seconds) + "\n";
+  c += "request = " + config_string(request.method) + "\n";
+  c += "url = " + config_string(request.url) + "\n";
+  for (const std::string& h : request.headers) c += "header = " + config_string(h) + "\n";
+  if (!request.body.empty()) c += "data-raw = " + config_string(request.body) + "\n";
+  c += "write-out = \"\\n" + marker + "%{http_code}\\n\"\n";
+  return c;
 }
 
 }  // namespace
@@ -271,13 +312,109 @@ Response parse_curl_output(int exit_code, const std::string& output) {
   return r;
 }
 
+std::vector<Response> parse_curl_batch_output(int exit_code, const std::string& output, const std::string& marker,
+                                              std::size_t expected) {
+  std::vector<Response> out;
+  if (expected == 0) return out;
+  const std::string sep = "\n" + marker;
+  std::size_t pos = 0;
+  while (out.size() < expected && pos <= output.size()) {
+    const std::size_t hit = output.find(sep, pos);
+    if (hit == std::string::npos) break;
+    const std::size_t code_start = hit + sep.size();
+    const std::size_t code_end = output.find('\n', code_start);
+    const std::string code =
+        code_end == std::string::npos ? output.substr(code_start) : output.substr(code_start, code_end - code_start);
+    Response r;
+    r.status = std::atoi(code.c_str());
+    r.body = output.substr(pos, hit - pos);
+    if (r.status <= 0) {
+      r.status = 0;
+      r.error = "the server's answer can't be read";
+    }
+    out.push_back(std::move(r));
+    if (code_end == std::string::npos) break;
+    pos = code_end + 1;
+  }
+  if (exit_code != 0) {
+    Response err;
+    err.error = exit_code < 0 ? "curl can't be started" : curl_error(exit_code);
+    // With fail-early, curl stops on the first failing transfer, which may
+    // still have written a marker (e.g. CURLE_PARTIAL_FILE or 000).
+    if (out.empty()) out.push_back(std::move(err));
+    else out.back() = std::move(err);
+  } else if (out.size() < expected) {
+    out.push_back({0, {}, "the server's answer can't be read"});
+  }
+  return out;
+}
+
 Response send(const Request& request, Cancel* cancel) {
+  if (cancel && cancel->cancelled()) return {0, {}, "cancelled"};
   const std::string config = curl_config(request);
   if (config.size() > kMaxConfig) return {0, {}, "the request is too large"};
   Cancel own;
-  Run run = run_curl(config, cancel ? cancel : &own);
+  Run run = run_curl(config, cancel ? cancel : &own, kMaxSingleResponse);
   if (cancel && cancel->cancelled()) return {0, {}, "cancelled"};
+  if (run.too_large) return {0, {}, "the server's answer is too large"};
   return parse_curl_output(run.exit_code, run.output);
+}
+
+std::vector<Response> send_batch(const std::vector<Request>& requests, Cancel* cancel) {
+  std::vector<Response> all;
+  if (requests.empty()) return all;
+  if (requests.size() == 1) {
+    all.push_back(send(requests[0], cancel));
+    return all;
+  }
+  if (cancel && cancel->cancelled()) {
+    all.push_back({0, {}, "cancelled"});
+    return all;
+  }
+  all.reserve(requests.size());
+  Cancel own;
+  Cancel* active_cancel = cancel ? cancel : &own;
+  const std::string marker = random_marker();
+
+  std::size_t idx = 0;
+  while (idx < requests.size()) {
+    if (cancel && cancel->cancelled()) {
+      all.push_back({0, {}, "cancelled"});
+      break;
+    }
+    // No show-error: stderr shares the output pipe and must not interleave with
+    // response bodies in a --next batch; curl's exit code reports failures.
+    std::string config = "silent\nfail-early\n";
+    std::size_t chunk = 0;
+    while (idx + chunk < requests.size()) {
+      const std::string entry = curl_batch_entry(requests[idx + chunk], marker);
+      const std::size_t extra = (chunk ? 5u : 0u) + entry.size();  // "next\n" + entry
+      if (chunk == 0 && config.size() + entry.size() > kMaxConfig) {
+        all.push_back({0, {}, "the request is too large"});
+        return all;
+      }
+      if (chunk > 0 && config.size() + extra > kMaxBatchConfig) break;
+      if (chunk > 0) config += "next\n";
+      config += entry;
+      ++chunk;
+    }
+    const std::size_t max_out = std::min<std::size_t>(chunk * (256 * 1024), kMaxBatchResponse);
+    Run run = run_curl(config, active_cancel, max_out);
+    if (cancel && cancel->cancelled()) {
+      all.push_back({0, {}, "cancelled"});
+      break;
+    }
+    if (run.too_large) {
+      all.push_back({0, {}, "the server's answer is too large"});
+      break;
+    }
+    std::vector<Response> part = parse_curl_batch_output(run.exit_code, run.output, marker, chunk);
+    const bool stopped = part.size() < chunk || (!part.empty() && part.back().status == 0);
+    for (Response& r : part) all.push_back(std::move(r));
+    idx += chunk;
+    if (stopped) break;
+  }
+  return all;
 }
 
 }  // namespace online::http

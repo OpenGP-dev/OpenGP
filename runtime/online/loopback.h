@@ -32,14 +32,16 @@ class Listener {
   // Waits for the browser to come back to /callback with this sign-in's
   // login_id, answers it with a page saying what happens next, and returns
   // its query. Other requests get a 404 and the wait goes on. Gives up with
-  // nothing when `stop()` says so (checked every 100 ms) or at `deadline`.
+  // nothing when `stop()` says so (checked promptly) or at `deadline`.
   std::optional<std::map<std::string, std::string>> wait(const std::string& login_id,
                                                           std::chrono::steady_clock::time_point deadline,
                                                           const std::function<bool()>& stop);
 
  private:
   bool ok_ = false;
+#ifdef _WIN32
   bool started_ = false;  // Winsock started (Windows)
+#endif
   std::string error_;
   long long socket_ = -1;  // the platform's socket, kept as an integer
   unsigned short port_ = 0;

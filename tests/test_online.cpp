@@ -814,3 +814,394 @@ TEST_CASE("a cancelled request doesn't start") {
   CHECK(response.status == 0);
   CHECK(response.error == "cancelled");
 }
+
+TEST_CASE("batch curl output parses cleanly, including mid-batch failures") {
+  const std::string m = "__M__";
+  const auto ok = http::parse_curl_batch_output(0, "{\"a\":1}\n" + m + "201\n{\"b\":2}\n" + m + "200\n", m, 2);
+  REQUIRE(ok.size() == 2);
+  CHECK(ok[0].status == 201);
+  CHECK(ok[0].body == "{\"a\":1}");
+  CHECK(ok[1].status == 200);
+  CHECK(ok[1].body == "{\"b\":2}");
+
+  // With fail-early, a partial body on the 3rd transfer keeps transfers 0..1 intact
+  // and marks transfer 2 as failed.
+  const auto partial =
+      http::parse_curl_batch_output(18, "{\"a\":1}\n" + m + "201\n{\"b\":2}\n" + m + "201\npart\n" + m + "200\n", m, 5);
+  REQUIRE(partial.size() == 3);
+  CHECK(partial[0].status == 201);
+  CHECK(partial[1].status == 201);
+  CHECK(partial[2].status == 0);
+  CHECK(!partial[2].error.empty());
+
+  const auto failed_first = http::parse_curl_batch_output(7, "", m, 3);
+  REQUIRE(failed_first.size() == 1);
+  CHECK(failed_first[0].status == 0);
+  CHECK(failed_first[0].error == "the server can't be reached");
+}
+
+TEST_CASE("draining a huge pending queue doesn't stall UI view() polling") {
+  const fs::path dir = opengp_test::temp_dir("online_huge_queue");
+  constexpr int kCount = 500;
+  {
+    std::ofstream f(dir / "online.toml", std::ios::binary);
+    f << kSignedIn << "\n[pending]\ngp2 = [";
+    for (int i = 0; i < kCount; ++i) f << (i ? ", " : "") << "\"pw_" << i << "\"";
+    f << "]\n";
+  }
+  FakeServer server;
+  server.answer = [&](const http::Request&) { return http::Response{201, kTaken, {}}; };
+  Notices notices;
+  Client client(config(dir, server, notices));
+
+  std::atomic<bool> done{false};
+  std::chrono::microseconds max_wait{0};
+  int polls = 0;
+  std::thread ui([&] {
+    while (!done.load(std::memory_order_relaxed)) {
+      const auto t0 = std::chrono::steady_clock::now();
+      const auto v = client.view();
+      const auto dt = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0);
+      if (dt > max_wait) max_wait = dt;
+      ++polls;
+      (void)v;
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+  });
+  client.wait_idle();
+  done.store(true, std::memory_order_relaxed);
+  ui.join();
+
+  CHECK(client.view().pending == 0);
+  CHECK(server.sent("/submissions").size() == kCount);
+  CHECK(!contains(read(dir / "online.toml"), "[pending]"));
+  CHECK(polls > 0);
+  // Previously blocked on F_FULLFSYNC (15-50+ ms); now lock-free with respect to disk I/O.
+  CHECK(max_wait < std::chrono::milliseconds(20));
+}
+
+TEST_CASE("a transient error mid-drain flushes remaining unsent passwords to disk") {
+  const fs::path dir = opengp_test::temp_dir("online_partial_drain");
+  constexpr int kCount = 50;
+  {
+    std::ofstream f(dir / "online.toml", std::ios::binary);
+    f << kSignedIn << "\n[pending]\ngp2 = [";
+    for (int i = 0; i < kCount; ++i) f << (i ? ", " : "") << "\"p" << i << "\"";
+    f << "]\n";
+  }
+  FakeServer server;
+  std::atomic<int> calls{0};
+  server.answer = [&](const http::Request&) {
+    if (++calls <= 40) return http::Response{201, kTaken, {}};
+    return http::Response{503, R"({"error":{"message":"busy"}})", {}};
+  };
+  Notices notices;
+  Client client(config(dir, server, notices));
+  client.wait_idle();
+
+  CHECK(client.view().pending == 10);
+  const std::string saved = read(dir / "online.toml");
+  CHECK(!contains(saved, "\"p39\""));
+  CHECK(contains(saved, "\"p40\""));
+  CHECK(contains(saved, "\"p49\""));
+}
+
+TEST_CASE("sign_out during an active drain never lets a stale snapshot restore the token") {
+  const fs::path dir = opengp_test::temp_dir("online_sign_out_race");
+  {
+    std::ofstream f(dir / "online.toml", std::ios::binary);
+    f << kSignedIn << "\n[pending]\ngp2 = [";
+    for (int i = 0; i < 80; ++i) f << (i ? ", " : "") << "\"r" << i << "\"";
+    f << "]\n";
+  }
+  FakeServer server;
+  std::atomic<int> calls{0};
+  server.answer = [&](const http::Request& r) {
+    if (contains(r.url, "/logout")) return http::Response{204, {}, {}};
+    if (++calls == 10) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    return http::Response{201, kTaken, {}};
+  };
+  Notices notices;
+  Client client(config(dir, server, notices));
+  for (int i = 0; i < 200 && calls.load() < 10; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  client.sign_out();
+  client.wait_idle();
+
+  CHECK(client.view().state == Client::State::SignedOut);
+  CHECK(client.view().pending == 0);
+  const std::string saved = read(dir / "online.toml");
+  CHECK(!contains(saved, "ogp_secret"));
+  CHECK(!contains(saved, "[pending]"));
+}
+
+TEST_CASE("loopback listener cancels promptly with a silent speculative socket, and still takes real callbacks") {
+  loopback::Listener listener;
+  REQUIRE(listener.ok());
+  const std::string uri = listener.redirect_uri();
+  const std::string rest = uri.substr(std::string("http://127.0.0.1:").size());
+  const int port = std::stoi(rest.substr(0, rest.find('/')));
+
+  auto open_silent = [&] {
+#ifdef _WIN32
+    WSADATA data;
+    WSAStartup(MAKEWORD(2, 2), &data);
+#endif
+    const Socket s = ::socket(AF_INET, SOCK_STREAM, 0);
+    sockaddr_in a{};
+    a.sin_family = AF_INET;
+    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    a.sin_port = htons(static_cast<unsigned short>(port));
+    REQUIRE(::connect(s, reinterpret_cast<const sockaddr*>(&a), sizeof(a)) == 0);
+    return s;
+  };
+
+  // Silent socket connected + cancel: must NOT hang for 2 seconds.
+  {
+    const Socket silent = open_silent();
+    std::atomic<bool> stop{false};
+    std::chrono::steady_clock::time_point cancelled_at;
+    std::thread stopper([&] {
+      std::this_thread::sleep_for(std::chrono::milliseconds(30));
+      cancelled_at = std::chrono::steady_clock::now();
+      stop.store(true, std::memory_order_release);
+    });
+    const auto res = listener.wait("L1", std::chrono::steady_clock::now() + std::chrono::seconds(10),
+                                   [&] { return stop.load(std::memory_order_acquire); });
+    const auto elapsed = std::chrono::steady_clock::now() - cancelled_at;
+    stopper.join();
+    close_socket(silent);
+    CHECK_FALSE(res.has_value());
+    CHECK(elapsed < std::chrono::milliseconds(400));
+  }
+
+  // Silent speculative socket + real browser callback on a second connection: must NOT wait 2 seconds.
+  {
+    const Socket silent = open_silent();
+    std::string browser_answer;
+    std::thread browser([&] {
+      std::this_thread::sleep_for(std::chrono::milliseconds(30));
+      browser_answer = browse(uri + "?code=FAST_OK&login_id=L2");
+    });
+    const auto t0 = std::chrono::steady_clock::now();
+    const auto res =
+        listener.wait("L2", t0 + std::chrono::seconds(10), [] { return false; });
+    const auto elapsed = std::chrono::steady_clock::now() - t0;
+    browser.join();
+    close_socket(silent);
+    REQUIRE(res.has_value());
+    CHECK(res->at("code") == "FAST_OK");
+    CHECK(contains(browser_answer, "200 OK"));
+    CHECK(elapsed < std::chrono::milliseconds(800));
+  }
+}
+
+namespace {
+
+class BadConditionServer {
+ public:
+  enum class Mode { KeepAlive, Slow, DropMidBody, DropOnThird, Hang };
+
+  explicit BadConditionServer(Mode mode) : mode_(mode) {
+#ifdef _WIN32
+    WSADATA data;
+    WSAStartup(MAKEWORD(2, 2), &data);
+#endif
+    listener_ = ::socket(AF_INET, SOCK_STREAM, 0);
+    sockaddr_in a{};
+    a.sin_family = AF_INET;
+    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    socklen_t size = sizeof(a);
+    REQUIRE(::bind(listener_, reinterpret_cast<const sockaddr*>(&a), sizeof(a)) == 0);
+    REQUIRE(::getsockname(listener_, reinterpret_cast<sockaddr*>(&a), &size) == 0);
+    REQUIRE(::listen(listener_, 8) == 0);
+    port_ = ntohs(a.sin_port);
+    thread_ = std::thread([this] { serve(); });
+  }
+  ~BadConditionServer() {
+    stop_ = true;
+    thread_.join();
+    close_socket(listener_);
+  }
+  std::string url(const std::string& path) const { return "http://127.0.0.1:" + std::to_string(port_) + path; }
+  int connections() const { return connections_.load(); }
+  int requests() const { return requests_.load(); }
+
+ private:
+  void serve() {
+    while (!stop_) {
+      fd_set readable;
+      FD_ZERO(&readable);
+      FD_SET(listener_, &readable);
+      timeval wait{0, 10000};
+      if (::select(static_cast<int>(listener_) + 1, &readable, nullptr, nullptr, &wait) <= 0) continue;
+      const Socket s = ::accept(listener_, nullptr, nullptr);
+      ++connections_;
+      if (mode_ == Mode::Hang) {
+        while (!stop_) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        close_socket(s);
+        continue;
+      }
+      int req_on_conn = 0;
+      while (!stop_) {
+        std::string req;
+        char buf[1024];
+        std::size_t want = std::string::npos;
+        bool closed = false;
+        while (want == std::string::npos || req.size() < want) {
+          fd_set rfds;
+          FD_ZERO(&rfds);
+          FD_SET(s, &rfds);
+          timeval rw{0, 100000};
+          if (::select(static_cast<int>(s) + 1, &rfds, nullptr, nullptr, &rw) <= 0) {
+            closed = true;
+            break;
+          }
+          const auto n = ::recv(s, buf, static_cast<int>(sizeof(buf)), 0);
+          if (n <= 0) {
+            closed = true;
+            break;
+          }
+          req.append(buf, static_cast<std::size_t>(n));
+          const std::size_t end = req.find("\r\n\r\n");
+          if (end != std::string::npos && want == std::string::npos) {
+            std::size_t length = 0;
+            std::size_t at = req.find("Content-Length: ");
+            if (at == std::string::npos) at = req.find("content-length: ");
+            if (at != std::string::npos && at < end) length = std::stoul(req.substr(at + 16));
+            want = end + 4 + length;
+          }
+        }
+        if (closed) break;
+        ++requests_;
+        ++req_on_conn;
+        if (mode_ == Mode::Slow) {
+          std::this_thread::sleep_for(std::chrono::milliseconds(200));
+          const std::string body = R"({"slow":true})";
+          const std::string resp = "HTTP/1.1 200 OK\r\nContent-Length: " + std::to_string(body.size()) +
+                                   "\r\nConnection: close\r\n\r\n" + body;
+          ::send(s, resp.data(), static_cast<int>(resp.size()), 0);
+          break;
+        }
+        if (mode_ == Mode::DropMidBody || (mode_ == Mode::DropOnThird && req_on_conn == 3)) {
+          const std::string resp = "HTTP/1.1 200 OK\r\nContent-Length: 1000\r\nConnection: close\r\n\r\npartial_only";
+          ::send(s, resp.data(), static_cast<int>(resp.size()), 0);
+          break;
+        }
+        const std::string body = kTaken;
+        const std::string resp = "HTTP/1.1 201 Created\r\nContent-Type: application/json\r\nContent-Length: " +
+                                 std::to_string(body.size()) + "\r\nConnection: keep-alive\r\n\r\n" + body;
+        ::send(s, resp.data(), static_cast<int>(resp.size()), 0);
+      }
+      close_socket(s);
+    }
+  }
+
+  Mode mode_;
+  Socket listener_;
+  unsigned short port_ = 0;
+  std::atomic<bool> stop_{false};
+  std::atomic<int> connections_{0};
+  std::atomic<int> requests_{0};
+  std::thread thread_;
+};
+
+}  // namespace
+
+TEST_CASE("http handles slow, dropped mid-body, hanging+cancelled, and keep-alive batch servers") {
+  // Slow server succeeds.
+  {
+    BadConditionServer srv(BadConditionServer::Mode::Slow);
+    http::Request r;
+    r.url = srv.url("/slow");
+    const http::Response resp = http::send(r);
+    CHECK(resp.status == 200);
+    CHECK(resp.body == R"({"slow":true})");
+  }
+  // Dropped mid-body fails cleanly.
+  {
+    BadConditionServer srv(BadConditionServer::Mode::DropMidBody);
+    http::Request r;
+    r.url = srv.url("/drop");
+    const http::Response resp = http::send(r);
+    CHECK(resp.status == 0);
+    CHECK(!resp.error.empty());
+  }
+  // Hanging server cancels promptly.
+  {
+    BadConditionServer srv(BadConditionServer::Mode::Hang);
+    http::Request r;
+    r.url = srv.url("/hang");
+    http::Cancel cancel;
+    std::chrono::steady_clock::time_point cancelled_at;
+    std::thread stopper([&] {
+      std::this_thread::sleep_for(std::chrono::milliseconds(50));
+      cancelled_at = std::chrono::steady_clock::now();
+      cancel.cancel();
+    });
+    const http::Response resp = http::send(r, &cancel);
+    const auto elapsed = std::chrono::steady_clock::now() - cancelled_at;
+    stopper.join();
+    CHECK(resp.status == 0);
+    CHECK(resp.error == "cancelled");
+    CHECK(elapsed < std::chrono::milliseconds(500));
+  }
+  // Batch keep-alive reuses one TCP connection across 10 requests.
+  {
+    BadConditionServer srv(BadConditionServer::Mode::KeepAlive);
+    std::vector<http::Request> reqs;
+    for (int i = 0; i < 10; ++i) {
+      http::Request r;
+      r.method = "POST";
+      r.url = srv.url("/v1/rankings/gp2/submissions");
+      r.headers = {"Authorization: Bearer ogp_secret", "Content-Type: application/json"};
+      r.body = "{\"password\":\"b" + std::to_string(i) + "\",\"source\":\"opengp\"}";
+      reqs.push_back(std::move(r));
+    }
+    const auto responses = http::send_batch(reqs);
+    REQUIRE(responses.size() == 10);
+    for (const auto& resp : responses) CHECK(resp.status == 201);
+    CHECK(srv.connections() == 1);
+  }
+  // Batch mid-body drop on #3 preserves #1 and #2 and fails #3 cleanly.
+  {
+    BadConditionServer srv(BadConditionServer::Mode::DropOnThird);
+    std::vector<http::Request> reqs;
+    for (int i = 0; i < 5; ++i) {
+      http::Request r;
+      r.method = "POST";
+      r.url = srv.url("/v1/rankings/gp2/submissions");
+      r.body = "{\"password\":\"d" + std::to_string(i) + "\"}";
+      reqs.push_back(std::move(r));
+    }
+    const auto responses = http::send_batch(reqs);
+    REQUIRE(responses.size() == 3);
+    CHECK(responses[0].status == 201);
+    CHECK(responses[1].status == 201);
+    CHECK(responses[2].status == 0);
+    CHECK(!responses[2].error.empty());
+  }
+  // End-to-end online::Client draining 40 queued passwords over real curl keep-alive.
+  {
+    const fs::path dir = opengp_test::temp_dir("online_real_http_batch");
+    BadConditionServer srv(BadConditionServer::Mode::KeepAlive);
+    {
+      std::ofstream f(dir / "online.toml", std::ios::binary);
+      f << kSignedIn << "\n[pending]\ngp2 = [";
+      for (int i = 0; i < 40; ++i) f << (i ? ", " : "") << "\"real_" << i << "\"";
+      f << "]\n";
+    }
+    Notices notices;
+    Config c;
+    c.server = srv.url("");
+    c.state_path = (dir / "online.toml").string();
+    c.board = "gp2";
+    c.client = "OpenGP/test";
+    c.notify = notices.sink();
+    Client client(c);
+    client.wait_idle();
+    CHECK(client.view().pending == 0);
+    CHECK(srv.requests() == 40);
+    CHECK(srv.connections() <= 4);  // probe + batched keep-alive, not 40 connections
+    CHECK(!contains(read(dir / "online.toml"), "[pending]"));
+  }
+}

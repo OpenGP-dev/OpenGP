@@ -2,7 +2,9 @@
 
 #include "online/loopback.h"
 
+#include <algorithm>
 #include <cstring>
+#include <vector>
 
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
@@ -15,6 +17,7 @@
 #include <ws2tcpip.h>
 #else
 #include <arpa/inet.h>
+#include <fcntl.h>
 #include <netinet/in.h>
 #include <poll.h>
 #include <sys/socket.h>
@@ -28,15 +31,47 @@ namespace online::loopback {
 namespace {
 
 using Clock = std::chrono::steady_clock;
+constexpr int kPollMs = 5;
+constexpr std::size_t kMaxPending = 8;
 
 #ifdef _WIN32
 using Socket = SOCKET;
+using PollFd = WSAPOLLFD;
 const Socket kNoSocket = INVALID_SOCKET;
+constexpr short kPollRead = POLLRDNORM;
+constexpr short kPollWrite = POLLWRNORM;
 void close_socket(Socket s) { ::closesocket(s); }
+void configure_socket(Socket s) {
+  u_long on = 1;
+  ioctlsocket(s, FIONBIO, &on);
+  SetHandleInformation(reinterpret_cast<HANDLE>(s), HANDLE_FLAG_INHERIT, 0);
+}
+bool would_block() { return WSAGetLastError() == WSAEWOULDBLOCK; }
+int poll_sockets(PollFd* fds, std::size_t count, int timeout_ms) {
+  return WSAPoll(fds, static_cast<ULONG>(count), timeout_ms);
+}
 #else
 using Socket = int;
+using PollFd = pollfd;
 const Socket kNoSocket = -1;
+constexpr short kPollRead = POLLIN;
+constexpr short kPollWrite = POLLOUT;
 void close_socket(Socket s) { ::close(s); }
+void configure_socket(Socket s) {
+  fcntl(s, F_SETFL, fcntl(s, F_GETFL, 0) | O_NONBLOCK);
+  fcntl(s, F_SETFD, FD_CLOEXEC);
+#if defined(__APPLE__)
+  const int on = 1;
+  ::setsockopt(s, SOL_SOCKET, SO_NOSIGPIPE, &on, sizeof(on));
+#endif
+}
+bool would_block() { return errno == EAGAIN || errno == EWOULDBLOCK; }
+int poll_sockets(PollFd* fds, std::size_t count, int timeout_ms) {
+  int r;
+  do r = ::poll(fds, static_cast<nfds_t>(count), timeout_ms);
+  while (r < 0 && errno == EINTR);
+  return r;
+}
 #endif
 
 #if defined(MSG_NOSIGNAL)
@@ -45,30 +80,28 @@ constexpr int kSendFlags = MSG_NOSIGNAL;  // a browser that left early mustn't r
 constexpr int kSendFlags = 0;
 #endif
 
-// Whether `s` has something to read within `timeout_ms`.
-bool readable(Socket s, int timeout_ms) {
-#ifdef _WIN32
-  WSAPOLLFD p{};
-  p.fd = s;
-  p.events = POLLRDNORM;
-  return WSAPoll(&p, 1, timeout_ms) > 0;
-#else
-  pollfd p{};
-  p.fd = s;
-  p.events = POLLIN;
-  int r;
-  do r = ::poll(&p, 1, timeout_ms);
-  while (r < 0 && errno == EINTR);
-  return r > 0;
-#endif
-}
-
-void send_all(Socket s, const std::string& data) {
+void send_all(Socket s, const std::string& data, const std::function<bool()>& stop) {
+  const auto until = Clock::now() + std::chrono::milliseconds(500);
   std::size_t sent = 0;
   while (sent < data.size()) {
+    if (stop()) return;
     const auto n = ::send(s, data.data() + sent, static_cast<int>(data.size() - sent), kSendFlags);
-    if (n <= 0) return;
-    sent += static_cast<std::size_t>(n);
+    if (n > 0) {
+      sent += static_cast<std::size_t>(n);
+      continue;
+    }
+    if (n == 0) return;
+#ifndef _WIN32
+    if (errno == EINTR) continue;
+#endif
+    if (!would_block()) return;
+    const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(until - Clock::now()).count();
+    if (left <= 0) return;
+    PollFd p{};
+    p.fd = s;
+    p.events = kPollWrite;
+    const int r = poll_sockets(&p, 1, static_cast<int>(std::min<long long>(left, kPollMs)));
+    if (r < 0 || (r > 0 && (p.revents & (POLLERR | POLLHUP | POLLNVAL)))) return;
   }
 }
 
@@ -169,6 +202,7 @@ Listener::Listener() {
     error_ = "OpenGP couldn't listen for the browser on 127.0.0.1";
     return;
   }
+  configure_socket(s);
   port_ = ntohs(address.sin_port);
   socket_ = static_cast<long long>(s);
   ok_ = true;
@@ -187,51 +221,145 @@ std::optional<std::map<std::string, std::string>> Listener::wait(const std::stri
                                                                    const std::function<bool()>& stop) {
   if (!ok_) return std::nullopt;
   const Socket listener = static_cast<Socket>(socket_);
-  for (;;) {
-    if (stop() || Clock::now() >= deadline) return std::nullopt;
-    if (!readable(listener, 100)) continue;
-    const Socket s = ::accept(listener, nullptr, nullptr);
-    if (s == kNoSocket) continue;
-#if defined(__APPLE__)
-    const int on = 1;
-    ::setsockopt(s, SOL_SOCKET, SO_NOSIGPIPE, &on, sizeof(on));
-#endif
-    // A connection has two seconds to send its request (a browser may open
-    // one it never uses).
+
+  struct Pending {
+    Socket s = kNoSocket;
     std::string request;
-    const auto until = Clock::now() + std::chrono::seconds(2);
-    while (request.find("\r\n\r\n") == std::string::npos && request.size() < 8192) {
-      const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(until - Clock::now()).count();
-      if (left <= 0 || !readable(s, static_cast<int>(left))) break;
-      char buffer[1024];
-      const auto n = ::recv(s, buffer, static_cast<int>(sizeof(buffer)), 0);
-      if (n <= 0) break;
-      request.append(buffer, static_cast<std::size_t>(n));
+    Clock::time_point until;
+  };
+  std::vector<Pending> pending;
+  auto close_all = [&] {
+    for (Pending& p : pending) close_socket(p.s);
+    pending.clear();
+  };
+
+  for (;;) {
+    const auto now = Clock::now();
+    if (stop() || now >= deadline) {
+      close_all();
+      return std::nullopt;
     }
 
-    const auto line = parse_request_line(request);
-    if (!line || line->first != "/callback") {
-      send_all(s, page(404, "Nothing here", "This is OpenGP waiting for you to finish signing in."));
-      close_socket(s);
-      continue;
+    // Expire stalled speculative connections so they never hold slots.
+    for (auto it = pending.begin(); it != pending.end();) {
+      if (now >= it->until) {
+        if (!it->request.empty())
+          send_all(it->s, page(404, "Nothing here", "This is OpenGP waiting for you to finish signing in."), stop);
+        close_socket(it->s);
+        it = pending.erase(it);
+      } else {
+        ++it;
+      }
     }
-    std::map<std::string, std::string> query = parse_query(line->second);
-    const auto id = query.find("login_id");
-    if (id == query.end() || id->second != login_id) {
-      send_all(s, page(400, "Not this sign-in",
-                       "OpenGP is waiting for a different sign-in. Close this tab and try again from OpenGP."));
-      close_socket(s);
-      continue;
+
+    // Poll the listener and every accepted connection together in short steps
+    // so stop() cancels promptly and a silent speculative socket never blocks
+    // a real callback on another connection.
+    std::vector<PollFd> fds;
+    fds.reserve(1 + pending.size());
+    if (pending.size() < kMaxPending) {
+      PollFd lp{};
+      lp.fd = listener;
+      lp.events = kPollRead;
+      fds.push_back(lp);
     }
-    const auto error = query.find("error");
-    if (query.count("code") != 0)
-      send_all(s, page(200, "Back to OpenGP", "You can close this tab: OpenGP is finishing signing you in."));
-    else if (error != query.end() && error->second == "cancelled")
-      send_all(s, page(200, "Sign-in cancelled", "Nothing was shared. You can close this tab."));
-    else
-      send_all(s, page(200, "Signing in didn't work", "Close this tab and try again from OpenGP."));
-    close_socket(s);
-    return query;
+    const std::size_t pending_start = fds.size();
+    for (const Pending& p : pending) {
+      PollFd cp{};
+      cp.fd = p.s;
+      cp.events = kPollRead;
+      fds.push_back(cp);
+    }
+
+    auto wake_at = deadline;
+    for (const Pending& p : pending)
+      if (p.until < wake_at) wake_at = p.until;
+    const auto left_ms = std::chrono::duration_cast<std::chrono::milliseconds>(wake_at - now).count();
+    const int step_ms = static_cast<int>(std::clamp<long long>(left_ms, 1, kPollMs));
+    const int ready = poll_sockets(fds.data(), fds.size(), step_ms);
+    if (ready <= 0) continue;
+
+    if (pending_start == 1 && (fds[0].revents & kPollRead)) {
+      while (pending.size() < kMaxPending) {
+        const Socket s = ::accept(listener, nullptr, nullptr);
+        if (s == kNoSocket) break;
+        configure_socket(s);
+        pending.push_back({s, {}, std::min(Clock::now() + std::chrono::seconds(2), deadline)});
+      }
+    }
+
+    for (std::size_t i = 0; i + pending_start < fds.size();) {
+      const short revents = fds[pending_start + i].revents;
+      if (!(revents & (kPollRead | POLLHUP | POLLERR))) {
+        ++i;
+        continue;
+      }
+      Pending& p = pending[i];
+      bool done_reading = false;
+      for (;;) {
+        char buffer[1024];
+        const auto n = ::recv(p.s, buffer, static_cast<int>(sizeof(buffer)), 0);
+        if (n > 0) {
+          p.request.append(buffer, static_cast<std::size_t>(n));
+          if (p.request.find("\r\n\r\n") != std::string::npos || p.request.size() >= 8192) {
+            done_reading = true;
+            break;
+          }
+          continue;
+        }
+        if (n == 0) {
+          done_reading = true;
+          break;
+        }
+#ifndef _WIN32
+        if (errno == EINTR) continue;
+#endif
+        if (!would_block()) done_reading = true;
+        break;
+      }
+
+      if (!done_reading) {
+        ++i;
+        continue;
+      }
+
+      if (p.request.empty()) {
+        close_socket(p.s);
+        pending.erase(pending.begin() + static_cast<std::ptrdiff_t>(i));
+        fds.erase(fds.begin() + static_cast<std::ptrdiff_t>(pending_start + i));
+        continue;
+      }
+
+      const auto line = parse_request_line(p.request);
+      if (!line || line->first != "/callback") {
+        send_all(p.s, page(404, "Nothing here", "This is OpenGP waiting for you to finish signing in."), stop);
+        close_socket(p.s);
+        pending.erase(pending.begin() + static_cast<std::ptrdiff_t>(i));
+        fds.erase(fds.begin() + static_cast<std::ptrdiff_t>(pending_start + i));
+        continue;
+      }
+      std::map<std::string, std::string> query = parse_query(line->second);
+      const auto id = query.find("login_id");
+      if (id == query.end() || id->second != login_id) {
+        send_all(p.s,
+                 page(400, "Not this sign-in",
+                      "OpenGP is waiting for a different sign-in. Close this tab and try again from OpenGP."),
+                 stop);
+        close_socket(p.s);
+        pending.erase(pending.begin() + static_cast<std::ptrdiff_t>(i));
+        fds.erase(fds.begin() + static_cast<std::ptrdiff_t>(pending_start + i));
+        continue;
+      }
+      const auto error = query.find("error");
+      if (query.count("code") != 0)
+        send_all(p.s, page(200, "Back to OpenGP", "You can close this tab: OpenGP is finishing signing you in."), stop);
+      else if (error != query.end() && error->second == "cancelled")
+        send_all(p.s, page(200, "Sign-in cancelled", "Nothing was shared. You can close this tab."), stop);
+      else
+        send_all(p.s, page(200, "Signing in didn't work", "Close this tab and try again from OpenGP."), stop);
+      close_all();
+      return query;
+    }
   }
 }
 

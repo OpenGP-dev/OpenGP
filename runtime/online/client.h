@@ -22,8 +22,10 @@
 // the client's own thread; its methods return at once and are thread-safe.
 #pragma once
 
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstdint>
 #include <deque>
 #include <functional>
 #include <map>
@@ -31,6 +33,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <unordered_set>
 #include <vector>
 
 #include "online/http.h"
@@ -90,20 +93,31 @@ class Client {
 
  private:
   enum class Job { SignIn, SignOut, Send };
+  struct Snapshot {
+    std::uint64_t revision = 0;
+    std::string token;
+    std::string name;
+    std::vector<std::shared_ptr<const std::string>> pending;
+  };
 
   void run();
   void do_sign_in();
   void do_sign_out();
   void do_send();
+  http::Request make_request(const std::string& method, const std::string& path, const std::string& body,
+                             const std::string& token) const;
   // A request to the server; `token` is the session's, or "" for none.
   http::Response request(const std::string& method, const std::string& path, const std::string& body,
                          const std::string& token);
-  void signed_out_by_server();
+  void signed_out_by_server(const std::string& expected_token);
   void load();
-  void save();  // with mutex_ held
+  Snapshot snapshot_locked() const;  // with mutex_ held
+  void persist(const Snapshot& snapshot);  // never with mutex_ held
+  void persist_if_dirty();                 // never with mutex_ held
   void notify(const std::string& message, bool problem);
 
   Config config_;
+  bool default_transport_ = false;
   http::Cancel cancel_;
 
   mutable std::mutex mutex_;
@@ -116,11 +130,16 @@ class Client {
   State state_ = State::SignedOut;
   std::string token_, name_;
   std::string logout_token_;  // the session sign_out() ended, for the server to end too
-  std::vector<std::string> pending_;  // this game's unsent passwords, oldest first
-  std::map<std::string, std::vector<std::string>> other_pending_;  // the other game's, kept as they are
+  std::deque<std::shared_ptr<const std::string>> pending_;  // this game's unsent passwords, oldest first
+  std::unordered_set<std::string> pending_set_;
+  std::map<std::string, std::vector<std::string>> other_pending_;  // the other game's, constant after load()
+  std::uint64_t revision_ = 0;  // monotonic persisted-state revision (guarded by mutex_)
   bool told_unsent_ = false;  // the player has been told a password is waiting to be sent
   std::string browser_url_;
   std::chrono::steady_clock::time_point retry_at_{};  // when to try unsent passwords again (if any)
+
+  std::mutex save_mutex_;
+  std::atomic<std::uint64_t> saved_revision_{0};
   std::thread thread_;
 };
 

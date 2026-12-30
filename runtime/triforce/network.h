@@ -235,6 +235,7 @@ class Network {
   u32 last_error_ = SSC_SUCCESS;
   u32 own_address_ = 0;
   std::atomic<bool> linked_{false};
+  std::atomic<bool> stopping_{false};
   std::map<Endpoint, std::shared_ptr<Service>> services_;
   std::map<Endpoint, Endpoint> routes_;
   std::unique_ptr<Link> link_;

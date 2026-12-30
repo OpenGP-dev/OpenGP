@@ -54,10 +54,13 @@ class MediaBoard final : public hw::DiBackend {
     void write(u32 offset, const u8* src, u32 length);
   };
 
+  enum class RangeKind : u8 { Media, NetworkCommand, NetworkBuffer, AllNet };
+
   struct Range {
     u32 start, size;
     u8* buffer;
     std::size_t buffer_size;
+    RangeKind kind;
   };
 
   bool read(u32 offset, u32 address, u32 length);
@@ -68,6 +71,7 @@ class MediaBoard final : public hw::DiBackend {
   void socket_command(u16 command, u32 parameter_index);
   void schedule_test_result(bool execute2);
 
+  const Range* find_range(u32 offset) const;
   std::span<u8> span_for(u32 offset);
   u8* guest(u32 address, u32 length);
   void raise_interrupt(u32 flag);

@@ -6,8 +6,8 @@
 #include <cstdio>
 #include <fstream>
 #include <map>
+#include <optional>
 #include <random>
-#include <sstream>
 
 #include "installer/sha256.h"
 #include "online/json.h"
@@ -24,15 +24,19 @@ namespace {
 
 using Clock = std::chrono::steady_clock;
 
-// TOML basic string.
-std::string toml_string(const std::string& s) {
-  std::string out = "\"";
+// Coalescing limits while draining a backlog of queued passwords.
+constexpr std::size_t kSaveBatchSize = 32;
+constexpr auto kSaveBatchInterval = std::chrono::seconds(1);
+
+// Appends a TOML basic string directly to `out`.
+void append_toml_string(std::string& out, const std::string& s) {
+  out += '"';
   for (const char c : s) {
     if (c == '"' || c == '\\') out += '\\';
     if (static_cast<unsigned char>(c) < 0x20) continue;
     out += c;
   }
-  return out + "\"";
+  out += '"';
 }
 
 std::string ordinal(long long n) {
@@ -107,6 +111,7 @@ std::string format_time(long long ms) {
 }
 
 Client::Client(Config config) : config_(std::move(config)) {
+  default_transport_ = !config_.transport;
   if (!config_.transport) config_.transport = [](const http::Request& r, http::Cancel* c) { return http::send(r, c); };
   while (!config_.server.empty() && config_.server.back() == '/') config_.server.pop_back();
   load();
@@ -122,6 +127,7 @@ Client::~Client() {
   cancel_.cancel();
   wake_.notify_all();
   thread_.join();
+  persist_if_dirty();
 }
 
 Client::View Client::view() const {
@@ -146,22 +152,28 @@ void Client::cancel_sign_in() {
 }
 
 void Client::sign_out() {
-  std::lock_guard lock(mutex_);
-  if (state_ == State::SigningIn) {
-    cancel_sign_in_ = true;
+  std::optional<Snapshot> snap;
+  {
+    std::lock_guard lock(mutex_);
+    if (state_ == State::SigningIn) {
+      cancel_sign_in_ = true;
+      wake_.notify_all();
+      return;
+    }
+    if (state_ != State::SignedIn) return;
+    // Signed out at once here; the server is told on the client's thread.
+    logout_token_ = token_;
+    token_.clear();
+    name_.clear();
+    pending_.clear();
+    pending_set_.clear();
+    state_ = State::SignedOut;
+    ++revision_;
+    snap = snapshot_locked();
+    jobs_.push_back(Job::SignOut);
     wake_.notify_all();
-    return;
   }
-  if (state_ != State::SignedIn) return;
-  // Signed out at once here; the server is told on the client's thread.
-  logout_token_ = token_;
-  token_.clear();
-  name_.clear();
-  pending_.clear();
-  state_ = State::SignedOut;
-  save();
-  jobs_.push_back(Job::SignOut);
-  wake_.notify_all();
+  if (snap) persist(*snap);
 }
 
 void Client::set_sending(bool on) {
@@ -175,18 +187,23 @@ void Client::set_sending(bool on) {
 }
 
 void Client::submit(const std::string& password) {
-  std::lock_guard lock(mutex_);
-  if (config_.board.empty() || password.empty()) return;
-  if (state_ != State::SignedIn || !sending_) {
-    std::fprintf(stderr, "[online] a Ranking Password wasn't sent: %s\n",
-                 state_ != State::SignedIn ? "not signed in" : "sending is off");
-    return;
+  std::optional<Snapshot> snap;
+  {
+    std::lock_guard lock(mutex_);
+    if (config_.board.empty() || password.empty()) return;
+    if (state_ != State::SignedIn || !sending_) {
+      std::fprintf(stderr, "[online] a Ranking Password wasn't sent: %s\n",
+                   state_ != State::SignedIn ? "not signed in" : "sending is off");
+      return;
+    }
+    if (!pending_set_.insert(password).second) return;
+    pending_.push_back(std::make_shared<const std::string>(password));
+    ++revision_;
+    snap = snapshot_locked();
+    jobs_.push_back(Job::Send);
+    wake_.notify_all();
   }
-  if (std::find(pending_.begin(), pending_.end(), password) != pending_.end()) return;
-  pending_.push_back(password);
-  save();
-  jobs_.push_back(Job::Send);
-  wake_.notify_all();
+  if (snap) persist(*snap);
 }
 
 std::string Client::take_browser_url() {
@@ -233,8 +250,8 @@ void Client::run() {
   idle_.notify_all();
 }
 
-http::Response Client::request(const std::string& method, const std::string& path, const std::string& body,
-                               const std::string& token) {
+http::Request Client::make_request(const std::string& method, const std::string& path, const std::string& body,
+                                   const std::string& token) const {
   http::Request r;
   r.method = method;
   r.url = config_.server + path;
@@ -243,7 +260,12 @@ http::Response Client::request(const std::string& method, const std::string& pat
   if (!body.empty()) r.headers.push_back("Content-Type: application/json");
   if (!token.empty()) r.headers.push_back("Authorization: Bearer " + token);
   r.body = body;
-  return config_.transport(r, &cancel_);
+  return r;
+}
+
+http::Response Client::request(const std::string& method, const std::string& path, const std::string& body,
+                               const std::string& token) {
+  return config_.transport(make_request(method, path, body, token), &cancel_);
 }
 
 void Client::do_sign_in() {
@@ -319,6 +341,7 @@ void Client::do_sign_in() {
   const std::string token = (*reply)["session"]["token"].string();
   const std::string name = (*reply)["account"]["display_name"].string();
   if (token.empty()) return give_up("Can't sign in: the server's answer can't be read", true);
+  std::optional<Snapshot> snap;
   {
     std::lock_guard lock(mutex_);
     if (stop_) return;
@@ -334,9 +357,11 @@ void Client::do_sign_in() {
     token_ = token;
     name_ = name;
     state_ = State::SignedIn;
-    save();
+    ++revision_;
+    snap = snapshot_locked();
     if (!pending_.empty()) jobs_.push_back(Job::Send);
   }
+  if (snap) persist(*snap);
   notify("Signed in to the Internet Ranking as " + name, false);
 }
 
@@ -350,18 +375,21 @@ void Client::do_sign_out() {
 }
 
 void Client::do_send() {
-  for (;;) {
-    std::string password, token;
-    {
-      std::lock_guard lock(mutex_);
-      if (stop_ || state_ != State::SignedIn || !sending_ || pending_.empty()) return;
-      password = pending_.front();
-      token = token_;
+  struct FlushGuard {
+    Client* self;
+    ~FlushGuard() { self->persist_if_dirty(); }
+  } flush_guard{this};
+
+  const std::string path = "/v1/rankings/" + config_.board + "/submissions";
+  bool probed_ok = false;
+  std::size_t unsaved_count = 0;
+  auto last_save = Clock::now();
+
+  auto process_response = [&](const std::string& password, const std::string& token, const http::Response& r) -> bool {
+    if (r.status == 401) {
+      signed_out_by_server(token);
+      return false;
     }
-    const http::Response r =
-        request("POST", "/v1/rankings/" + config_.board + "/submissions",
-                "{\"password\":" + json::quote(password) + ",\"source\":\"opengp\"}", token);
-    if (r.status == 401) return signed_out_by_server();
     const bool taken = r.status == 200 || r.status == 201;
     const bool refused = r.status == 400 || r.status == 404 || r.status == 409 || r.status == 422;
     if (!taken && !refused) {
@@ -370,35 +398,47 @@ void Client::do_send() {
       bool tell = false;
       {
         std::lock_guard lock(mutex_);
-        if (stop_) return;
+        if (stop_ || state_ != State::SignedIn || token_ != token) return false;
         retry_at_ = Clock::now() + config_.retry_after;
         tell = !told_unsent_;
         told_unsent_ = true;
       }
-      if (tell) notify("Your Time Attack time couldn't be sent to the Internet Ranking (" + error_message(r) +
-                           "): OpenGP will try again", true);
-      return;
+      if (tell)
+        notify("Your Time Attack time couldn't be sent to the Internet Ranking (" + error_message(r) +
+                   "): OpenGP will try again",
+               true);
+      return false;
     }
     {
       std::lock_guard lock(mutex_);
-      pending_.erase(std::remove(pending_.begin(), pending_.end(), password), pending_.end());
+      if (state_ != State::SignedIn || token_ != token) return false;
+      if (!pending_.empty() && *pending_.front() == password) {
+        pending_.pop_front();
+        pending_set_.erase(password);
+      } else if (pending_set_.erase(password) > 0) {
+        pending_.erase(
+            std::remove_if(pending_.begin(), pending_.end(), [&](const auto& p) { return *p == password; }),
+            pending_.end());
+      }
       told_unsent_ = false;
-      save();
+      ++revision_;
+      ++unsaved_count;
     }
+    if (taken) probed_ok = true;
     if (refused) {
       notify("The Internet Ranking didn't take your time: " + error_message(r), true);
-      continue;
+      return true;
     }
     const auto reply = json::parse(r.body);
     if (!reply) {
       notify("Your time was sent to the Internet Ranking", false);
-      continue;
+      return true;
     }
     const json::Value& entry = (*reply)["entry"];
     const json::Value& standing = (*reply)["standing"];
     if (!(*reply)["created"].boolean(true)) {
       notify("That time is on the Internet Ranking already", false);
-      continue;
+      return true;
     }
     const int course_number = static_cast<int>(entry["chart"]["course"].number(-1));
     std::string course = config_.course_name ? config_.course_name(course_number) : std::string();
@@ -413,17 +453,71 @@ void Client::do_send() {
         message += " (your best is " + format_time(static_cast<long long>(standing["best_time_ms"].number())) + ")";
     }
     notify(message, false);
+    return true;
+  };
+
+  auto maybe_checkpoint = [&] {
+    if (unsaved_count == 0) return;
+    if (unsaved_count < kSaveBatchSize && Clock::now() - last_save < kSaveBatchInterval) return;
+    std::optional<Snapshot> snap;
+    {
+      std::lock_guard lock(mutex_);
+      // When empty, the loop ends immediately and FlushGuard writes the final state once.
+      if (!pending_.empty()) snap = snapshot_locked();
+    }
+    if (snap) {
+      persist(*snap);
+      unsaved_count = 0;
+      last_save = Clock::now();
+    }
+  };
+
+  for (;;) {
+    std::vector<std::string> batch;
+    std::string token;
+    {
+      std::lock_guard lock(mutex_);
+      if (stop_ || state_ != State::SignedIn || !sending_ || pending_.empty()) return;
+      token = token_;
+      const std::size_t count =
+          (default_transport_ && probed_ok) ? std::min<std::size_t>(pending_.size(), kSaveBatchSize) : 1;
+      batch.reserve(count);
+      for (std::size_t i = 0; i < count; ++i) batch.push_back(*pending_[i]);
+    }
+
+    if (batch.size() == 1) {
+      const http::Response r =
+          request("POST", path, "{\"password\":" + json::quote(batch[0]) + ",\"source\":\"opengp\"}", token);
+      if (!process_response(batch[0], token, r)) return;
+      maybe_checkpoint();
+      continue;
+    }
+
+    std::vector<http::Request> requests;
+    requests.reserve(batch.size());
+    for (const std::string& pw : batch)
+      requests.push_back(make_request("POST", path, "{\"password\":" + json::quote(pw) + ",\"source\":\"opengp\"}", token));
+    const std::vector<http::Response> responses = http::send_batch(requests, &cancel_);
+    for (std::size_t i = 0; i < responses.size(); ++i) {
+      if (!process_response(batch[i], token, responses[i])) return;
+    }
+    if (responses.size() < batch.size()) return;
+    maybe_checkpoint();
   }
 }
 
-void Client::signed_out_by_server() {
+void Client::signed_out_by_server(const std::string& expected_token) {
+  std::optional<Snapshot> snap;
   {
     std::lock_guard lock(mutex_);
+    if (state_ != State::SignedIn || token_ != expected_token) return;
     token_.clear();
     name_.clear();
     state_ = State::SignedOut;
-    save();  // unsent passwords stay, for when the player signs in again
+    ++revision_;
+    snap = snapshot_locked();  // unsent passwords stay, for when the player signs in again
   }
+  if (snap) persist(*snap);
   notify("Your Internet Ranking sign-in has ended: sign in again from the menu (Game)", true);
 }
 
@@ -447,42 +541,105 @@ void Client::load() {
   if (!token_.empty()) state_ = State::SignedIn;
   if (const toml::table* pending = root["pending"].as_table()) {
     for (const auto& [key, value] : *pending) {
-      std::vector<std::string> list;
-      if (const toml::array* a = value.as_array())
-        for (const auto& item : *a)
-          if (auto s = item.value<std::string>()) list.push_back(*s);
-      if (std::string(key.str()) == config_.board) pending_ = std::move(list);
-      else other_pending_[std::string(key.str())] = std::move(list);
+      const std::string board(key.str());
+      if (const toml::array* a = value.as_array()) {
+        if (board == config_.board) {
+          for (const auto& item : *a) {
+            if (auto s = item.value<std::string>()) {
+              if (pending_set_.insert(*s).second) pending_.push_back(std::make_shared<const std::string>(std::move(*s)));
+            }
+          }
+        } else {
+          std::vector<std::string> list;
+          for (const auto& item : *a)
+            if (auto s = item.value<std::string>()) list.push_back(std::move(*s));
+          other_pending_[board] = std::move(list);
+        }
+      }
     }
   }
 }
 
-void Client::save() {
-  std::ostringstream out;
-  out << "# OpenGP's sign-in to its online services (the Internet Ranking). Keep this file to\n"
-         "# yourself: it signs in as you. The menu signs out (Game, Internet Ranking).\n";
-  if (!token_.empty()) {
-    out << "\n[session]\n"
-        << "token = " << toml_string(token_) << "\n"
-        << "name = " << toml_string(name_) << "\n";
+Client::Snapshot Client::snapshot_locked() const {
+  Snapshot snap;
+  snap.revision = revision_;
+  snap.token = token_;
+  snap.name = name_;
+  snap.pending.assign(pending_.begin(), pending_.end());
+  return snap;
+}
+
+void Client::persist(const Snapshot& snap) {
+  std::lock_guard save_lock(save_mutex_);
+  if (snap.revision <= saved_revision_.load(std::memory_order_relaxed)) return;
+
+  std::string text;
+  text.reserve(256 + snap.pending.size() * 32);
+  text +=
+      "# OpenGP's sign-in to its online services (the Internet Ranking). Keep this file to\n"
+      "# yourself: it signs in as you. The menu signs out (Game, Internet Ranking).\n";
+  if (!snap.token.empty()) {
+    text += "\n[session]\ntoken = ";
+    append_toml_string(text, snap.token);
+    text += "\nname = ";
+    append_toml_string(text, snap.name);
+    text += '\n';
   }
-  std::map<std::string, std::vector<std::string>> pending = other_pending_;
-  if (!config_.board.empty()) pending[config_.board] = pending_;
-  bool any = false;
-  for (const auto& [board, list] : pending) any = any || !list.empty();
-  if (any) {
-    out << "\n# Ranking Passwords not sent yet, by game.\n[pending]\n";
-    for (const auto& [board, list] : pending) {
-      if (list.empty()) continue;
-      out << board << " = [";
-      for (std::size_t i = 0; i < list.size(); ++i) out << (i ? ", " : "") << toml_string(list[i]);
-      out << "]\n";
+
+  const bool has_own = !config_.board.empty() && !snap.pending.empty();
+  bool any = has_own;
+  if (!any) {
+    for (const auto& [board, list] : other_pending_) {
+      if (!list.empty()) {
+        any = true;
+        break;
+      }
     }
   }
-  const std::string text = out.str();
+  if (any) {
+    text += "\n# Ranking Passwords not sent yet, by game.\n[pending]\n";
+    auto write_own = [&] {
+      text += config_.board;
+      text += " = [";
+      for (std::size_t i = 0; i < snap.pending.size(); ++i) {
+        if (i) text += ", ";
+        append_toml_string(text, *snap.pending[i]);
+      }
+      text += "]\n";
+    };
+    bool wrote_own = !has_own;
+    for (const auto& [board, list] : other_pending_) {
+      if (!wrote_own && config_.board < board) {
+        write_own();
+        wrote_own = true;
+      }
+      if (list.empty()) continue;
+      text += board;
+      text += " = [";
+      for (std::size_t i = 0; i < list.size(); ++i) {
+        if (i) text += ", ";
+        append_toml_string(text, list[i]);
+      }
+      text += "]\n";
+    }
+    if (!wrote_own) write_own();
+  }
+
   std::string error;
-  if (!os::write_private_file_atomically(config_.state_path, text.data(), text.size(), &error))
+  if (os::write_private_file_atomically(config_.state_path, text.data(), text.size(), &error)) {
+    saved_revision_.store(snap.revision, std::memory_order_release);
+  } else {
     std::fprintf(stderr, "[online] %s\n", error.c_str());
+  }
+}
+
+void Client::persist_if_dirty() {
+  std::optional<Snapshot> snap;
+  {
+    std::lock_guard lock(mutex_);
+    if (revision_ > saved_revision_.load(std::memory_order_acquire)) snap = snapshot_locked();
+  }
+  if (snap) persist(*snap);
 }
 
 }  // namespace online
