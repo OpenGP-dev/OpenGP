@@ -9,6 +9,7 @@
 #include "ppc/timebase.h"
 
 #include <algorithm>
+#include <climits>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -188,10 +189,25 @@ void IplDevice::transfer_byte(u8& data) {
 
 // ---- Triforce baseboard ----------------------------------------------------------------------
 
-BaseboardDevice::BaseboardDevice(std::string backup_path) : backup_path_(std::move(backup_path)) {
+BaseboardDevice::BaseboardDevice(std::string backup_path, std::function<void()> on_dirty)
+    : backup_path_(std::move(backup_path)), on_dirty_(std::move(on_dirty)) {
   backup_ = os::fopen_utf8(backup_path_, "rb+");
   if (!backup_) backup_ = os::fopen_utf8(backup_path_, "wb+");
-  if (!backup_) backup_failed();
+  if (!backup_) {
+    backup_failed();
+    return;
+  }
+  if (std::fseek(backup_, 0, SEEK_END) == 0) {
+    const long size = std::ftell(backup_);
+    if (size > 0 && std::fseek(backup_, 0, SEEK_SET) == 0) {
+      backup_ram_.reserve(std::max<std::size_t>(static_cast<std::size_t>(size), 32768));
+      backup_ram_.resize(static_cast<std::size_t>(size));
+      const std::size_t read = std::fread(backup_ram_.data(), 1, backup_ram_.size(), backup_);
+      backup_ram_.resize(read);
+    } else {
+      backup_ram_.reserve(32768);
+    }
+  }
 }
 
 // The game's settings and records are not being kept: say so once.
@@ -203,7 +219,51 @@ void BaseboardDevice::backup_failed() {
 }
 
 BaseboardDevice::~BaseboardDevice() {
+  flush_backup();
   if (backup_) std::fclose(backup_);
+}
+
+void BaseboardDevice::write_backup(u32 offset, const u8* src, u32 size) {
+  if (!backup_ || size == 0) return;
+  const std::size_t begin = offset;
+  const std::size_t end = static_cast<std::size_t>(offset) + size;
+  if (end <= backup_ram_.size() && std::memcmp(backup_ram_.data() + begin, src, size) == 0) return;
+  const std::size_t old_size = backup_ram_.size();
+  if (end > old_size) backup_ram_.resize(end, 0);
+  std::memcpy(backup_ram_.data() + begin, src, size);
+  const std::size_t mark_begin = begin > old_size ? old_size : begin;
+  const bool was_dirty = dirty_begin_ < dirty_end_;
+  dirty_begin_ = was_dirty ? std::min(dirty_begin_, mark_begin) : mark_begin;
+  dirty_end_ = was_dirty ? std::max(dirty_end_, end) : end;
+  if (!was_dirty && on_dirty_) on_dirty_();
+}
+
+void BaseboardDevice::write_backup_byte(u32 offset, u8 value) {
+  if (!backup_) return;
+  const std::size_t idx = offset;
+  if (idx < backup_ram_.size()) {
+    if (backup_ram_[idx] == value) return;
+    backup_ram_[idx] = value;
+    const bool was_dirty = dirty_begin_ < dirty_end_;
+    dirty_begin_ = was_dirty ? std::min(dirty_begin_, idx) : idx;
+    dirty_end_ = was_dirty ? std::max(dirty_end_, idx + 1) : idx + 1;
+    if (!was_dirty && on_dirty_) on_dirty_();
+    return;
+  }
+  write_backup(offset, &value, 1);
+}
+
+void BaseboardDevice::flush_backup() {
+  if (!backup_ || dirty_begin_ >= dirty_end_) return;
+  const std::size_t begin = dirty_begin_;
+  const std::size_t len = dirty_end_ - dirty_begin_;
+  dirty_begin_ = dirty_end_ = 0;
+  if (begin > static_cast<std::size_t>(LONG_MAX) ||
+      std::fseek(backup_, static_cast<long>(begin), SEEK_SET) != 0 ||
+      std::fwrite(backup_ram_.data() + begin, 1, len, backup_) != len ||
+      std::fflush(backup_) != 0) {
+    backup_failed();
+  }
 }
 
 void BaseboardDevice::set_cs(bool selected) {
@@ -217,17 +277,61 @@ bool BaseboardDevice::interrupt() {
 }
 
 void BaseboardDevice::dma_write(u8* src, u32 size) {
-  if (!backup_) return;
-  if (std::fseek(backup_, static_cast<long>(backup_offset_), SEEK_SET) != 0 ||
-      std::fwrite(src, 1, size, backup_) != size || std::fflush(backup_) != 0)
-    backup_failed();
+  if (!backup_ || size == 0) return;
+  write_backup(backup_offset_, src, size);
+  flush_backup();
 }
 
 void BaseboardDevice::dma_read(u8* dst, u32 size) {
   std::memset(dst, 0, size);
-  if (!backup_) return;
-  std::fseek(backup_, static_cast<long>(backup_offset_), SEEK_SET);
-  (void)std::fread(dst, 1, size, backup_);
+  if (!backup_ || size == 0 || backup_offset_ >= backup_ram_.size()) return;
+  const std::size_t avail = std::min<std::size_t>(size, backup_ram_.size() - backup_offset_);
+  std::memcpy(dst, backup_ram_.data() + backup_offset_, avail);
+}
+
+void BaseboardDevice::imm_write(u32 data, u32 size) {
+  if (position_ == 0 && size == 4) {
+    command_[0] = static_cast<u8>(data >> 24);
+    command_[1] = static_cast<u8>(data >> 16);
+    command_[2] = static_cast<u8>(data >> 8);
+    command_[3] = static_cast<u8>(data);
+    position_ = 4;
+    if (command_[0] == 0 && command_[1] == 0) flush_backup();
+    return;
+  }
+  while (size--) {
+    u8 byte = static_cast<u8>(data >> 24);
+    BaseboardDevice::transfer_byte(byte);
+    data <<= 8;
+  }
+}
+
+u32 BaseboardDevice::imm_read(u32 size) {
+  if (position_ == 4) {
+    if (size == 1 && command_[0] == BB_BACKUP_OFFSET_SET) {
+      backup_offset_ = (u32{command_[1]} << 8) | command_[2];
+      position_ = 5;
+      return u32{0x01} << 24;
+    }
+    if (size == 1 && command_[0] == BB_BACKUP_WRITE) {
+      write_backup_byte(backup_offset_, command_[1]);
+      position_ = 5;
+      return u32{0x01} << 24;
+    }
+    if (size == 2 && command_[0] == BB_BACKUP_READ) {
+      flush_backup();
+      const u8 val = backup_ && backup_offset_ < backup_ram_.size() ? backup_ram_[backup_offset_] : 0;
+      position_ = 6;
+      return (u32{0x01} << 24) | (u32{val} << 16);
+    }
+  }
+  u32 result = 0;
+  for (u32 i = 0; i < size; ++i) {
+    u8 byte = 0;
+    BaseboardDevice::transfer_byte(byte);
+    result |= u32{byte} << (24 - 8 * i);
+  }
+  return result;
 }
 
 void BaseboardDevice::transfer_byte(u8& byte) {
@@ -236,17 +340,17 @@ void BaseboardDevice::transfer_byte(u8& byte) {
     byte = 0xFF;
   }
   if (position_ >= 2 && command_[0] == 0 && command_[1] == 0) {
+    if (position_ == 2) flush_backup();
     byte = static_cast<u8>("\x06\x04\x10\x00"[(position_ - 2) & 3]);  // serial ID
   } else if (position_ == 4) {
+    if (command_[0] != BB_BACKUP_OFFSET_SET && command_[0] != BB_BACKUP_WRITE) flush_backup();
     switch (command_[0]) {
       case BB_BACKUP_OFFSET_SET:
         backup_offset_ = (u32{command_[1]} << 8) | command_[2];
         byte = 0x01;
         break;
       case BB_BACKUP_WRITE:
-        if (backup_ && (std::fseek(backup_, static_cast<long>(backup_offset_), SEEK_SET) != 0 ||
-                        std::fwrite(&command_[1], 1, 1, backup_) != 1 || std::fflush(backup_) != 0))
-          backup_failed();
+        write_backup_byte(backup_offset_, command_[1]);
         byte = 0x01;
         break;
       case BB_BACKUP_READ:
@@ -272,10 +376,7 @@ void BaseboardDevice::transfer_byte(u8& byte) {
   } else if (position_ > 4) {
     switch (command_[0]) {
       case BB_BACKUP_READ:
-        if (backup_) {
-          std::fseek(backup_, static_cast<long>(backup_offset_), SEEK_SET);
-          if (std::fread(&byte, 1, 1, backup_) != 1) byte = 0;
-        }
+        if (backup_) byte = backup_offset_ < backup_ram_.size() ? backup_ram_[backup_offset_] : 0;
         break;
       case BB_DMA_OFFSET_LENGTH_SET: byte = 0x01; break;
       case BB_READ_ISR:
@@ -312,11 +413,32 @@ ExiDevice* ExiBus::Channel::selected() const {
 ExiBus::ExiBus(Hardware& hw, const std::string& user_dir, const std::string& game_id) : Device(hw) {
   if (const char* env = std::getenv("OPENGP_LOG_EXI")) log_remaining_ = std::atoi(env) > 1 ? std::atoi(env) : 200;
   std::error_code ec;
-  std::filesystem::create_directories(user_dir, ec);
+  std::filesystem::create_directories(os::utf8_path(user_dir), ec);
   channels_[0].status = ST_EXTINT;
   channels_[1].status = ST_EXTINT | (1u << 7);
   channels_[0].devices[1] = std::make_unique<IplDevice>(user_dir);
-  channels_[0].devices[2] = std::make_unique<BaseboardDevice>(user_dir + "/tribackup_" + game_id + ".bin");
+  channels_[0].devices[2] =
+      std::make_unique<BaseboardDevice>(user_dir + "/tribackup_" + game_id + ".bin", [this] { schedule_backup_flush(); });
+}
+
+ExiBus::~ExiBus() {
+  if (flush_event_ != 0) {
+    hw_.cancel(flush_event_);
+    flush_event_ = 0;
+  }
+  flush_backup();
+}
+
+void ExiBus::schedule_backup_flush() {
+  if (flush_event_ != 0) return;
+  flush_event_ = hw_.schedule_after(kTimebaseHz / 100, [this] {
+    flush_event_ = 0;
+    flush_backup();
+  });
+}
+
+void ExiBus::flush_backup() {
+  if (auto* bb = dynamic_cast<BaseboardDevice*>(channels_[0].devices[2].get())) bb->flush_backup();
 }
 
 u32 ExiBus::read(u32 offset, u32 size) {
@@ -360,6 +482,7 @@ void ExiBus::write(u32 offset, u32 v, u32 size) {
       ExiDevice* dev = changed == 1 ? c.devices[0].get() : changed == 2 ? c.devices[1].get()
                      : changed == 4 ? c.devices[2].get() : nullptr;
       if (dev) dev->set_cs(new_cs != 0);
+      if (index == 0 && new_cs == 2) flush_backup();
       update_interrupts();
       break;
     }

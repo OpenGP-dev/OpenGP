@@ -8,11 +8,14 @@
 
 #include <filesystem>
 #include <fstream>
+#include <memory>
+#include <span>
 
 #include "app/settings.h"
 #include "os/atomic_file.h"
 #include "os/reboot.h"
 #include "triforce/card_folder.h"
+#include "triforce/magcard.h"
 #include "test_temp.h"
 
 namespace fs = std::filesystem;
@@ -234,6 +237,163 @@ TEST_CASE("card folder: only cards it can hold are listed") {
     cards.hold(name);
     CHECK(cards.held() == name);
   }
+}
+
+TEST_CASE("card folder: missing dir, gaps, collisions, and huge-account scaling") {
+  const fs::path missing = temp_dir("card_missing") / "does_not_exist";
+  triforce::CardFolder absent(missing.string());
+  CHECK(absent.list().empty());
+  CHECK(absent.unused_name() == "Card 1");
+  CHECK_FALSE(absent.dir_stamp().exists);
+
+  // Create directory and grow incrementally across N = 10, 100, 1000, 5000.
+  const fs::path dir = temp_dir("card_scaling");
+  triforce::CardFolder cards(dir.string());
+  // Non-canonical and subdirectory entries must never confuse unused_name().
+  write(dir / "Card 0.bin", std::string(69, 'a'));
+  write(dir / "Card 01.bin", std::string(69, 'a'));
+  write(dir / "Card 1a.bin", std::string(69, 'a'));
+  write(dir / "Card 999999.bin", std::string(69, 'a'));
+  write(dir / "Card 99999999999999999999.bin", std::string(69, 'a'));
+  fs::create_directory(dir / "Card 2.bin");  // directory, not a regular card file
+
+  CHECK(cards.unused_name() == "Card 1");
+  int created = 0;
+  for (const int target : {10, 100, 1000, 5000}) {
+    for (int i = created + 1; i <= target; ++i) {
+      if (i == 2) fs::remove(dir / "Card 2.bin");  // replace dummy dir with real file
+      write(dir / ("Card " + std::to_string(i) + ".bin"), std::string(69, 'x'));
+    }
+    created = target;
+    const std::string expected = "Card " + std::to_string(target + 1);
+    CHECK(cards.list().size() == static_cast<std::size_t>(target + 5));  // +5 non-canonical .bin files
+    CHECK(cards.unused_name() == expected);
+    CHECK(cards.unused_name() == expected);  // cached repeat
+
+    // Delete a card in the middle -> unused_name() must return that lowest gap.
+    const int gap = target / 2;
+    const fs::path gap_path = dir / ("Card " + std::to_string(gap) + ".bin");
+    fs::remove(gap_path);
+    cards.invalidate();
+    CHECK(cards.unused_name() == "Card " + std::to_string(gap));
+    CHECK(cards.unused_name() == "Card " + std::to_string(gap));
+
+    // Fill the gap back externally -> advances immediately without collision.
+    write(gap_path, std::string(69, 'x'));
+    CHECK(cards.unused_name() == expected);
+  }
+
+  // Fresh instance on the 5,000-card folder agrees.
+  triforce::CardFolder fresh(dir.string());
+  CHECK(fresh.unused_name() == "Card 5001");
+}
+
+namespace {
+
+std::vector<gekko::u8> magcard_poll(triforce::MagCardReader& reader) {
+  const gekko::u8 enq = 0x05;
+  reader.write_rx(std::span<const gekko::u8>(&enq, 1));
+  reader.update();
+  std::vector<gekko::u8> out(reader.tx_count());
+  if (!out.empty()) reader.take_tx(out);
+  return out;
+}
+
+void magcard_send(triforce::MagCardReader& reader, gekko::u8 cmd, const std::vector<gekko::u8>& params = {}) {
+  std::vector<gekko::u8> pkt;
+  pkt.push_back(0x02);
+  pkt.push_back(static_cast<gekko::u8>(params.size() + 6));
+  pkt.push_back(cmd);
+  pkt.push_back(0x30);
+  pkt.push_back(0x30);
+  pkt.push_back(0x30);
+  pkt.insert(pkt.end(), params.begin(), params.end());
+  pkt.push_back(0x03);
+  gekko::u8 x = 0;
+  for (std::size_t i = 1; i < pkt.size(); ++i) x ^= pkt[i];
+  pkt.push_back(x);
+  reader.write_rx(pkt);
+  reader.update();
+  std::vector<gekko::u8> ack(reader.tx_count());
+  if (!ack.empty()) reader.take_tx(ack);
+}
+
+}  // namespace
+
+TEST_CASE("magcard: cached polling, existence transitions, dispense, write and readback") {
+  const fs::path dir = temp_dir("magcard_flow");
+  auto cards = std::make_shared<triforce::CardFolder>(dir.string());
+  cards->hold("Card 1");  // uncreated initially
+  triforce::MagCardReader reader(cards);
+
+  // Repeated ENQ polls while held card does not exist must stay NoCard (position 0x30).
+  for (int i = 0; i < 30; ++i) {
+    const auto resp = magcard_poll(reader);
+    REQUIRE(resp.size() >= 6);
+    CHECK(resp[3] == 0x30);  // R::NoCard
+  }
+  CHECK_FALSE(cards->inserted());
+
+  // Dispense a blank card into held name ("Card 1"), write Track 0, and eject.
+  magcard_send(reader, 0xB0);  // dispense
+  for (int i = 0; i < 4; ++i) magcard_poll(reader);
+  CHECK(cards->held() == "Card 1");
+  CHECK(cards->inserted());
+
+  std::vector<gekko::u8> write_params = {0x30, 0x30, 0x30};  // standard mode, track 0
+  for (std::size_t i = 0; i < triforce::MagCardReader::kTrackSize; ++i)
+    write_params.push_back(static_cast<gekko::u8>('A' + (i % 26)));
+  magcard_send(reader, 0x53, write_params);  // WriteData
+  for (int i = 0; i < 3; ++i) magcard_poll(reader);
+  CHECK(cards->exists("Card 1"));
+
+  magcard_send(reader, 0x80);  // Eject
+  for (int i = 0; i < 8; ++i) magcard_poll(reader);
+  CHECK_FALSE(cards->inserted());
+
+  // Player inserts the now-existing "Card 1" into EntrySlot (0x34) after >500ms.
+  bool saw_entry_slot = false;
+  for (int i = 0; i < 15; ++i) {
+    const auto resp = magcard_poll(reader);
+    if (resp.size() >= 6 && resp[3] == 0x34) {
+      saw_entry_slot = true;
+      break;
+    }
+  }
+  CHECK(saw_entry_slot);
+
+  // Switching held card immediately removes the old card from EntrySlot.
+  cards->hold("Card 2");
+  {
+    const auto resp = magcard_poll(reader);
+    REQUIRE(resp.size() >= 6);
+    CHECK(resp[3] == 0x30);
+  }
+
+  // Switching back to "Card 1" inserts it again; capture and read Track 0 back.
+  cards->hold("Card 1");
+  for (int i = 0; i < 15; ++i) magcard_poll(reader);
+  magcard_send(reader, 0x33, {0x32, 0x30, 0x30});  // ReadData(CardCapture)
+  for (int i = 0; i < 4; ++i) magcard_poll(reader);
+  CHECK(cards->inserted());
+
+  magcard_send(reader, 0x33, {0x30, 0x30, 0x30});  // ReadData(track 0)
+  std::vector<gekko::u8> read_resp;
+  for (int i = 0; i < 3; ++i) {
+    const auto resp = magcard_poll(reader);
+    if (resp.size() > 10) read_resp = resp;
+  }
+  REQUIRE(read_resp.size() == 6 + triforce::MagCardReader::kTrackSize + 2);
+  for (std::size_t i = 0; i < triforce::MagCardReader::kTrackSize; ++i)
+    CHECK(read_resp[6 + i] == static_cast<gekko::u8>('A' + (i % 26)));
+
+  // Eject and dispense again while holding an existing card -> picks "Card 2".
+  magcard_send(reader, 0x80);
+  for (int i = 0; i < 8; ++i) magcard_poll(reader);
+  magcard_send(reader, 0xB0);
+  for (int i = 0; i < 4; ++i) magcard_poll(reader);
+  CHECK(cards->held() == "Card 2");
+  CHECK(cards->inserted());
 }
 
 TEST_CASE("reboot files") {

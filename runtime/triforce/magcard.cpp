@@ -84,6 +84,9 @@ void MagCardReader::write_card_file() {
   if (!os::write_file_atomically(card_path_, data.data(), data.size(), &error)) {
     os::notify_player("Your Mario Card could not be saved (" + error +
                       "). This game's progress is not on the card; check that the user folder can be written to.");
+  } else {
+    cards_->invalidate();
+    cached_hold_version_ = ~std::uint64_t{0};
   }
 }
 
@@ -148,19 +151,38 @@ void MagCardReader::step_person(Duration elapsed) {
   since_person_moved_card_ += elapsed;
   cards_->set_inserted(card_loaded());
   if (card_loaded()) return;
-  const std::string held = cards_->held();
-  const bool have_card = cards_->exists(held);
+
+  const std::uint64_t hold_ver = cards_->hold_version();
+  const std::uint64_t dir_ver = cards_->dir_version();
+  if (hold_ver != cached_hold_version_ || dir_ver != cached_dir_version_) {
+    cached_hold_version_ = cards_->held_snapshot(&cached_held_);
+    cached_dir_version_ = dir_ver;
+    cached_held_path_ = cached_held_.empty() ? std::string() : cards_->path(cached_held_);
+    cached_held_exists_ = !cached_held_.empty() && cards_->exists(cached_held_);
+    exists_check_throttle_ = 0;
+    last_exists_check_ = SteadyClock::now();
+  } else if (!cached_held_.empty() && (card_present() || since_person_moved_card_ > Duration{500})) {
+    if (++exists_check_throttle_ >= 8) {
+      exists_check_throttle_ = 0;
+      const auto now = SteadyClock::now();
+      if (now - last_exists_check_ >= kExistsRecheckInterval) {
+        cached_held_exists_ = cards_->exists(cached_held_);
+        last_exists_check_ = now;
+      }
+    }
+  }
+
   if (!card_present()) {
-    if (since_person_moved_card_ > Duration{500} && have_card) {
-      card_path_ = cards_->path(held);
+    if (since_person_moved_card_ > Duration{500} && cached_held_exists_) {
+      card_path_ = cached_held_path_;
       status_.r = R::EntrySlot;
       since_person_moved_card_ = {};
     }
     return;
   }
   const bool machine_moved_last = since_machine_moved_card_ < since_person_moved_card_;
-  if ((machine_moved_last && since_machine_moved_card_ > Duration{100}) || !have_card ||
-      cards_->path(held) != card_path_) {
+  if ((machine_moved_last && since_machine_moved_card_ > Duration{100}) || !cached_held_exists_ ||
+      cached_held_path_ != card_path_) {
     status_.r = R::NoCard;
     since_person_moved_card_ = {};
   }
@@ -344,6 +366,7 @@ void MagCardReader::dispense_card() {
   std::string name = cards_->held();
   if (name.empty() || cards_->exists(name)) name = cards_->unused_name();
   cards_->hold(name);
+  cached_hold_version_ = ~std::uint64_t{0};
   card_path_ = cards_->path(name);
   for (auto& t : tracks_) t.reset();
   std::fprintf(stderr, "[card] dispensing a new card: %s\n", card_path_.c_str());
