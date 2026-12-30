@@ -27,8 +27,9 @@
 #include "tev_frag_early.h"
 #include "tev_vert.h"
 
-// The same shaders in the Metal Shading Language and as DXBC (see
-// OPENGP_METAL_SHADERS and OPENGP_D3D12_SHADERS), embedded by cmake/embed.cmake.
+// The same shaders in the Metal Shading Language, precompiled Metal libraries,
+// and DXBC (see OPENGP_METAL_SHADERS, OPENGP_HAVE_METALLIB and
+// OPENGP_D3D12_SHADERS), embedded by cmake/embed.cmake.
 #define OPENGP_EMBEDDED_SHADERS(format)                      \
   extern const unsigned char kTevVert##format[];             \
   extern const std::size_t kTevVert##format##_size;          \
@@ -52,13 +53,19 @@ OPENGP_EMBEDDED_SHADERS(Msl)
 #else
 #define OPENGP_MSL(name) nullptr, 0
 #endif
+#ifdef OPENGP_HAVE_METALLIB
+OPENGP_EMBEDDED_SHADERS(Metallib)
+#define OPENGP_METALLIB(name) name##Metallib, name##Metallib_size
+#else
+#define OPENGP_METALLIB(name) nullptr, 0
+#endif
 #ifdef OPENGP_D3D12_SHADERS
 OPENGP_EMBEDDED_SHADERS(Dxbc)
 #define OPENGP_DXBC(name) name##Dxbc, name##Dxbc_size
 #else
 #define OPENGP_DXBC(name) nullptr, 0
 #endif
-#define OPENGP_SHADER(name) ShaderCode{name, sizeof(name), OPENGP_MSL(name), OPENGP_DXBC(name)}
+#define OPENGP_SHADER(name) ShaderCode{name, sizeof(name), OPENGP_MSL(name), OPENGP_METALLIB(name), OPENGP_DXBC(name)}
 
 // Before SDL 3.4 (an installed SDL3 may be older), D3D12 always needed
 // resource binding tier 2; the property is then ignored.
@@ -122,6 +129,9 @@ constexpr Backend kBackends[] = {
 constexpr SDL_GPUShaderFormat kShaderFormats = SDL_GPU_SHADERFORMAT_SPIRV
 #ifdef OPENGP_METAL_SHADERS
                                                | SDL_GPU_SHADERFORMAT_MSL
+#endif
+#ifdef OPENGP_HAVE_METALLIB
+                                               | SDL_GPU_SHADERFORMAT_METALLIB
 #endif
 #ifdef OPENGP_D3D12_SHADERS
                                                | SDL_GPU_SHADERFORMAT_DXBC
@@ -249,6 +259,14 @@ Renderer::~Renderer() {
 
 const char* Renderer::driver() const { return device_ ? SDL_GetGPUDeviceDriver(device_) : "none"; }
 
+bool Renderer::has_precompiled_metallib() {
+#ifdef OPENGP_HAVE_METALLIB
+  return true;
+#else
+  return false;
+#endif
+}
+
 u64 Renderer::live_texture_bytes() const {
   u64 bytes = 0;
   for (const auto& [handle, t] : textures_) {
@@ -263,6 +281,23 @@ u64 Renderer::live_texture_bytes() const {
 
 SDL_GPUShader* Renderer::shader(const ShaderCode& code, bool fragment, u32 samplers, u32 uniforms) {
   SDL_GPUShaderCreateInfo info{};
+  info.stage = fragment ? SDL_GPU_SHADERSTAGE_FRAGMENT : SDL_GPU_SHADERSTAGE_VERTEX;
+  info.num_samplers = samplers;
+  info.num_uniform_buffers = uniforms;
+  if (shader_format_ == SDL_GPU_SHADERFORMAT_METALLIB && code.metallib && code.metallib_size) {
+    info.format = SDL_GPU_SHADERFORMAT_METALLIB;
+    info.code = code.metallib;
+    info.code_size = code.metallib_size;
+    info.entrypoint = "main0";  // SPIRV-Cross's name for main
+    if (SDL_GPUShader* s = SDL_CreateGPUShader(device_, &info)) return s;
+    // Precompiled metallib failed (e.g. OS/driver AIR mismatch); fall back to MSL source.
+    if (code.msl && code.msl_size && (SDL_GetGPUShaderFormats(device_) & SDL_GPU_SHADERFORMAT_MSL)) {
+      std::fprintf(stderr, "[video] metallib shader load failed (%s); falling back to MSL\n", SDL_GetError());
+      shader_format_ = SDL_GPU_SHADERFORMAT_MSL;
+    } else {
+      return nullptr;
+    }
+  }
   info.format = shader_format_;
   if (shader_format_ == SDL_GPU_SHADERFORMAT_MSL) {
     info.code = code.msl;
@@ -277,9 +312,6 @@ SDL_GPUShader* Renderer::shader(const ShaderCode& code, bool fragment, u32 sampl
     info.code_size = code.spirv_size;
     info.entrypoint = "main";
   }
-  info.stage = fragment ? SDL_GPU_SHADERSTAGE_FRAGMENT : SDL_GPU_SHADERSTAGE_VERTEX;
-  info.num_samplers = samplers;
-  info.num_uniform_buffers = uniforms;
   return SDL_CreateGPUShader(device_, &info);
 }
 
@@ -293,6 +325,8 @@ bool Renderer::create_device(SDL_Window* window, bool debug, const char* preferr
   // overrides the name), and the device says which one it takes.
   const char* forced = std::getenv("OPENGP_GPU_DRIVER");
   if (forced && !*forced) forced = nullptr;
+  const char* metal_msl_env = std::getenv("OPENGP_METAL_MSL");
+  const bool force_msl = metal_msl_env && *metal_msl_env && *metal_msl_env != '0';
   std::vector<const Backend*> order;
   for (const Backend& backend : kBackends)
     if (preferred && SDL_strcasecmp(preferred, backend.name) == 0) order.push_back(&backend);
@@ -312,6 +346,8 @@ bool Renderer::create_device(SDL_Window* window, bool debug, const char* preferr
                            (kShaderFormats & SDL_GPU_SHADERFORMAT_SPIRV) != 0);
     SDL_SetBooleanProperty(props, SDL_PROP_GPU_DEVICE_CREATE_SHADERS_MSL_BOOLEAN,
                            (kShaderFormats & SDL_GPU_SHADERFORMAT_MSL) != 0);
+    SDL_SetBooleanProperty(props, SDL_PROP_GPU_DEVICE_CREATE_SHADERS_METALLIB_BOOLEAN,
+                           (kShaderFormats & SDL_GPU_SHADERFORMAT_METALLIB) != 0);
     SDL_SetBooleanProperty(props, SDL_PROP_GPU_DEVICE_CREATE_SHADERS_DXBC_BOOLEAN,
                            (kShaderFormats & SDL_GPU_SHADERFORMAT_DXBC) != 0);
     // The shaders use no storage buffers or textures, so Direct3D 12's
@@ -324,9 +360,10 @@ bool Renderer::create_device(SDL_Window* window, bool debug, const char* preferr
     std::string why = warnings.take();
     if (device_) {
       const SDL_GPUShaderFormat formats = SDL_GetGPUShaderFormats(device_) & kShaderFormats;
-      shader_format_ = formats & SDL_GPU_SHADERFORMAT_SPIRV  ? SDL_GPU_SHADERFORMAT_SPIRV
-                       : formats & SDL_GPU_SHADERFORMAT_DXBC ? SDL_GPU_SHADERFORMAT_DXBC
-                                                             : SDL_GPU_SHADERFORMAT_MSL;
+      shader_format_ = formats & SDL_GPU_SHADERFORMAT_SPIRV                        ? SDL_GPU_SHADERFORMAT_SPIRV
+                       : formats & SDL_GPU_SHADERFORMAT_DXBC                       ? SDL_GPU_SHADERFORMAT_DXBC
+                       : (!force_msl && (formats & SDL_GPU_SHADERFORMAT_METALLIB)) ? SDL_GPU_SHADERFORMAT_METALLIB
+                                                                                   : SDL_GPU_SHADERFORMAT_MSL;
       if (!window || SDL_ClaimWindowForGPUDevice(device_, window)) return true;
       why = std::string("could not use the window: ") + SDL_GetError();
       SDL_DestroyGPUDevice(device_);

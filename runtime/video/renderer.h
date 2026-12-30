@@ -85,12 +85,14 @@ class Overlay {
 };
 
 // A shader as SPIR-V (Vulkan) and, if built with them, the Metal Shading
-// Language and DXBC (Direct3D 12).
+// Language, a precompiled Metal library, and DXBC (Direct3D 12).
 struct ShaderCode {
   const u32* spirv;
   std::size_t spirv_size;
   const unsigned char* msl;
   std::size_t msl_size;
+  const unsigned char* metallib;
+  std::size_t metallib_size;
   const unsigned char* dxbc;
   std::size_t dxbc_size;
 };
@@ -145,6 +147,8 @@ class Renderer {
   void render(const gx::Frame& frame, Image* capture = nullptr, bool present = true);
 
   const char* driver() const;
+  u32 shader_format() const { return shader_format_; }
+  static bool has_precompiled_metallib();
   u32 live_textures() const { return static_cast<u32>(textures_.size()); }
   u32 live_pipelines() const { return static_cast<u32>(tev_pipelines_.size() + clear_pipelines_.size()); }
   u64 live_texture_bytes() const;
@@ -186,7 +190,7 @@ class Renderer {
 
   SDL_Window* window_ = nullptr;
   SDL_GPUDevice* device_ = nullptr;
-  u32 shader_format_ = 0;  // the SDL_GPUShaderFormat the shaders are given in (SPIR-V, MSL or DXBC)
+  u32 shader_format_ = 0;  // the SDL_GPUShaderFormat the shaders are given in (SPIR-V, metallib, MSL or DXBC)
   Overlay* overlay_ = nullptr;
   u32 last_xfb_ = 0;  // texture handle of the last frame presented
   float last_aspect_ = 4.0f / 3.0f;

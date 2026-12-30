@@ -18,6 +18,7 @@
 #include <cstring>
 #include <memory>
 #include <string>
+#include <string_view>
 
 #include "gx/frame.h"
 #include "video/renderer.h"
@@ -142,6 +143,43 @@ u32 expected_depth(u32 x, u32 y) {
 constexpr u32 kPoints[][2] = {{80, 132},  {240, 132}, {80, 396},  {240, 396}, {480, 132},
                               {400, 330}, {560, 330}, {400, 462}, {560, 462}};
 
+class ScopedEnv {
+ public:
+  ScopedEnv(const char* name, const char* value) : name_(name) {
+    if (const char* old = std::getenv(name)) {
+      had_old_ = true;
+      old_ = old;
+    }
+    set(value);
+  }
+  ~ScopedEnv() {
+    if (had_old_) set(old_.c_str());
+    else unset();
+  }
+  ScopedEnv(const ScopedEnv&) = delete;
+  ScopedEnv& operator=(const ScopedEnv&) = delete;
+
+ private:
+  void set(const char* value) {
+#ifdef _WIN32
+    _putenv_s(name_, value);
+#else
+    ::setenv(name_, value, 1);
+#endif
+  }
+  void unset() {
+#ifdef _WIN32
+    _putenv_s(name_, "");
+#else
+    ::unsetenv(name_);
+#endif
+  }
+
+  const char* name_;
+  bool had_old_ = false;
+  std::string old_;
+};
+
 }  // namespace
 
 TEST_CASE("a frame renders the same on every GPU API") {
@@ -237,6 +275,70 @@ TEST_CASE("the preferred GPU API is tried first, and the others after it") {
     std::string error;
     REQUIRE_MESSAGE(renderer.init(nullptr, 1, &error, "opengl"), error);
     CHECK(std::string(renderer.driver()) == default_driver);
+  }
+  SDL_Quit();
+}
+
+TEST_CASE("Metal precompiled metallib matches MSL fallback pixel-for-pixel") {
+  if (!video::Renderer::has_precompiled_metallib()) return;
+  if (!SDL_Init(SDL_INIT_VIDEO)) {
+    MESSAGE("skipped: no video (" << SDL_GetError() << ")");
+    g_skipped = true;
+    return;
+  }
+  {
+    video::Renderer metallib_renderer;
+    std::string error;
+    {
+      ScopedEnv use_metallib("OPENGP_METAL_MSL", "0");
+      if (!metallib_renderer.init(nullptr, 1, &error, "metal")) {
+        if (error.starts_with("could not create a GPU device")) {
+          MESSAGE("skipped: " << error);
+          g_skipped = true;
+        } else {
+          FAIL(error);
+        }
+      }
+    }
+    if (std::string_view(metallib_renderer.driver()) == "metal") {
+      REQUIRE(metallib_renderer.shader_format() == SDL_GPU_SHADERFORMAT_METALLIB);
+
+      video::Renderer msl_renderer;
+      {
+        ScopedEnv force_msl("OPENGP_METAL_MSL", "1");
+        REQUIRE_MESSAGE(msl_renderer.init(nullptr, 1, &error, "metal"), error);
+      }
+      REQUIRE(std::string_view(msl_renderer.driver()) == "metal");
+      REQUIRE(msl_renderer.shader_format() == SDL_GPU_SHADERFORMAT_MSL);
+
+      for (u32 scale : {1u, 2u}) {
+        CAPTURE(scale);
+        metallib_renderer.set_scale(scale);
+        msl_renderer.set_scale(scale);
+
+        auto mlib_color = std::make_shared<gx::EfbReadback>(false, true);
+        auto mlib_depth = std::make_shared<gx::EfbReadback>(true, true);
+        const auto mlib_frame = make_frame(mlib_color, mlib_depth);
+        video::Image mlib_image;
+        metallib_renderer.render(*mlib_frame, &mlib_image, false);
+
+        auto msl_color = std::make_shared<gx::EfbReadback>(false, true);
+        auto msl_depth = std::make_shared<gx::EfbReadback>(true, true);
+        const auto msl_frame = make_frame(msl_color, msl_depth);
+        video::Image msl_image;
+        msl_renderer.render(*msl_frame, &msl_image, false);
+
+        REQUIRE(mlib_color->ready());
+        REQUIRE(msl_color->ready());
+        REQUIRE(mlib_depth->ready());
+        REQUIRE(msl_depth->ready());
+        CHECK(mlib_color->pixels == msl_color->pixels);
+        CHECK(mlib_depth->pixels == msl_depth->pixels);
+        CHECK(mlib_image.width == msl_image.width);
+        CHECK(mlib_image.height == msl_image.height);
+        CHECK(mlib_image.rgba == msl_image.rgba);
+      }
+    }
   }
   SDL_Quit();
 }
