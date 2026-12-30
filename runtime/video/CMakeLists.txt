@@ -30,7 +30,10 @@ endif()
 # The shaders are also converted from SPIR-V with SPIRV-Cross, for SDL's other
 # backends, using the resource bindings each one expects:
 #  - Metal (macOS): the Metal Shading Language, with textures, samplers and
-#    buffers numbered by their binding.
+#    buffers numbered by their binding. When Apple's Metal compiler tools
+#    (metal and metallib via xcrun) are available at build time, the MSL is
+#    also precompiled into binary .metallib libraries so cold launches skip
+#    runtime MSL compilation, keeping MSL source as an automatic fallback.
 #  - Direct3D 12 (Windows, for PCs without a Vulkan driver): HLSL, compiled to
 #    DXBC (shader model 5.1) by compile_dxbc.cpp with the shader compiler that
 #    comes with Windows (d3dcompiler_47.dll), so this needs a Windows build
@@ -39,6 +42,49 @@ endif()
 #    uniform buffers b in spaces 1 and 3) and registers are the bindings,
 #    which is how SPIRV-Cross numbers them.
 option(OPENGP_METAL_SHADERS "Also build the shaders as Metal Shading Language (SDL's Metal backend)" ${APPLE})
+option(OPENGP_METAL_PRECOMPILE "Precompile Metal shaders to .metallib at build time (macOS; falls back to MSL if unavailable)" ${APPLE})
+set(OPENGP_HAVE_METALLIB OFF)
+if(OPENGP_METAL_SHADERS AND APPLE AND OPENGP_METAL_PRECOMPILE)
+  if(CMAKE_OSX_DEPLOYMENT_TARGET)
+    set(metal_min_version "${CMAKE_OSX_DEPLOYMENT_TARGET}")
+  else()
+    set(metal_min_version "13.0")
+  endif()
+  find_program(OPENGP_XCRUN NAMES xcrun)
+  if(OPENGP_XCRUN)
+    execute_process(
+      COMMAND ${OPENGP_XCRUN} -sdk macosx -f metal
+      OUTPUT_VARIABLE _metal_compiler
+      ERROR_QUIET
+      OUTPUT_STRIP_TRAILING_WHITESPACE
+      RESULT_VARIABLE _metal_find_rc)
+    execute_process(
+      COMMAND ${OPENGP_XCRUN} -sdk macosx -f metallib
+      OUTPUT_VARIABLE _metallib_tool
+      ERROR_QUIET
+      OUTPUT_STRIP_TRAILING_WHITESPACE
+      RESULT_VARIABLE _metallib_find_rc)
+    # Also run `metal --version`: newer Xcode versions can resolve a shim path
+    # from `-f metal` even when the separate Metal Toolchain is not installed.
+    if(_metal_find_rc EQUAL 0 AND _metallib_find_rc EQUAL 0
+       AND EXISTS "${_metal_compiler}" AND EXISTS "${_metallib_tool}")
+      execute_process(
+        COMMAND ${OPENGP_XCRUN} -sdk macosx metal --version
+        OUTPUT_QUIET ERROR_QUIET
+        RESULT_VARIABLE _metal_run_rc)
+      if(_metal_run_rc EQUAL 0)
+        set(OPENGP_HAVE_METALLIB ON)
+        message(STATUS "Precompiling Metal shaders to .metallib (macOS >= ${metal_min_version})")
+      else()
+        message(STATUS "Metal shader compiler found but not runnable; falling back to runtime MSL compilation")
+      endif()
+    else()
+      message(STATUS "Metal shader compiler (metal/metallib) not found via xcrun; falling back to runtime MSL compilation")
+    endif()
+  else()
+    message(STATUS "xcrun not found; falling back to runtime MSL compilation")
+  endif()
+endif()
 set(d3d12_shaders_default OFF)
 if(WIN32 AND (NOT CMAKE_CROSSCOMPILING OR CMAKE_CROSSCOMPILING_EMULATOR))
   set(d3d12_shaders_default ON)
@@ -67,8 +113,10 @@ endif()
 #
 # SPIR-V in <header name>.h as `<array name>`; with OPENGP_METAL_SHADERS also
 # MSL in <header name>_msl.cpp as `<array name>Msl` (and `<array name>Msl_size`),
-# and with OPENGP_D3D12_SHADERS DXBC in <header name>_dxbc.cpp as
-# `<array name>Dxbc` (and `<array name>Dxbc_size`).
+# and when OPENGP_HAVE_METALLIB is set also precompiled Metal libraries in
+# <header name>_metallib.cpp as `<array name>Metallib` (and
+# `<array name>Metallib_size`); with OPENGP_D3D12_SHADERS DXBC in
+# <header name>_dxbc.cpp as `<array name>Dxbc` (and `<array name>Dxbc_size`).
 set(shader_out ${CMAKE_CURRENT_BINARY_DIR}/shaders)
 set(shader_headers)
 set(shader_sources)
@@ -99,7 +147,7 @@ function(opengp_shader source name array)
     set(msl ${shader_out}/${name}.metal)
     set(cpp ${shader_out}/${name}_msl.cpp)
     add_custom_command(
-      OUTPUT ${cpp}
+      OUTPUT ${msl} ${cpp}
       COMMAND $<TARGET_FILE:spirv-cross> ${spv} --msl --msl-version 20100 --msl-decoration-binding
               --output ${msl}
       COMMAND ${CMAKE_COMMAND} -DINPUT=${msl} -DOUTPUT=${cpp} -DNAME=${array}Msl
@@ -108,6 +156,24 @@ function(opengp_shader source name array)
       COMMENT "Converting shader ${name} to Metal"
       VERBATIM)
     list(APPEND sources ${cpp})
+    if(OPENGP_HAVE_METALLIB)
+      set(air ${shader_out}/${name}.air)
+      set(metallib ${shader_out}/${name}.metallib)
+      set(metallib_cpp ${shader_out}/${name}_metallib.cpp)
+      add_custom_command(
+        OUTPUT ${metallib_cpp}
+        BYPRODUCTS ${air} ${metallib}
+        COMMAND ${OPENGP_XCRUN} -sdk macosx metal -O2 -std=macos-metal2.1
+                -mmacosx-version-min=${metal_min_version} -Wno-unused-const-variable
+                -c ${msl} -o ${air}
+        COMMAND ${OPENGP_XCRUN} -sdk macosx metallib ${air} -o ${metallib}
+        COMMAND ${CMAKE_COMMAND} -DINPUT=${metallib} -DOUTPUT=${metallib_cpp} -DNAME=${array}Metallib
+                -P ${PROJECT_SOURCE_DIR}/cmake/embed.cmake
+        DEPENDS ${msl} ${PROJECT_SOURCE_DIR}/cmake/embed.cmake
+        COMMENT "Precompiling shader ${name} to Metal library"
+        VERBATIM)
+      list(APPEND sources ${metallib_cpp})
+    endif()
   endif()
   if(OPENGP_D3D12_SHADERS)
     if(source MATCHES "\\.vert$")
@@ -145,6 +211,9 @@ add_library(opengp_video STATIC renderer.cpp png.cpp ${shader_headers} ${shader_
 target_include_directories(opengp_video PRIVATE ${shader_out})
 if(OPENGP_METAL_SHADERS)
   target_compile_definitions(opengp_video PRIVATE OPENGP_METAL_SHADERS)
+endif()
+if(OPENGP_HAVE_METALLIB)
+  target_compile_definitions(opengp_video PRIVATE OPENGP_HAVE_METALLIB)
 endif()
 if(OPENGP_D3D12_SHADERS)
   target_compile_definitions(opengp_video PRIVATE OPENGP_D3D12_SHADERS)
