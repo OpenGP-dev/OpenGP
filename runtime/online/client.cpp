@@ -498,10 +498,11 @@ void Client::do_send() {
     for (const std::string& pw : batch)
       requests.push_back(make_request("POST", path, "{\"password\":" + json::quote(pw) + ",\"source\":\"opengp\"}", token));
     const std::vector<http::Response> responses = http::send_batch(requests, &cancel_);
-    for (std::size_t i = 0; i < responses.size(); ++i) {
+    const std::size_t count = std::min(responses.size(), batch.size());
+    for (std::size_t i = 0; i < count; ++i) {
       if (!process_response(batch[i], token, responses[i])) return;
     }
-    if (responses.size() < batch.size()) return;
+    if (count < batch.size()) return;
     maybe_checkpoint();
   }
 }
@@ -572,6 +573,8 @@ Client::Snapshot Client::snapshot_locked() const {
 void Client::persist(const Snapshot& snap) {
   std::lock_guard save_lock(save_mutex_);
   if (snap.revision <= saved_revision_.load(std::memory_order_relaxed)) return;
+  if (snap.revision < attempted_revision_) return;
+  attempted_revision_ = snap.revision;
 
   std::string text;
   text.reserve(256 + snap.pending.size() * 32);

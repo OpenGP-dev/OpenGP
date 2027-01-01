@@ -139,6 +139,7 @@ class Client {
   std::chrono::steady_clock::time_point retry_at_{};  // when to try unsent passwords again (if any)
 
   std::mutex save_mutex_;
+  std::uint64_t attempted_revision_ = 0;  // guarded by save_mutex_: never write an older snapshot after a newer attempt
   std::atomic<std::uint64_t> saved_revision_{0};
   std::thread thread_;
 };

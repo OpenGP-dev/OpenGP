@@ -208,7 +208,7 @@ u16 MediaBoard::mb16_at(u32 byte_offset) const {
 
 const MediaBoard::Range* MediaBoard::find_range(u32 offset) const {
   for (const Range& r : ranges_) {
-    if (offset >= r.start && offset < r.start + r.size) return &r;
+    if (offset >= r.start && offset - r.start < r.size) return &r;
   }
   return nullptr;
 }
@@ -318,7 +318,8 @@ bool MediaBoard::read(u32 offset, u32 address, u32 length) {
 
   if (const Range* r = find_range(offset)) {
     // The 128-byte read after GetNetworkConfig returns the network configuration.
-    if (netconfig_read_pending_ && r->kind != RangeKind::NetworkBuffer && length == 0x80) {
+    if (netconfig_read_pending_ && (r->kind == RangeKind::NetworkCommand || r->kind == RangeKind::Media) &&
+        length == 0x80) {
       netconfig_read_pending_ = false;
       u8 config[0x80];
       netcfg_.read(0, config, sizeof(config));
@@ -378,12 +379,14 @@ void MediaBoard::write(u32 offset, u32 address, u32 length) {
   if (offset == DIMM_COMMAND_EXECUTE1 && length == 0x20 && src[0] == 1) return execute1();
 
   if (const Range* r = find_range(offset)) {
-    // SET IP ADDRESS: the 128-byte network configuration arrives in the network
-    // command buffer before its command. Socket payload buffers (NETWORK_BUFFER*)
-    // carry arbitrary 128-byte packets and must never flush to trinetcfg.bin.
-    if (r->kind == RangeKind::NetworkCommand && length == 0x80 && src[0] != 0) netcfg_.write(0, src, length);
     const u32 rel = offset - r->start;
     const std::size_t avail = r->buffer_size - rel;
+    // SET IP ADDRESS: the 128-byte network configuration arrives in the command
+    // buffer before its command. Socket payload buffers (NETWORK_BUFFER*) and
+    // ALL.Net ranges carry arbitrary data and must never flush to trinetcfg.bin.
+    if ((r->kind == RangeKind::NetworkCommand || r->kind == RangeKind::Media) && length == 0x80 && length <= avail &&
+        src[0] != 0)
+      netcfg_.write(0, src, length);
     if (length <= avail) std::memcpy(r->buffer + rel, src, length);
     return;
   }

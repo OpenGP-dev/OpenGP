@@ -1318,6 +1318,7 @@ u32 Network::select(u32 count, u32 read_set, u32 write_set, u32 except_set, u32 
         if (stopping_.load(std::memory_order_acquire)) break;
         const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - Clock::now()).count();
         const int step = static_cast<int>(std::clamp<long long>(left, 0, 20));
+        for (std::size_t i = 0; i < polled_count; ++i) polled[i].revents = 0;
         poll_res = host_poll(polled.data(), polled_count, step);
         if (poll_res != 0 || left <= 0) break;
       }

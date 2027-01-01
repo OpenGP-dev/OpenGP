@@ -93,7 +93,7 @@ class Stream : public Transport {
       u8 buf[4096];
       const long n = receive(buf, sizeof(buf), left > 0 ? static_cast<int>(left) : 0);
       if (n < 0) connected_ = false;
-      else if (n == 0 && left <= 0) return std::nullopt;
+      else if (n == 0 && (left <= 0 || clock::now() >= deadline)) return std::nullopt;
       else if (n > 0) in_.insert(in_.end(), buf, buf + n);
     }
   }
@@ -132,7 +132,9 @@ class Pipe : public Stream {
   explicit Pipe(HANDLE handle)
       : handle_(handle),
         io_event_(CreateEventW(nullptr, TRUE, FALSE, nullptr)),
-        cancel_event_(CreateEventW(nullptr, TRUE, FALSE, nullptr)) {}
+        cancel_event_(CreateEventW(nullptr, TRUE, FALSE, nullptr)) {
+    if (!io_event_ || !cancel_event_) connected_ = false;
+  }
   ~Pipe() override {
     CloseHandle(handle_);
     if (io_event_) CloseHandle(io_event_);
@@ -167,7 +169,7 @@ class Pipe : public Stream {
           return false;
         }
       }
-      if (!GetOverlappedResult(handle_, &ov, &written, FALSE) || written == 0) return false;
+      if (!GetOverlappedResult(handle_, &ov, &written, TRUE) || written == 0) return false;
       data += written, size -= written;
     }
     return true;
@@ -196,7 +198,7 @@ class Pipe : public Stream {
             return -1;
           }
         }
-        if (!GetOverlappedResult(handle_, &ov, &got, FALSE)) return -1;
+        if (!GetOverlappedResult(handle_, &ov, &got, TRUE)) return -1;
         return static_cast<long>(got);
       }
       const auto left =
@@ -346,12 +348,12 @@ std::unique_ptr<Transport> connect_local() {
         ::setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &on, sizeof(on));
 #endif
         int r = ::connect(fd, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr));
-        if (r != 0 && (errno == EINPROGRESS || errno == EAGAIN)) {
+        if (r != 0 && (errno == EINPROGRESS || errno == EAGAIN || errno == EINTR)) {
           pollfd p{fd, POLLOUT, 0};
           int pr;
           do pr = ::poll(&p, 1, 100);
           while (pr < 0 && errno == EINTR);
-          if (pr > 0) {
+          if (pr > 0 && !(p.revents & (POLLERR | POLLHUP | POLLNVAL))) {
             int so_err = 0;
             socklen_t slen = sizeof(so_err);
             if (::getsockopt(fd, SOL_SOCKET, SO_ERROR, &so_err, &slen) == 0 && so_err == 0) r = 0;

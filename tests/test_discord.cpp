@@ -37,7 +37,7 @@ namespace {
 struct FakeDiscord {
   std::mutex mutex;
   std::vector<Message> received;
-  int connections = 0;
+  std::atomic<int> connections{0};
   bool accept = true;   // false: closes the handshake, as for an unknown application
   bool hang_up = false;  // closes the current connection
 

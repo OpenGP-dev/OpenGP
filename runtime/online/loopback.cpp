@@ -60,7 +60,7 @@ void close_socket(Socket s) { ::close(s); }
 void configure_socket(Socket s) {
   fcntl(s, F_SETFL, fcntl(s, F_GETFL, 0) | O_NONBLOCK);
   fcntl(s, F_SETFD, FD_CLOEXEC);
-#if defined(__APPLE__)
+#if defined(SO_NOSIGPIPE)
   const int on = 1;
   ::setsockopt(s, SOL_SOCKET, SO_NOSIGPIPE, &on, sizeof(on));
 #endif
@@ -84,7 +84,7 @@ void send_all(Socket s, const std::string& data, const std::function<bool()>& st
   const auto until = Clock::now() + std::chrono::milliseconds(500);
   std::size_t sent = 0;
   while (sent < data.size()) {
-    if (stop()) return;
+    if (stop && stop()) return;
     const auto n = ::send(s, data.data() + sent, static_cast<int>(data.size() - sent), kSendFlags);
     if (n > 0) {
       sent += static_cast<std::size_t>(n);
@@ -228,14 +228,17 @@ std::optional<std::map<std::string, std::string>> Listener::wait(const std::stri
     Clock::time_point until;
   };
   std::vector<Pending> pending;
+  std::vector<PollFd> fds;
+  fds.reserve(1 + kMaxPending);
   auto close_all = [&] {
     for (Pending& p : pending) close_socket(p.s);
     pending.clear();
   };
+  auto stopped = [&] { return stop && stop(); };
 
   for (;;) {
     const auto now = Clock::now();
-    if (stop() || now >= deadline) {
+    if (stopped() || now >= deadline) {
       close_all();
       return std::nullopt;
     }
@@ -255,8 +258,7 @@ std::optional<std::map<std::string, std::string>> Listener::wait(const std::stri
     // Poll the listener and every accepted connection together in short steps
     // so stop() cancels promptly and a silent speculative socket never blocks
     // a real callback on another connection.
-    std::vector<PollFd> fds;
-    fds.reserve(1 + pending.size());
+    fds.clear();
     if (pending.size() < kMaxPending) {
       PollFd lp{};
       lp.fd = listener;
@@ -279,18 +281,29 @@ std::optional<std::map<std::string, std::string>> Listener::wait(const std::stri
     const int ready = poll_sockets(fds.data(), fds.size(), step_ms);
     if (ready <= 0) continue;
 
-    if (pending_start == 1 && (fds[0].revents & kPollRead)) {
-      while (pending.size() < kMaxPending) {
-        const Socket s = ::accept(listener, nullptr, nullptr);
-        if (s == kNoSocket) break;
-        configure_socket(s);
-        pending.push_back({s, {}, std::min(Clock::now() + std::chrono::seconds(2), deadline)});
+    if (pending_start == 1) {
+      if (fds[0].revents & (POLLERR | POLLNVAL)) {
+        close_all();
+        return std::nullopt;
+      }
+      if (fds[0].revents & kPollRead) {
+        while (pending.size() < kMaxPending) {
+          const Socket s = ::accept(listener, nullptr, nullptr);
+          if (s == kNoSocket) {
+#ifndef _WIN32
+            if (errno == EINTR) continue;
+#endif
+            break;
+          }
+          configure_socket(s);
+          pending.push_back({s, {}, std::min(Clock::now() + std::chrono::seconds(2), deadline)});
+        }
       }
     }
 
     for (std::size_t i = 0; i + pending_start < fds.size();) {
       const short revents = fds[pending_start + i].revents;
-      if (!(revents & (kPollRead | POLLHUP | POLLERR))) {
+      if (!(revents & (kPollRead | POLLHUP | POLLERR | POLLNVAL))) {
         ++i;
         continue;
       }

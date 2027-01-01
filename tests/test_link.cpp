@@ -407,14 +407,14 @@ TEST_CASE("MediaBoard 128-byte NETWORK_BUFFER writes do not touch trinetcfg.bin,
   u8* src = hw.ram(0x80001000, 0x100);
   u8* dst = hw.ram(0x80002000, 0x100);
 
-  // 128-byte payload write to NETWORK_BUFFER_ADDRESS3 (0x89100000) with non-zero first byte.
+  // 128-byte payload writes to ALL FIVE NETWORK_BUFFER ranges and ALLNET ranges
+  // must NOT touch trinetcfg.bin, while reading NETWORK_BUFFER returns the payload.
   for (u32 i = 0; i < 0x80; ++i) src[i] = static_cast<u8>(0x50 + (i & 0x3F));
-  {
-    std::array<u32, 3> cmd = {0x000000AAu, 0x89100000u >> 2, 0x80u};  // DI_WRITE
+  for (const u32 buf_addr : {0x1FA00000u, 0x1FD00000u, 0x89100000u, 0x89180000u, 0x1FB00000u, 0x1EFF8000u, 0x89010000u}) {
+    std::array<u32, 3> cmd = {0x000000AAu, buf_addr >> 2, 0x80u};  // DI_WRITE
     u32 imm = 0;
     CHECK(mb.execute(cmd, imm, 0x80001000u, 0x80u));
   }
-  // trinetcfg.bin must remain untouched (0 bytes), while reading NETWORK_BUFFER returns the payload.
   const auto cfg_path = dir / "trinetcfg.bin";
   CHECK(std::filesystem::file_size(cfg_path) == 0);
   {
@@ -425,18 +425,21 @@ TEST_CASE("MediaBoard 128-byte NETWORK_BUFFER writes do not touch trinetcfg.bin,
     CHECK(std::memcmp(dst, src, 0x80) == 0);
   }
 
-  // Actual 128-byte netcfg write to NETWORK_COMMAND_ADDRESS2 (0x89040200) MUST persist to trinetcfg.bin.
-  for (u32 i = 0; i < 0x80; ++i) src[i] = static_cast<u8>(0x02 + (i & 0x1F));
-  {
-    std::array<u32, 3> cmd = {0x000000AAu, 0x89040200u >> 2, 0x80u};  // DI_WRITE
+  // Legitimate 128-byte netcfg writes (offset 0, NETWORK_COMMAND_ADDRESS1, and
+  // NETWORK_COMMAND_ADDRESS2) MUST all persist to trinetcfg.bin.
+  u8 tag = 1;
+  for (const u32 cfg_addr : {0x00000000u, 0x1F800200u, 0x89040200u}) {
+    for (u32 i = 0; i < 0x80; ++i) src[i] = static_cast<u8>(tag + (i & 0x1F));
+    std::array<u32, 3> cmd = {0x000000AAu, cfg_addr >> 2, 0x80u};  // DI_WRITE
     u32 imm = 0;
     CHECK(mb.execute(cmd, imm, 0x80001000u, 0x80u));
+    CHECK(std::filesystem::file_size(cfg_path) == 0x80);
+    std::ifstream f(cfg_path, std::ios::binary);
+    u8 on_disk[0x80]{};
+    f.read(reinterpret_cast<char*>(on_disk), sizeof(on_disk));
+    CHECK(std::memcmp(on_disk, src, 0x80) == 0);
+    ++tag;
   }
-  CHECK(std::filesystem::file_size(cfg_path) == 0x80);
-  std::ifstream f(cfg_path, std::ios::binary);
-  u8 on_disk[0x80]{};
-  f.read(reinterpret_cast<char*>(on_disk), sizeof(on_disk));
-  CHECK(std::memcmp(on_disk, src, 0x80) == 0);
 }
 
 TEST_CASE("slow-peer stream backpressure preserves exact byte order across Socket::queued") {
