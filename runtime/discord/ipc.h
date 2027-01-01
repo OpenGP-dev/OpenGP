@@ -42,6 +42,8 @@ class Transport {
   virtual void write(const Message& message) = 0;
   // The next message, if one arrives within `timeout_ms`.
   virtual std::optional<Message> read(int timeout_ms) = 0;
+  // Interrupts any blocked read or write (from another thread, e.g. shutdown).
+  virtual void cancel() {}
 };
 
 // Connects to the Discord app running on this machine; null if none is.

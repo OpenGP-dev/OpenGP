@@ -2,6 +2,7 @@
 
 #include "discord/presence.h"
 
+#include <algorithm>
 #include <chrono>
 #include <cstdio>
 
@@ -105,7 +106,11 @@ Presence::Presence(std::string application_id, Options options)
 Presence::~Presence() {
   {
     std::lock_guard lock(mutex_);
-    stop_ = true;
+    stop_.store(true, std::memory_order_release);
+  }
+  {
+    std::lock_guard lock(transport_mutex_);
+    if (active_transport_) active_transport_->cancel();
   }
   wake_.notify_all();
   thread_.join();
@@ -121,11 +126,16 @@ void Presence::set(std::optional<Activity> activity) {
 }
 
 bool Presence::handshake(Transport& t) {
+  if (stop_.load(std::memory_order_acquire)) return false;
   t.write({Opcode::Handshake, handshake_json(id_)});
   // Discord answers with a READY event, or closes with the reason.
   const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
-  while (t.connected() && std::chrono::steady_clock::now() < deadline) {
-    const auto message = t.read(100);
+  while (t.connected() && !stop_.load(std::memory_order_acquire)) {
+    const auto now = std::chrono::steady_clock::now();
+    if (now >= deadline) break;
+    const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count();
+    const int step = static_cast<int>(std::clamp<long long>(left, 1, 5));
+    const auto message = t.read(step);
     if (!message) continue;
     if (message->op == Opcode::Close) {
       if (options_.log) std::fprintf(stderr, "[discord] %s\n", error_message(message->json).c_str());
@@ -144,6 +154,15 @@ void Presence::run() {
   const auto retry = std::chrono::milliseconds(options_.retry_ms);
   const auto interval = std::chrono::milliseconds(options_.min_interval_ms);
   std::unique_ptr<Transport> t;
+  auto set_active = [&](Transport* p) {
+    std::lock_guard lock(transport_mutex_);
+    active_transport_ = p;
+    if (p && stop_.load(std::memory_order_acquire)) p->cancel();
+  };
+  auto drop_transport = [&] {
+    set_active(nullptr);
+    t.reset();
+  };
   auto next_attempt = clock::now();
   clock::time_point last_send{};
   std::optional<std::optional<Activity>> shown;  // what Discord shows, once set
@@ -151,27 +170,30 @@ void Presence::run() {
   std::string last_error;
 
   std::unique_lock lock(mutex_);
-  while (!stop_) {
+  while (!stop_.load(std::memory_order_acquire)) {
     const std::optional<Activity> wanted = wanted_;
     lock.unlock();
     auto now = clock::now();
     if (!t && now >= next_attempt) {
       next_attempt = now + retry;
       t = options_.connect();
-      if (t && !handshake(*t)) t.reset();
+      if (t) {
+        set_active(t.get());
+        if (stop_.load(std::memory_order_acquire) || !handshake(*t)) drop_transport();
+      }
       shown.reset();
       now = clock::now();
     }
     auto wait = std::chrono::duration_cast<clock::duration>(std::chrono::milliseconds(500));
-    if (t) {
+    if (t && !stop_.load(std::memory_order_acquire)) {
       // Discord's answers (an error, say), pings, or its closing.
-      while (t->connected()) {
+      while (t->connected() && !stop_.load(std::memory_order_acquire)) {
         const auto message = t->read(0);
         if (!message) break;
         if (message->op == Opcode::Ping) {
           t->write({Opcode::Pong, message->json});
         } else if (message->op == Opcode::Close) {
-          t.reset();
+          drop_transport();
           break;
         } else if (message->json.find("\"evt\":\"ERROR\"") != std::string::npos) {
           const std::string error = error_message(message->json);
@@ -180,7 +202,7 @@ void Presence::run() {
         }
       }
       const bool changed = shown ? *shown != wanted : wanted.has_value();
-      if (t && t->connected() && changed) {
+      if (t && t->connected() && changed && !stop_.load(std::memory_order_acquire)) {
         if (now - last_send >= interval) {
           t->write({Opcode::Frame, set_activity_json(wanted, process_id(), std::to_string(++nonce))});
           shown = wanted;
@@ -189,17 +211,19 @@ void Presence::run() {
           wait = std::min(wait, interval - (now - last_send));
         }
       }
-      if (t && !t->connected()) t.reset();
-      if (!t) {
+      if (t && !t->connected()) drop_transport();
+      if (!t && !stop_.load(std::memory_order_acquire)) {
         if (options_.log) std::fprintf(stderr, "[discord] disconnected\n");
         next_attempt = now + retry;
       }
     }
-    connected_ = t != nullptr;
+    connected_ = t != nullptr && !stop_.load(std::memory_order_acquire);
     if (!t) wait = std::min(wait, std::max<clock::duration>(next_attempt - now, clock::duration::zero()));
     lock.lock();
-    wake_.wait_for(lock, wait, [&] { return stop_ || wanted_ != wanted; });
+    wake_.wait_for(lock, wait, [&] { return stop_.load(std::memory_order_acquire) || wanted_ != wanted; });
   }
+  lock.unlock();
+  drop_transport();
 }
 
 }  // namespace discord

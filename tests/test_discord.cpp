@@ -7,10 +7,21 @@
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <doctest.h>
 
+#include <atomic>
 #include <chrono>
+#include <cstdlib>
+#include <cstring>
 #include <deque>
+#include <filesystem>
 #include <mutex>
 #include <thread>
+
+#ifndef _WIN32
+#include <poll.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <unistd.h>
+#endif
 
 #include "app/rich_presence.h"
 #include "discord/ipc.h"
@@ -26,7 +37,7 @@ namespace {
 struct FakeDiscord {
   std::mutex mutex;
   std::vector<Message> received;
-  int connections = 0;
+  std::atomic<int> connections{0};
   bool accept = true;   // false: closes the handshake, as for an unknown application
   bool hang_up = false;  // closes the current connection
 
@@ -302,3 +313,207 @@ TEST_CASE("rich presence: what the games' status shows") {
   tt.finished = true;
   CHECK(app::describe(tt, "", 100, 200).state == "Luigi · Finished");
 }
+
+TEST_CASE("discord: shutdown does not hang when handshake stalls") {
+  class SilentTransport : public discord::Transport {
+   public:
+    explicit SilentTransport(std::atomic<bool>& got_handshake) : got_handshake_(got_handshake) {}
+    bool connected() const override { return !cancelled_.load(); }
+    void write(const Message& m) override {
+      if (m.op == Opcode::Handshake) got_handshake_.store(true);
+    }
+    std::optional<Message> read(int timeout_ms) override {
+      std::this_thread::sleep_for(std::chrono::milliseconds(std::min(timeout_ms, 50)));
+      return std::nullopt;
+    }
+    void cancel() override { cancelled_.store(true); }
+
+   private:
+    std::atomic<bool>& got_handshake_;
+    std::atomic<bool> cancelled_{false};
+  };
+
+  std::atomic<bool> got_handshake{false};
+  discord::Presence::Options opt;
+  opt.connect = [&]() -> std::unique_ptr<discord::Transport> { return std::make_unique<SilentTransport>(got_handshake); };
+  opt.retry_ms = 50;
+  opt.log = false;
+  auto p = std::make_unique<discord::Presence>("123", opt);
+  REQUIRE(eventually([&] { return got_handshake.load(); }));
+  const auto t0 = std::chrono::steady_clock::now();
+  p.reset();
+  // Previously blocked for ~3000 ms until handshake deadline expired.
+  CHECK(std::chrono::steady_clock::now() - t0 < std::chrono::milliseconds(300));
+}
+
+#ifndef _WIN32
+namespace {
+
+struct EnvGuard {
+  std::string xdg, tmpdir, tmp, temp;
+  bool had_xdg = false, had_tmpdir = false, had_tmp = false, had_temp = false;
+  EnvGuard() {
+    auto save = [](const char* k, std::string& out, bool& had) {
+      if (const char* v = std::getenv(k)) out = v, had = true;
+    };
+    save("XDG_RUNTIME_DIR", xdg, had_xdg);
+    save("TMPDIR", tmpdir, had_tmpdir);
+    save("TMP", tmp, had_tmp);
+    save("TEMP", temp, had_temp);
+  }
+  ~EnvGuard() {
+    auto restore = [](const char* k, const std::string& v, bool had) {
+      if (had) setenv(k, v.c_str(), 1);
+      else unsetenv(k);
+    };
+    restore("XDG_RUNTIME_DIR", xdg, had_xdg);
+    restore("TMPDIR", tmpdir, had_tmpdir);
+    restore("TMP", tmp, had_tmp);
+    restore("TEMP", temp, had_temp);
+  }
+};
+
+struct UnixServer {
+  std::string dir;
+  std::string path;
+  int fd = -1;
+
+  explicit UnixServer(const std::string& tag) {
+    dir = "/tmp/ogp_dc_" + std::to_string(::getpid()) + "_" + tag;
+    std::filesystem::remove_all(dir);
+    std::filesystem::create_directories(dir);
+    path = dir + "/discord-ipc-0";
+    fd = ::socket(AF_UNIX, SOCK_STREAM, 0);
+    REQUIRE(fd >= 0);
+    sockaddr_un addr{};
+    addr.sun_family = AF_UNIX;
+    REQUIRE(path.size() < sizeof(addr.sun_path));
+    std::memcpy(addr.sun_path, path.c_str(), path.size() + 1);
+    REQUIRE(::bind(fd, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) == 0);
+    REQUIRE(::listen(fd, 4) == 0);
+  }
+  ~UnixServer() {
+    if (fd >= 0) ::close(fd);
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+  }
+};
+
+}  // namespace
+
+TEST_CASE("discord: Unix IPC shutdown is prompt under hanging handshake and frozen full buffer") {
+  EnvGuard env;
+  unsetenv("TMP");
+  unsetenv("TEMP");
+
+  // 1. Hanging handshake over real Unix socket.
+  {
+    UnixServer srv("hang_hs");
+    setenv("XDG_RUNTIME_DIR", srv.dir.c_str(), 1);
+    setenv("TMPDIR", srv.dir.c_str(), 1);
+    std::atomic<bool> accepted{false}, stop{false};
+    std::thread server([&] {
+      while (!stop) {
+        pollfd p{srv.fd, POLLIN, 0};
+        if (::poll(&p, 1, 10) <= 0) continue;
+        int c = ::accept(srv.fd, nullptr, nullptr);
+        if (c < 0) continue;
+        accepted.store(true);
+        while (!stop) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        ::close(c);
+      }
+    });
+    discord::Presence::Options opt;
+    opt.log = false;
+    auto p = std::make_unique<discord::Presence>("123", opt);
+    REQUIRE(eventually([&] { return accepted.load(); }));
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    const auto t0 = std::chrono::steady_clock::now();
+    p.reset();
+    CHECK(std::chrono::steady_clock::now() - t0 < std::chrono::milliseconds(300));
+    stop = true;
+    server.join();
+  }
+
+  // 2. Frozen Discord with full socket buffer: previously hung ~Presence() forever.
+  {
+    UnixServer srv("frozen");
+    setenv("XDG_RUNTIME_DIR", srv.dir.c_str(), 1);
+    setenv("TMPDIR", srv.dir.c_str(), 1);
+    std::atomic<bool> stop{false};
+    std::thread server([&] {
+      pollfd p{srv.fd, POLLIN, 0};
+      if (::poll(&p, 1, 2000) <= 0) return;
+      int c = ::accept(srv.fd, nullptr, nullptr);
+      if (c < 0) return;
+      int small = 4096;
+      ::setsockopt(c, SOL_SOCKET, SO_RCVBUF, &small, sizeof(small));
+      char buf[512];
+      (void)::recv(c, buf, sizeof(buf), 0);
+      auto ready = discord::encode({Opcode::Frame, R"({"cmd":"DISPATCH","data":{"v":1},"evt":"READY"})"});
+      (void)::send(c, ready.data(), ready.size(), 0);
+      while (!stop) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+      ::close(c);
+    });
+    discord::Presence::Options opt;
+    opt.min_interval_ms = 0;
+    opt.log = false;
+    auto p = std::make_unique<discord::Presence>("123", opt);
+    REQUIRE(eventually([&] { return p->connected(); }));
+    for (int i = 0; i < 40; ++i) {
+      discord::Activity a;
+      a.details = std::string(4000, static_cast<char>('A' + (i % 26)));
+      a.state = std::to_string(i);
+      p->set(a);
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    const auto t0 = std::chrono::steady_clock::now();
+    p.reset();
+    CHECK(std::chrono::steady_clock::now() - t0 < std::chrono::milliseconds(500));
+    stop = true;
+    server.join();
+  }
+
+  // 3. Burst of 100 framed messages over Unix IPC decodes in exact order.
+  {
+    UnixServer srv("burst");
+    setenv("XDG_RUNTIME_DIR", srv.dir.c_str(), 1);
+    setenv("TMPDIR", srv.dir.c_str(), 1);
+    std::vector<gekko::u8> wire;
+    for (int i = 0; i < 100; ++i) {
+      auto frame = discord::encode({Opcode::Frame, "{\"n\":" + std::to_string(i) + "}"});
+      wire.insert(wire.end(), frame.begin(), frame.end());
+    }
+    std::thread server([&] {
+      pollfd p{srv.fd, POLLIN, 0};
+      if (::poll(&p, 1, 2000) <= 0) return;
+      int c = ::accept(srv.fd, nullptr, nullptr);
+      if (c < 0) return;
+      std::size_t off = 0;
+      while (off < wire.size()) {
+        const ssize_t n = ::send(c, wire.data() + off, wire.size() - off, 0);
+        if (n <= 0) break;
+        off += static_cast<std::size_t>(n);
+      }
+      ::close(c);
+    });
+    auto transport = discord::connect_local();
+    REQUIRE(transport != nullptr);
+    for (int i = 0; i < 100; ++i) {
+      const auto msg = transport->read(1000);
+      REQUIRE(msg.has_value());
+      CHECK(msg->op == Opcode::Frame);
+      CHECK(msg->json == "{\"n\":" + std::to_string(i) + "}");
+    }
+    server.join();
+  }
+
+  // 4. Missing directories are skipped cleanly by connect_local().
+  {
+    const std::string missing = "/tmp/ogp_dc_nonexistent_" + std::to_string(::getpid());
+    setenv("XDG_RUNTIME_DIR", missing.c_str(), 1);
+    setenv("TMPDIR", missing.c_str(), 1);
+    CHECK(discord::connect_local() == nullptr);
+  }
+}
+#endif

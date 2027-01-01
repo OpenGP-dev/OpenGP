@@ -49,11 +49,21 @@ class Cancel {
 // Sends the request and waits for the answer.
 Response send(const Request& request, Cancel* cancel = nullptr);
 
+// Sends multiple requests through curl, reusing its connection pool (--next
+// on curl's stdin config, never its command line) and stopping on the first
+// transport error or cancellation. Returns one Response per attempted request
+// (up to requests.size()).
+std::vector<Response> send_batch(const std::vector<Request>& requests, Cancel* cancel = nullptr);
+
 // The curl config for a request (exposed for tests).
 std::string curl_config(const Request& request);
 
 // curl's output (the body, then a line with the status, from --write-out)
 // and exit code as a Response (exposed for tests).
 Response parse_curl_output(int exit_code, const std::string& output);
+
+// curl's output for a --next batch separated by `marker` (exposed for tests).
+std::vector<Response> parse_curl_batch_output(int exit_code, const std::string& output, const std::string& marker,
+                                              std::size_t expected);
 
 }  // namespace online::http
