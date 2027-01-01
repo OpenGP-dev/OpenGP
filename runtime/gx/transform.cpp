@@ -43,7 +43,7 @@ float safe_divide(float n, float d) { return d == 0.0f ? (n > 0.0f ? 1.0f : 0.0f
 
 // Material times light, with the hardware's rounding.
 u8 modulate(u8 material, float light) {
-  const int l = std::clamp(static_cast<int>(light), 0, 255);
+  const int l = !(light > 0.0f) ? 0 : light >= 255.0f ? 255 : static_cast<int>(light);
   return static_cast<u8>((material * (l + (l >> 7))) >> 8);
 }
 
@@ -54,35 +54,42 @@ XfUnit::XfUnit() {
   write(XF_NUM_COLORS, 1);
 }
 
-void XfUnit::prepare() {
-  if (!dirty_) return;
+void XfUnit::prepare_slow() {
   dirty_ = false;
 
-  perspective_ = mem_[XF_PROJECTION + 6] == 0;
-  for (u32 i = 0; i < 6; ++i) proj_[i] = fmem_[XF_PROJECTION + i];
-  num_colors_ = mem_[XF_NUM_COLORS] & 3;
+  if (dirty_proj_) {
+    dirty_proj_ = false;
+    perspective_ = mem_[XF_PROJECTION + 6] == 0;
+    for (u32 i = 0; i < 6; ++i) proj_[i] = fmem_[XF_PROJECTION + i];
+  }
 
-  auto channel = [](u32 v) {
-    const bool lighting = bits(v, 1, 1);
-    return Channel{static_cast<bool>(bits(v, 0, 1)), lighting, static_cast<bool>(bits(v, 6, 1)), bits(v, 7, 2),
-                   bits(v, 9, 2), lighting ? (bits(v, 2, 4) | (bits(v, 11, 4) << 4)) : 0u};
-  };
-  auto rgba = [](u32 v, u8* out) {
-    out[0] = static_cast<u8>(v >> 24), out[1] = static_cast<u8>(v >> 16), out[2] = static_cast<u8>(v >> 8),
-    out[3] = static_cast<u8>(v);
-  };
-  lighting_ = false;
-  for (u32 c = 0; c < 2; ++c) {
-    color_[c] = channel(mem_[XF_COLOR0_CTRL + c]);
-    alpha_[c] = channel(mem_[XF_ALPHA0_CTRL + c]);
-    rgba(mem_[XF_MATERIAL0 + c], material_[c]);
-    rgba(mem_[XF_AMBIENT0 + c], ambient_[c]);
-    lighting_ = lighting_ || color_[c].lighting || alpha_[c].lighting;
+  if (dirty_channels_) {
+    dirty_channels_ = false;
+    num_colors_ = mem_[XF_NUM_COLORS] & 3;
+    auto channel = [](u32 v) {
+      const bool lighting = bits(v, 1, 1);
+      return Channel{static_cast<bool>(bits(v, 0, 1)), lighting, static_cast<bool>(bits(v, 6, 1)), bits(v, 7, 2),
+                     bits(v, 9, 2), lighting ? (bits(v, 2, 4) | (bits(v, 11, 4) << 4)) : 0u};
+    };
+    auto rgba = [](u32 v, u8* out) {
+      out[0] = static_cast<u8>(v >> 24), out[1] = static_cast<u8>(v >> 16), out[2] = static_cast<u8>(v >> 8),
+      out[3] = static_cast<u8>(v);
+    };
+    lighting_ = false;
+    for (u32 c = 0; c < 2; ++c) {
+      color_[c] = channel(mem_[XF_COLOR0_CTRL + c]);
+      alpha_[c] = channel(mem_[XF_ALPHA0_CTRL + c]);
+      rgba(mem_[XF_MATERIAL0 + c], material_[c]);
+      rgba(mem_[XF_AMBIENT0 + c], ambient_[c]);
+      lighting_ = lighting_ || color_[c].lighting || alpha_[c].lighting;
+    }
   }
 
   // Lights: word 3 colour (RGBA8), 4-6 cosine attenuation, 7-9 distance
-  // attenuation, 10-12 position, 13-15 direction (or half angle).
-  for (u32 i = 0; i < 8; ++i) {
+  // attenuation, 10-12 position, 13-15 direction (or half angle). Only decode
+  // lights whose registers actually changed.
+  for (u32 mask = dirty_lights_; mask; mask &= mask - 1) {
+    const u32 i = static_cast<u32>(std::countr_zero(mask));
     const u32 base = XF_LIGHTS + 16 * i;
     Light& l = lights_[i];
     const u32 color = mem_[base + 3];
@@ -93,18 +100,41 @@ void XfUnit::prepare() {
       l.pos[k] = fmem_[base + 10 + k];
       l.dir[k] = fmem_[base + 13 + k];
     }
+    const Vec3 dn = vec(l.distatt).normalized();
+    l.distatt_norm[0] = dn.x, l.distatt_norm[1] = dn.y, l.distatt_norm[2] = dn.z;
+  }
+  dirty_lights_ = 0;
+
+  if (dirty_texgens_) {
+    dirty_texgens_ = false;
+    num_texgens_ = std::min<u32>(mem_[XF_NUM_TEXGENS] & 0xF, 8);
+    dual_tex_ = mem_[XF_DUAL_TEX] & 1;
+    texgen_normals_ = false;
+    for (u32 i = 0; i < num_texgens_; ++i) {
+      const u32 v = mem_[XF_TEXGEN + i], post = mem_[XF_POST_TEXGEN + i];
+      TexGen& t = texgens_[i];
+      t = {static_cast<bool>(bits(v, 1, 1)), static_cast<bool>(bits(v, 2, 1)), bits(v, 4, 3), bits(v, 7, 5),
+           bits(v, 12, 3), bits(v, 15, 3), bits(post, 0, 6), static_cast<bool>(bits(post, 8, 1))};
+      if (t.type == 1 || (t.type == 0 && (t.source == 1 || t.source == 3 || t.source == 4))) texgen_normals_ = true;
+    }
   }
 
-  num_texgens_ = std::min<u32>(mem_[XF_NUM_TEXGENS] & 0xF, 8);
-  dual_tex_ = mem_[XF_DUAL_TEX] & 1;
-  normals_ = lighting_;
-  for (u32 i = 0; i < num_texgens_; ++i) {
-    const u32 v = mem_[XF_TEXGEN + i], post = mem_[XF_POST_TEXGEN + i];
-    TexGen& t = texgens_[i];
-    t = {static_cast<bool>(bits(v, 1, 1)), static_cast<bool>(bits(v, 2, 1)), bits(v, 4, 3), bits(v, 7, 5),
-         bits(v, 12, 3), bits(v, 15, 3), bits(post, 0, 6), static_cast<bool>(bits(post, 8, 1))};
-    if (t.type == 1 || (t.type == 0 && (t.source == 1 || t.source == 3 || t.source == 4))) normals_ = true;
+  normals_ = lighting_ || texgen_normals_;
+  fast_unlit_tex1_ = !lighting_ && !normals_ && perspective_ && num_texgens_ == 1 && texgens_[0].type == 0 &&
+                     (texgens_[0].source == 0 || texgens_[0].source == 5) && !texgens_[0].abc1 && !texgens_[0].stq;
+  bool unlit_ok = !lighting_ && !normals_ && perspective_ && num_texgens_ <= 2;
+  for (u32 i = 0; unlit_ok && i < num_texgens_; ++i) {
+    const TexGen& t = texgens_[i];
+    if (t.type != 0 || (t.source != 0 && t.source != 5 && t.source != 6)) unlit_ok = false;
   }
+  fast_unlit_ok_ = unlit_ok;
+  bool lit_ok = lighting_ && normals_ && perspective_ && num_colors_ >= 1 && num_colors_ <= 2 && num_texgens_ <= 2 &&
+                !alpha_[0].lighting && !alpha_[1].lighting;
+  for (u32 i = 0; lit_ok && i < num_texgens_; ++i) {
+    const TexGen& t = texgens_[i];
+    if (t.type != 0 || (t.source != 0 && t.source != 1 && t.source != 5 && t.source != 6)) lit_ok = false;
+  }
+  fast_lit_ok_ = lit_ok;
 }
 
 void XfUnit::transform_lit(const InputVertex& in, TransformedVertex& out) const {
@@ -155,8 +185,7 @@ void XfUnit::transform_lit(const InputVertex& in, TransformedVertex& out) const 
         ldir = ldir.normalized();
         attn = ldir.dot(normal[0]) >= 0.0f ? std::max(0.0f, vec(l.dir).dot(normal[0])) : 0.0f;
         const Vec3 att{1.0f, attn, attn * attn};
-        Vec3 dist = vec(l.distatt);
-        if (ch.diffuse != 0) dist = dist.normalized();
+        const Vec3 dist = ch.diffuse != 0 ? vec(l.distatt_norm) : vec(l.distatt);
         attn = safe_divide(std::max(0.0f, att.dot(vec(l.cosatt))), att.dot(dist));
         break;
       }

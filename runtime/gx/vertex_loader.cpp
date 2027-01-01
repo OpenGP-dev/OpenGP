@@ -16,15 +16,10 @@ constexpr std::array<u8, 4> kWhite{0xFF, 0xFF, 0xFF, 0xFF};
 
 }  // namespace
 
-void VertexLoader::setup(const u32* cp, u8 vat, const u8* ram, u32 ram_size) {
-  // The words the setup depends on: the vertex descriptor, this attribute
-  // table and the arrays.
-  u32 key[5 + 32];
-  key[0] = cp[0x50], key[1] = cp[0x60];
-  key[2] = cp[0x70 + vat], key[3] = cp[0x80 + vat], key[4] = cp[0x90 + vat];
-  std::memcpy(key + 5, cp + 0xA0, 32 * sizeof(u32));
-  if (keyed_ && ram == key_ram_ && ram_size == key_ram_size_ && std::memcmp(key, key_, sizeof(key)) == 0) return;
-  std::memcpy(key_, key, sizeof(key));
+void VertexLoader::setup_slow(const u32* cp, u8 vat, const u8* ram, u32 ram_size) {
+  key_[0] = cp[0x50], key_[1] = cp[0x60];
+  key_[2] = cp[0x70 + vat], key_[3] = cp[0x80 + vat], key_[4] = cp[0x90 + vat];
+  std::memcpy(key_ + 5, cp + 0xA0, 32 * sizeof(u32));
   key_ram_ = ram, key_ram_size_ = ram_size, keyed_ = true;
 
   ram_ = ram;
@@ -80,6 +75,17 @@ void VertexLoader::setup(const u32* cp, u8 vat, const u8* ram, u32 ram_size) {
     array_base_[i] = cp[0xA0 + i] & 0x03FFFFFF;
     array_stride_[i] = cp[0xB0 + i] & 0xFF;
   }
+
+  u32 used = 0;
+  if (pos_.type >= INDEX8) used |= 1u << ARRAY_POSITION;
+  if (normal_.type >= INDEX8) used |= 1u << ARRAY_NORMAL;
+  if (color_[0].type >= INDEX8) used |= 1u << ARRAY_COLOR0;
+  if (color_[1].type >= INDEX8) used |= 1u << (ARRAY_COLOR0 + 1);
+  for (u32 s = 0; s < num_tex_slots_; ++s) {
+    const u32 slot = tex_slots_[s];
+    if (tex_[slot].type >= INDEX8) used |= 1u << (ARRAY_TEX0 + slot);
+  }
+  used_arrays_mask_ = used;
 
   // Formats 4-7 are floats (colours: 5-7 are RGBA8).
   fast_ = matrix_flags_ == 0 && pos_.type != NOT_PRESENT && pos_.format >= 4 && pos_.count == 3 &&

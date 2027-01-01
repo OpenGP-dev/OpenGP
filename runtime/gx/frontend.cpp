@@ -21,6 +21,14 @@
 #include <x86intrin.h>
 #endif
 
+#if defined(__aarch64__) || defined(_M_ARM64)
+#include <arm_neon.h>
+#define GX_SIMD_NEON 1
+#elif defined(__SSE2__) || defined(_M_X64) || (defined(_M_IX86_FP) && _M_IX86_FP >= 2)
+#include <emmintrin.h>
+#define GX_SIMD_SSE2 1
+#endif
+
 #include "gx/texture.h"
 #include "os/activity.h"
 
@@ -28,31 +36,399 @@ namespace gx {
 
 namespace {
 
-u16 be16(const u8* p) { return static_cast<u16>((p[0] << 8) | p[1]); }
-u32 be32(const u8* p) { return (u32{p[0]} << 24) | (u32{p[1]} << 16) | (u32{p[2]} << 8) | p[3]; }
+#if defined(_MSC_VER) && !defined(__clang__)
+#define GX_LAMBDA_INLINE [[msvc::forceinline]]
+#else
+#define GX_LAMBDA_INLINE __attribute__((always_inline))
+#endif
+
+GX_INLINE u16 be16(const u8* p) {
+  u16 v;
+  std::memcpy(&v, p, 2);
+  return __builtin_bswap16(v);
+}
+GX_INLINE u32 be32(const u8* p) {
+  u32 v;
+  std::memcpy(&v, p, 4);
+  return __builtin_bswap32(v);
+}
+
+// 100% bit-exact IEEE-754 4-wide SIMD float wrapper (strictly separate mul/add,
+// NO FMA contraction, IEEE-exact sqrt/div) for AArch64 NEON, x86-64 SSE2, and
+// a portable scalar fallback.
+#if defined(GX_SIMD_NEON)
+struct Simd4m {
+  uint32x4_t v;
+};
+struct Simd4f {
+  float32x4_t v;
+  GX_INLINE static Simd4f splat(float x) { return {vdupq_n_f32(x)}; }
+  GX_INLINE static Simd4f load(const float* p) { return {vld1q_f32(p)}; }
+  GX_INLINE void store(float* p) const { vst1q_f32(p, v); }
+  GX_INLINE static Simd4f add(Simd4f a, Simd4f b) { return {vaddq_f32(a.v, b.v)}; }
+  GX_INLINE static Simd4f sub(Simd4f a, Simd4f b) { return {vsubq_f32(a.v, b.v)}; }
+  GX_INLINE static Simd4f mul(Simd4f a, Simd4f b) { return {vmulq_f32(a.v, b.v)}; }
+  GX_INLINE static Simd4f div(Simd4f a, Simd4f b) { return {vdivq_f32(a.v, b.v)}; }
+  GX_INLINE static Simd4f sqrt(Simd4f a) { return {vsqrtq_f32(a.v)}; }
+  GX_INLINE static Simd4f neg(Simd4f a) { return {vnegq_f32(a.v)}; }
+  template <int L>
+  GX_INLINE static Simd4f dup_lane(Simd4f row) {
+    return {vdupq_laneq_f32(row.v, L)};
+  }
+  template <int L>
+  GX_INLINE static Simd4f mul_lane(Simd4f a, Simd4f row) {
+    return {vmulq_laneq_f32(a.v, row.v, L)};
+  }
+  GX_INLINE static Simd4f make(float a, float b, float c, float d) {
+    alignas(16) const float arr[4] = {a, b, c, d};
+    return {vld1q_f32(arr)};
+  }
+  GX_INLINE static Simd4m cmpeq(Simd4f a, Simd4f b) { return {vceqq_f32(a.v, b.v)}; }
+  GX_INLINE static Simd4m cmpneq(Simd4f a, Simd4f b) { return {vmvnq_u32(vceqq_f32(a.v, b.v))}; }
+  GX_INLINE static Simd4m cmpgt(Simd4f a, Simd4f b) { return {vcgtq_f32(a.v, b.v)}; }
+  GX_INLINE static Simd4m cmpge(Simd4f a, Simd4f b) { return {vcgeq_f32(a.v, b.v)}; }
+  GX_INLINE static Simd4m cmplt(Simd4f a, Simd4f b) { return {vcltq_f32(a.v, b.v)}; }
+  GX_INLINE static Simd4m cmple(Simd4f a, Simd4f b) { return {vcleq_f32(a.v, b.v)}; }
+  GX_INLINE static Simd4m mask_and(Simd4m a, Simd4m b) { return {vandq_u32(a.v, b.v)}; }
+  GX_INLINE static Simd4m mask_not(Simd4m a) { return {vmvnq_u32(a.v)}; }
+  GX_INLINE static Simd4f select(Simd4m m, Simd4f t, Simd4f f) { return {vbslq_f32(m.v, t.v, f.v)}; }
+  GX_INLINE static u32 movemask(Simd4m m) {
+    static constexpr uint32_t kBits[4] = {1u, 2u, 4u, 8u};
+    return vaddvq_u32(vandq_u32(m.v, vld1q_u32(kBits)));
+  }
+  GX_INLINE static void transpose4(Simd4f& r0, Simd4f& r1, Simd4f& r2, Simd4f& r3) {
+    const float32x4_t t0 = vtrn1q_f32(r0.v, r1.v);
+    const float32x4_t t1 = vtrn2q_f32(r0.v, r1.v);
+    const float32x4_t t2 = vtrn1q_f32(r2.v, r3.v);
+    const float32x4_t t3 = vtrn2q_f32(r2.v, r3.v);
+    r0.v = vreinterpretq_f32_f64(vtrn1q_f64(vreinterpretq_f64_f32(t0), vreinterpretq_f64_f32(t2)));
+    r1.v = vreinterpretq_f32_f64(vtrn1q_f64(vreinterpretq_f64_f32(t1), vreinterpretq_f64_f32(t3)));
+    r2.v = vreinterpretq_f32_f64(vtrn2q_f64(vreinterpretq_f64_f32(t0), vreinterpretq_f64_f32(t2)));
+    r3.v = vreinterpretq_f32_f64(vtrn2q_f64(vreinterpretq_f64_f32(t1), vreinterpretq_f64_f32(t3)));
+  }
+  GX_INLINE static void modulate_pack4(Simd4f lit_r, Simd4f lit_g, Simd4f lit_b, const u32 mat_rgba[4],
+                                       const u32 alpha_hi[4], u32 out[4]) {
+    const int32x4_t z = vdupq_n_s32(0), hi = vdupq_n_s32(255);
+    const uint32x4_t ff = vdupq_n_u32(0xFFu);
+    auto mod = [&](float32x4_t lit, uint32x4_t m) -> uint32x4_t {
+      const int32x4_t l = vmaxq_s32(z, vminq_s32(hi, vcvtq_s32_f32(lit)));
+      const uint32x4_t adj = vreinterpretq_u32_s32(vaddq_s32(l, vshrq_n_s32(l, 7)));
+      return vshrq_n_u32(vmulq_u32(m, adj), 8);
+    };
+    const uint32x4_t matv = vld1q_u32(mat_rgba);
+    const uint32x4_t r = mod(lit_r.v, vandq_u32(matv, ff));
+    const uint32x4_t g = mod(lit_g.v, vandq_u32(vshrq_n_u32(matv, 8), ff));
+    const uint32x4_t b = mod(lit_b.v, vandq_u32(vshrq_n_u32(matv, 16), ff));
+    const uint32x4_t a = vld1q_u32(alpha_hi);
+    const uint32x4_t packed = vorrq_u32(vorrq_u32(r, vshlq_n_u32(g, 8)), vorrq_u32(vshlq_n_u32(b, 16), a));
+    vst1q_u32(out, packed);
+  }
+  GX_INLINE static void modulate_pack4_u32(Simd4f lit_r, Simd4f lit_g, Simd4f lit_b, u32 m0, u32 m1, u32 m2, u32 m3,
+                                           u32 a0, u32 a1, u32 a2, u32 a3, u32 out[4]) {
+    const uint32x4_t matv = vsetq_lane_u32(m3, vsetq_lane_u32(m2, vsetq_lane_u32(m1, vdupq_n_u32(m0), 1), 2), 3);
+    const uint32x4_t a = vsetq_lane_u32(a3, vsetq_lane_u32(a2, vsetq_lane_u32(a1, vdupq_n_u32(a0), 1), 2), 3);
+    const int32x4_t z = vdupq_n_s32(0), hi = vdupq_n_s32(255);
+    const uint32x4_t ff = vdupq_n_u32(0xFFu);
+    auto mod = [&](float32x4_t lit, uint32x4_t m) -> uint32x4_t {
+      const int32x4_t l = vmaxq_s32(z, vminq_s32(hi, vcvtq_s32_f32(lit)));
+      const uint32x4_t adj = vreinterpretq_u32_s32(vaddq_s32(l, vshrq_n_s32(l, 7)));
+      return vshrq_n_u32(vmulq_u32(m, adj), 8);
+    };
+    const uint32x4_t r = mod(lit_r.v, vandq_u32(matv, ff));
+    const uint32x4_t g = mod(lit_g.v, vandq_u32(vshrq_n_u32(matv, 8), ff));
+    const uint32x4_t b = mod(lit_b.v, vandq_u32(vshrq_n_u32(matv, 16), ff));
+    const uint32x4_t packed = vorrq_u32(vorrq_u32(r, vshlq_n_u32(g, 8)), vorrq_u32(vshlq_n_u32(b, 16), a));
+    vst1q_u32(out, packed);
+  }
+  GX_INLINE static Simd4f load_be_s16_3(const u8* p, float scale) {
+    const int32x4_t s = {static_cast<s16>(be16(p)), static_cast<s16>(be16(p + 2)), static_cast<s16>(be16(p + 4)), 0};
+    return {vmulq_n_f32(vcvtq_f32_s32(s), scale)};
+  }
+  GX_INLINE static Simd4f load_be_f3(const u8* p) {
+    u64 lo;
+    u32 hi;
+    std::memcpy(&lo, p, 8);
+    std::memcpy(&hi, p + 8, 4);
+    const uint8x16_t raw = vreinterpretq_u8_u64(vsetq_lane_u64(u64{hi}, vdupq_n_u64(lo), 1));
+    return {vreinterpretq_f32_u8(vrev32q_u8(raw))};
+  }
+  GX_INLINE static void load_be_f2_4(u64 uv0, u64 uv1, u64 uv2, u64 uv3, Simd4f& u, Simd4f& v) {
+    const uint8x16_t ab = vreinterpretq_u8_u64(vsetq_lane_u64(uv1, vdupq_n_u64(uv0), 1));
+    const uint8x16_t cd = vreinterpretq_u8_u64(vsetq_lane_u64(uv3, vdupq_n_u64(uv2), 1));
+    const float32x4_t fab = vreinterpretq_f32_u8(vrev32q_u8(ab));
+    const float32x4_t fcd = vreinterpretq_f32_u8(vrev32q_u8(cd));
+    u = {vuzp1q_f32(fab, fcd)};
+    v = {vuzp2q_f32(fab, fcd)};
+  }
+  GX_INLINE static void strip_shuffle(Simd4f v0, Simd4f v2, Simd4f& a, Simd4f& b, Simd4f& c) {
+    // Lane 0: (i+0, i+1, i+2), Lane 1: (i+1, i+3, i+2), Lane 2: (i+2, i+3, i+4), Lane 3: (i+3, i+5, i+4)
+    a = v0;
+    b = {vuzp2q_f32(v0.v, v2.v)};
+    c = {vtrn1q_f32(v2.v, v2.v)};
+  }
+};
+#elif defined(GX_SIMD_SSE2)
+struct Simd4m {
+  __m128 v;
+};
+struct Simd4f {
+  __m128 v;
+  GX_INLINE static Simd4f splat(float x) { return {_mm_set1_ps(x)}; }
+  GX_INLINE static Simd4f load(const float* p) { return {_mm_loadu_ps(p)}; }
+  GX_INLINE void store(float* p) const { _mm_storeu_ps(p, v); }
+  GX_INLINE static Simd4f add(Simd4f a, Simd4f b) { return {_mm_add_ps(a.v, b.v)}; }
+  GX_INLINE static Simd4f sub(Simd4f a, Simd4f b) { return {_mm_sub_ps(a.v, b.v)}; }
+  GX_INLINE static Simd4f mul(Simd4f a, Simd4f b) { return {_mm_mul_ps(a.v, b.v)}; }
+  GX_INLINE static Simd4f div(Simd4f a, Simd4f b) { return {_mm_div_ps(a.v, b.v)}; }
+  GX_INLINE static Simd4f sqrt(Simd4f a) { return {_mm_sqrt_ps(a.v)}; }
+  GX_INLINE static Simd4f neg(Simd4f a) { return {_mm_xor_ps(a.v, _mm_set1_ps(-0.0f))}; }
+  template <int L>
+  GX_INLINE static Simd4f dup_lane(Simd4f row) {
+    return {_mm_shuffle_ps(row.v, row.v, _MM_SHUFFLE(L, L, L, L))};
+  }
+  template <int L>
+  GX_INLINE static Simd4f mul_lane(Simd4f a, Simd4f row) {
+    return mul(a, dup_lane<L>(row));
+  }
+  GX_INLINE static Simd4f make(float a, float b, float c, float d) { return {_mm_set_ps(d, c, b, a)}; }
+  GX_INLINE static Simd4m cmpeq(Simd4f a, Simd4f b) { return {_mm_cmpeq_ps(a.v, b.v)}; }
+  GX_INLINE static Simd4m cmpneq(Simd4f a, Simd4f b) { return {_mm_cmpneq_ps(a.v, b.v)}; }
+  GX_INLINE static Simd4m cmpgt(Simd4f a, Simd4f b) { return {_mm_cmpgt_ps(a.v, b.v)}; }
+  GX_INLINE static Simd4m cmpge(Simd4f a, Simd4f b) { return {_mm_cmpge_ps(a.v, b.v)}; }
+  GX_INLINE static Simd4m cmplt(Simd4f a, Simd4f b) { return {_mm_cmplt_ps(a.v, b.v)}; }
+  GX_INLINE static Simd4m cmple(Simd4f a, Simd4f b) { return {_mm_cmple_ps(a.v, b.v)}; }
+  GX_INLINE static Simd4m mask_and(Simd4m a, Simd4m b) { return {_mm_and_ps(a.v, b.v)}; }
+  GX_INLINE static Simd4m mask_not(Simd4m a) { return {_mm_xor_ps(a.v, _mm_castsi128_ps(_mm_set1_epi32(-1)))}; }
+  GX_INLINE static Simd4f select(Simd4m m, Simd4f t, Simd4f f) {
+    return {_mm_or_ps(_mm_and_ps(m.v, t.v), _mm_andnot_ps(m.v, f.v))};
+  }
+  GX_INLINE static u32 movemask(Simd4m m) { return static_cast<u32>(_mm_movemask_ps(m.v)); }
+  GX_INLINE static void transpose4(Simd4f& r0, Simd4f& r1, Simd4f& r2, Simd4f& r3) {
+    _MM_TRANSPOSE4_PS(r0.v, r1.v, r2.v, r3.v);
+  }
+  GX_INLINE static void modulate_pack4(Simd4f lit_r, Simd4f lit_g, Simd4f lit_b, const u32 mat_rgba[4],
+                                       const u32 alpha_hi[4], u32 out[4]) {
+    const __m128 c255f = _mm_set1_ps(255.0f);
+    const __m128i neg1 = _mm_set1_epi32(-1), ff = _mm_set1_epi32(0xFF);
+    auto mod = [&](__m128 lit, __m128i m) -> __m128i {
+      // _mm_min_ps(255, lit): clamps >= 255 (and +Inf) to 255 while preserving NaN (2nd operand -> INT_MIN -> 0).
+      __m128i l = _mm_cvttps_epi32(_mm_min_ps(c255f, lit));
+      l = _mm_and_si128(l, _mm_cmpgt_epi32(l, neg1));
+      const __m128i adj = _mm_add_epi32(l, _mm_srli_epi32(l, 7));
+      return _mm_srli_epi32(_mm_mullo_epi16(m, adj), 8);
+    };
+    const __m128i matv = _mm_loadu_si128(reinterpret_cast<const __m128i*>(mat_rgba));
+    const __m128i r = mod(lit_r.v, _mm_and_si128(matv, ff));
+    const __m128i g = mod(lit_g.v, _mm_and_si128(_mm_srli_epi32(matv, 8), ff));
+    const __m128i b = mod(lit_b.v, _mm_and_si128(_mm_srli_epi32(matv, 16), ff));
+    const __m128i a = _mm_loadu_si128(reinterpret_cast<const __m128i*>(alpha_hi));
+    const __m128i packed = _mm_or_si128(_mm_or_si128(r, _mm_slli_epi32(g, 8)), _mm_or_si128(_mm_slli_epi32(b, 16), a));
+    _mm_storeu_si128(reinterpret_cast<__m128i*>(out), packed);
+  }
+  GX_INLINE static void modulate_pack4_u32(Simd4f lit_r, Simd4f lit_g, Simd4f lit_b, u32 m0, u32 m1, u32 m2, u32 m3,
+                                           u32 a0, u32 a1, u32 a2, u32 a3, u32 out[4]) {
+    const __m128 c255f = _mm_set1_ps(255.0f);
+    const __m128i neg1 = _mm_set1_epi32(-1), ff = _mm_set1_epi32(0xFF);
+    auto mod = [&](__m128 lit, __m128i m) -> __m128i {
+      __m128i l = _mm_cvttps_epi32(_mm_min_ps(c255f, lit));
+      l = _mm_and_si128(l, _mm_cmpgt_epi32(l, neg1));
+      const __m128i adj = _mm_add_epi32(l, _mm_srli_epi32(l, 7));
+      return _mm_srli_epi32(_mm_mullo_epi16(m, adj), 8);
+    };
+    const __m128i matv = _mm_set_epi32(static_cast<int>(m3), static_cast<int>(m2), static_cast<int>(m1),
+                                       static_cast<int>(m0));
+    const __m128i r = mod(lit_r.v, _mm_and_si128(matv, ff));
+    const __m128i g = mod(lit_g.v, _mm_and_si128(_mm_srli_epi32(matv, 8), ff));
+    const __m128i b = mod(lit_b.v, _mm_and_si128(_mm_srli_epi32(matv, 16), ff));
+    const __m128i a = _mm_set_epi32(static_cast<int>(a3), static_cast<int>(a2), static_cast<int>(a1),
+                                    static_cast<int>(a0));
+    const __m128i packed = _mm_or_si128(_mm_or_si128(r, _mm_slli_epi32(g, 8)), _mm_or_si128(_mm_slli_epi32(b, 16), a));
+    _mm_storeu_si128(reinterpret_cast<__m128i*>(out), packed);
+  }
+  GX_INLINE static Simd4f load_be_s16_3(const u8* p, float scale) {
+    return make(static_cast<s16>(be16(p)) * scale, static_cast<s16>(be16(p + 2)) * scale,
+                static_cast<s16>(be16(p + 4)) * scale, 0.0f);
+  }
+  GX_INLINE static Simd4f load_be_f3(const u8* p) {
+    return make(std::bit_cast<float>(be32(p)), std::bit_cast<float>(be32(p + 4)),
+                std::bit_cast<float>(be32(p + 8)), 0.0f);
+  }
+  GX_INLINE static void load_be_f2_4(u64 uv0, u64 uv1, u64 uv2, u64 uv3, Simd4f& u, Simd4f& v) {
+    auto unpack = [](u64 uv, float& fu, float& fv) {
+      fu = std::bit_cast<float>(__builtin_bswap32(static_cast<u32>(uv)));
+      fv = std::bit_cast<float>(__builtin_bswap32(static_cast<u32>(uv >> 32)));
+    };
+    float u0, v0, u1, v1, u2, v2, u3, v3;
+    unpack(uv0, u0, v0), unpack(uv1, u1, v1), unpack(uv2, u2, v2), unpack(uv3, u3, v3);
+    u = make(u0, u1, u2, u3);
+    v = make(v0, v1, v2, v3);
+  }
+  GX_INLINE static void strip_shuffle(Simd4f v0, Simd4f v2, Simd4f& a, Simd4f& b, Simd4f& c) {
+    a = v0;
+    b = {_mm_shuffle_ps(v0.v, v2.v, _MM_SHUFFLE(3, 1, 3, 1))};
+    c = {_mm_shuffle_ps(v2.v, v2.v, _MM_SHUFFLE(2, 2, 0, 0))};
+  }
+};
+#else
+struct Simd4m {
+  u32 v[4];
+};
+struct Simd4f {
+  float v[4];
+  GX_INLINE static Simd4f splat(float x) { return {{x, x, x, x}}; }
+  GX_INLINE static Simd4f load(const float* p) { return {{p[0], p[1], p[2], p[3]}}; }
+  GX_INLINE void store(float* p) const {
+    p[0] = v[0], p[1] = v[1], p[2] = v[2], p[3] = v[3];
+  }
+  GX_INLINE static Simd4f add(Simd4f a, Simd4f b) { return {{a.v[0] + b.v[0], a.v[1] + b.v[1], a.v[2] + b.v[2], a.v[3] + b.v[3]}}; }
+  GX_INLINE static Simd4f sub(Simd4f a, Simd4f b) { return {{a.v[0] - b.v[0], a.v[1] - b.v[1], a.v[2] - b.v[2], a.v[3] - b.v[3]}}; }
+  GX_INLINE static Simd4f mul(Simd4f a, Simd4f b) { return {{a.v[0] * b.v[0], a.v[1] * b.v[1], a.v[2] * b.v[2], a.v[3] * b.v[3]}}; }
+  GX_INLINE static Simd4f div(Simd4f a, Simd4f b) { return {{a.v[0] / b.v[0], a.v[1] / b.v[1], a.v[2] / b.v[2], a.v[3] / b.v[3]}}; }
+  GX_INLINE static Simd4f sqrt(Simd4f a) { return {{std::sqrt(a.v[0]), std::sqrt(a.v[1]), std::sqrt(a.v[2]), std::sqrt(a.v[3])}}; }
+  GX_INLINE static Simd4f neg(Simd4f a) { return {{-a.v[0], -a.v[1], -a.v[2], -a.v[3]}}; }
+  template <int L>
+  GX_INLINE static Simd4f dup_lane(Simd4f row) {
+    return splat(row.v[L]);
+  }
+  template <int L>
+  GX_INLINE static Simd4f mul_lane(Simd4f a, Simd4f row) {
+    return mul(a, splat(row.v[L]));
+  }
+  GX_INLINE static Simd4f make(float a, float b, float c, float d) { return {{a, b, c, d}}; }
+  GX_INLINE static Simd4m cmpeq(Simd4f a, Simd4f b) { return {{a.v[0] == b.v[0] ? ~0u : 0u, a.v[1] == b.v[1] ? ~0u : 0u, a.v[2] == b.v[2] ? ~0u : 0u, a.v[3] == b.v[3] ? ~0u : 0u}}; }
+  GX_INLINE static Simd4m cmpneq(Simd4f a, Simd4f b) { return {{a.v[0] != b.v[0] ? ~0u : 0u, a.v[1] != b.v[1] ? ~0u : 0u, a.v[2] != b.v[2] ? ~0u : 0u, a.v[3] != b.v[3] ? ~0u : 0u}}; }
+  GX_INLINE static Simd4m cmpgt(Simd4f a, Simd4f b) { return {{a.v[0] > b.v[0] ? ~0u : 0u, a.v[1] > b.v[1] ? ~0u : 0u, a.v[2] > b.v[2] ? ~0u : 0u, a.v[3] > b.v[3] ? ~0u : 0u}}; }
+  GX_INLINE static Simd4m cmpge(Simd4f a, Simd4f b) { return {{a.v[0] >= b.v[0] ? ~0u : 0u, a.v[1] >= b.v[1] ? ~0u : 0u, a.v[2] >= b.v[2] ? ~0u : 0u, a.v[3] >= b.v[3] ? ~0u : 0u}}; }
+  GX_INLINE static Simd4m cmplt(Simd4f a, Simd4f b) { return {{a.v[0] < b.v[0] ? ~0u : 0u, a.v[1] < b.v[1] ? ~0u : 0u, a.v[2] < b.v[2] ? ~0u : 0u, a.v[3] < b.v[3] ? ~0u : 0u}}; }
+  GX_INLINE static Simd4m cmple(Simd4f a, Simd4f b) { return {{a.v[0] <= b.v[0] ? ~0u : 0u, a.v[1] <= b.v[1] ? ~0u : 0u, a.v[2] <= b.v[2] ? ~0u : 0u, a.v[3] <= b.v[3] ? ~0u : 0u}}; }
+  GX_INLINE static Simd4m mask_and(Simd4m a, Simd4m b) { return {{a.v[0] & b.v[0], a.v[1] & b.v[1], a.v[2] & b.v[2], a.v[3] & b.v[3]}}; }
+  GX_INLINE static Simd4m mask_not(Simd4m a) { return {{~a.v[0], ~a.v[1], ~a.v[2], ~a.v[3]}}; }
+  GX_INLINE static Simd4f select(Simd4m m, Simd4f t, Simd4f f) { return {{m.v[0] ? t.v[0] : f.v[0], m.v[1] ? t.v[1] : f.v[1], m.v[2] ? t.v[2] : f.v[2], m.v[3] ? t.v[3] : f.v[3]}}; }
+  GX_INLINE static u32 movemask(Simd4m m) { return (m.v[0] ? 1u : 0u) | (m.v[1] ? 2u : 0u) | (m.v[2] ? 4u : 0u) | (m.v[3] ? 8u : 0u); }
+  GX_INLINE static void transpose4(Simd4f& r0, Simd4f& r1, Simd4f& r2, Simd4f& r3) {
+    Simd4f o0{{r0.v[0], r1.v[0], r2.v[0], r3.v[0]}};
+    Simd4f o1{{r0.v[1], r1.v[1], r2.v[1], r3.v[1]}};
+    Simd4f o2{{r0.v[2], r1.v[2], r2.v[2], r3.v[2]}};
+    Simd4f o3{{r0.v[3], r1.v[3], r2.v[3], r3.v[3]}};
+    r0 = o0, r1 = o1, r2 = o2, r3 = o3;
+  }
+  GX_INLINE static void modulate_pack4(Simd4f lit_r, Simd4f lit_g, Simd4f lit_b, const u32 mat_rgba[4],
+                                       const u32 alpha_hi[4], u32 out[4]) {
+    auto mod = [](u8 mat, float light) -> u8 {
+      const int l = !(light > 0.0f) ? 0 : light >= 255.0f ? 255 : static_cast<int>(light);
+      return static_cast<u8>((mat * (l + (l >> 7))) >> 8);
+    };
+    for (int k = 0; k < 4; ++k) {
+      const u32 m = mat_rgba[k];
+      out[k] = u32{mod(static_cast<u8>(m), lit_r.v[k])} | (u32{mod(static_cast<u8>(m >> 8), lit_g.v[k])} << 8) |
+               (u32{mod(static_cast<u8>(m >> 16), lit_b.v[k])} << 16) | alpha_hi[k];
+    }
+  }
+  GX_INLINE static void modulate_pack4_u32(Simd4f lit_r, Simd4f lit_g, Simd4f lit_b, u32 m0, u32 m1, u32 m2, u32 m3,
+                                           u32 a0, u32 a1, u32 a2, u32 a3, u32 out[4]) {
+    const u32 mat[4] = {m0, m1, m2, m3};
+    const u32 alp[4] = {a0, a1, a2, a3};
+    modulate_pack4(lit_r, lit_g, lit_b, mat, alp, out);
+  }
+  GX_INLINE static Simd4f load_be_s16_3(const u8* p, float scale) {
+    return make(static_cast<s16>(be16(p)) * scale, static_cast<s16>(be16(p + 2)) * scale,
+                static_cast<s16>(be16(p + 4)) * scale, 0.0f);
+  }
+  GX_INLINE static Simd4f load_be_f3(const u8* p) {
+    return make(std::bit_cast<float>(be32(p)), std::bit_cast<float>(be32(p + 4)),
+                std::bit_cast<float>(be32(p + 8)), 0.0f);
+  }
+  GX_INLINE static void load_be_f2_4(u64 uv0, u64 uv1, u64 uv2, u64 uv3, Simd4f& u, Simd4f& v) {
+    auto unpack = [](u64 uv, float& fu, float& fv) {
+      u8 b[8];
+      std::memcpy(b, &uv, 8);
+      fu = std::bit_cast<float>(be32(b));
+      fv = std::bit_cast<float>(be32(b + 4));
+    };
+    float u0, v0, u1, v1, u2, v2, u3, v3;
+    unpack(uv0, u0, v0), unpack(uv1, u1, v1), unpack(uv2, u2, v2), unpack(uv3, u3, v3);
+    u = make(u0, u1, u2, u3);
+    v = make(v0, v1, v2, v3);
+  }
+  GX_INLINE static void strip_shuffle(Simd4f v0, Simd4f v2, Simd4f& a, Simd4f& b, Simd4f& c) {
+    a = v0;
+    b = {{v0.v[1], v0.v[3], v2.v[1], v2.v[3]}};
+    c = {{v2.v[0], v2.v[0], v2.v[2], v2.v[2]}};
+  }
+};
+#endif
+
+GX_INLINE Simd4f simd_max_zero(Simd4f a) {
+  const Simd4f zero = Simd4f::splat(0.0f);
+  return Simd4f::select(Simd4f::cmpgt(a, zero), a, zero);
+}
+GX_INLINE Simd4f simd_replace_nan_one(Simd4f a) {
+  return Simd4f::select(Simd4f::cmpeq(a, a), a, Simd4f::splat(1.0f));
+}
+GX_INLINE Simd4f simd_clamp_m1_1(Simd4f a) {
+  const Simd4f lo = Simd4f::splat(-1.0f), hi = Simd4f::splat(1.0f);
+  return Simd4f::select(Simd4f::cmplt(a, lo), lo, Simd4f::select(Simd4f::cmpgt(a, hi), hi, a));
+}
+GX_INLINE Simd4f simd_safe_divide(Simd4f n, Simd4f d) {
+  const Simd4f zero = Simd4f::splat(0.0f), one = Simd4f::splat(1.0f);
+  const Simd4f fallback = Simd4f::select(Simd4f::cmpgt(n, zero), one, zero);
+  return Simd4f::select(Simd4f::cmpeq(d, zero), fallback, Simd4f::div(n, d));
+}
+
+// Writes default {0, 0, 1} texcoords from slot `start` (0, 1, or 2) through slot 7
+// using register constants (no memory reads from a static table).
+struct DefaultTexFiller {
+  Simd4f d0, d1, d2;
+  DefaultTexFiller() {
+    alignas(16) static constexpr float k0[4] = {0.0f, 0.0f, 1.0f, 0.0f};
+    alignas(16) static constexpr float k1[4] = {0.0f, 1.0f, 0.0f, 0.0f};
+    alignas(16) static constexpr float k2[4] = {1.0f, 0.0f, 0.0f, 1.0f};
+    d0 = Simd4f::load(k0);
+    d1 = Simd4f::load(k1);
+    d2 = Simd4f::load(k2);
+  }
+  GX_INLINE void fill_from_1_after_tex0(float* tex0_dst, Simd4f tex0_and_zero) const {
+    // tex0_and_zero holds {s, t, q, 0.0f} = tex[0][0..2] + tex[1][0]:
+    // writes ALL 24 floats (96 bytes) of Vertex::tex in 6 aligned/non-overlapping 16B stores!
+    tex0_and_zero.store(tex0_dst);
+    d1.store(tex0_dst + 4);
+    d2.store(tex0_dst + 8);
+    d0.store(tex0_dst + 12);
+    d1.store(tex0_dst + 16);
+    d2.store(tex0_dst + 20);
+  }
+  GX_INLINE void fill_from_1(float* dst) const {
+    // 7 slots = 21 floats (tex[1..7]): 5 SIMD stores + 1 scalar store.
+    d0.store(dst);
+    d1.store(dst + 4);
+    d2.store(dst + 8);
+    d0.store(dst + 12);
+    d1.store(dst + 16);
+    dst[20] = 1.0f;
+  }
+  GX_INLINE void fill_from_2(float* dst) const {
+    // 6 slots = 18 floats (tex[2..7]): 4 SIMD stores + 2 scalar stores.
+    d0.store(dst);
+    d1.store(dst + 4);
+    d2.store(dst + 8);
+    d0.store(dst + 12);
+    dst[16] = 0.0f;
+    dst[17] = 1.0f;
+  }
+  GX_INLINE void fill_from_0(float* dst) const {
+    // 8 slots = 24 floats (tex[0..7]): 6 SIMD stores.
+    d0.store(dst);
+    d1.store(dst + 4);
+    d2.store(dst + 8);
+    d0.store(dst + 12);
+    d1.store(dst + 16);
+    d2.store(dst + 20);
+  }
+};
 
 struct FVec3 {
   float x, y, z;
-  FVec3 operator+(const FVec3& o) const { return {x + o.x, y + o.y, z + o.z}; }
-  FVec3 operator-(const FVec3& o) const { return {x - o.x, y - o.y, z - o.z}; }
-  FVec3 operator*(float s) const { return {x * s, y * s, z * s}; }
-  float dot(const FVec3& o) const { return x * o.x + y * o.y + z * o.z; }
-  float length_sq() const { return dot(*this); }
-  FVec3 normalized() const {
-    const float len = std::sqrt(length_sq());
-    return len != 0.0f ? FVec3{x / len, y / len, z / len} : *this;
-  }
-  bool is_zero() const { return x == 0.0f && y == 0.0f && z == 0.0f; }
 };
-inline float f_safe_divide(float n, float d) { return d == 0.0f ? (n > 0.0f ? 1.0f : 0.0f) : n / d; }
-inline u8 f_modulate(u8 material, float light) {
-  const int l = std::clamp(static_cast<int>(light), 0, 255);
-  return static_cast<u8>((material * (l + (l >> 7))) >> 8);
-}
-inline FVec3 f_mul33(const float* nm, const FVec3& v) {
-  return {nm[0] * v.x + nm[1] * v.y + nm[2] * v.z, nm[3] * v.x + nm[4] * v.y + nm[5] * v.z,
-          nm[6] * v.x + nm[7] * v.y + nm[8] * v.z};
-}
 
 // Physical addresses the GPU takes from the game (textures, TLUTs, preloads,
 // EFB copies): MEM1 is up to 64 MiB (48 for GP 2, 24 for GP), as for the
@@ -171,21 +547,41 @@ class ScopeTimer {
   u64 start_;
 };
 
-// A draw's time, and the part of it from the transform's start: three clock
-// reads a draw.
-class DrawTimer {
+// Adds raw timer ticks to a plain per-Frontend accumulator (converted to ns at
+// frame end, avoiding per-draw atomic ops and tick-rate floating-point math).
+class TickScopeTimer {
  public:
-  explicit DrawTimer(Frontend::Stats& stats) : stats_(stats), start_(ticks()) {}
-  ~DrawTimer() {
-    const u64 end = ticks();
-    add(stats_.draw_ns, ticks_to_ns(end - start_));
-    if (transform_) add(stats_.transform_ns, ticks_to_ns(end - transform_));
-  }
-  void transform_starts() { transform_ = ticks(); }
+  explicit TickScopeTimer(u64& total) : total_(total), start_(ticks()) {}
+  ~TickScopeTimer() { total_ += ticks() - start_; }
 
  private:
-  Frontend::Stats& stats_;
-  u64 start_, transform_ = 0;
+  u64& total_;
+  u64 start_;
+};
+
+// Sampled draw timer: measures 1 in 16 draws (scaled by 16) so tiny 5-7 vertex
+// strips do not stall on three context-synchronizing timer reads every draw.
+class DrawTimer {
+ public:
+  static constexpr u32 kSampleMask = 15u;
+  static constexpr u64 kSampleScale = 16u;
+  DrawTimer(u64& draw_ticks, u64& transform_ticks, bool active)
+      : draw_(draw_ticks), transform_(transform_ticks), active_(active), start_(active ? ticks() : 0) {}
+  ~DrawTimer() {
+    if (!active_) return;
+    const u64 end = ticks();
+    draw_ += (end - start_) * kSampleScale;
+    if (transform_start_) transform_ += (end - transform_start_) * kSampleScale;
+  }
+  void transform_starts() {
+    if (active_) transform_start_ = ticks();
+  }
+
+ private:
+  u64& draw_;
+  u64& transform_;
+  bool active_;
+  u64 start_, transform_start_ = 0;
 };
 
 u64 mix(u64 h, u64 v) { return (h ^ (v + 0x9E3779B97F4A7C15ull + (h << 6) + (h >> 2))) * 0xBF58476D1CE4E5B9ull; }
@@ -246,7 +642,16 @@ Frontend::Frontend(MemoryReader read, void* context) : read_(read), context_(con
   bp_[BP_BLENDMODE] = 0x18;  // colour and alpha update
 }
 
-Frontend::~Frontend() = default;
+Frontend::~Frontend() { flush_stats(); }
+
+void Frontend::flush_stats() {
+  if (draw_ticks_) add(stats_.draw_ns, ticks_to_ns(draw_ticks_)), draw_ticks_ = 0;
+  if (state_ticks_) add(stats_.state_ns, ticks_to_ns(state_ticks_)), state_ticks_ = 0;
+  if (texture_ticks_) add(stats_.texture_ns, ticks_to_ns(texture_ticks_)), texture_ticks_ = 0;
+  if (transform_ticks_) add(stats_.transform_ns, ticks_to_ns(transform_ticks_)), transform_ticks_ = 0;
+  if (vertices_pending_) add(stats_.vertices, vertices_pending_), vertices_pending_ = 0;
+  draws_since_flush_ = 0;
+}
 
 Frame& Frontend::frame() {
   if (!frame_) {
@@ -257,10 +662,13 @@ Frame& Frontend::frame() {
     if (new_display_frame_) side_ = std::min(requested_side_.load(std::memory_order_relaxed), 2048u);
     new_display_frame_ = false;
     frame_->efb_width = efb_width();
+    inv_efb_width_ = 2.0f / static_cast<float>(efb_width());
     // New frame: state and texture indices are per frame, and textures are
     // re-checked against memory at least once per frame.
     state_dirty_ = true;
-    textures_dirty_ = true;
+    tex_used_dirty_ = true;
+    dirty_tex_mask_ = 0xFF;
+    active_tex_mask_ = 0;
     dumping_ = frames_ == dump_frame_;
     run_.active = false;
     dumped_state_ = ~0u;
@@ -270,6 +678,7 @@ Frame& Frontend::frame() {
 }
 
 void Frontend::end_frame(bool present) {
+  flush_stats();
   Frame& f = frame();
   f.number = frames_;
   if (present) {
@@ -382,41 +791,80 @@ void Frontend::bp_write(u8 reg, u32 value) {
     bp_mask_ = value & 0xFFFFFF;
     return;
   }
-  const u32 v = (bp_[reg] & ~bp_mask_) | (value & bp_mask_);
+  const u32 old = bp_[reg];
+  const u32 v = (old & ~bp_mask_) | (value & bp_mask_);
   bp_mask_ = 0xFFFFFF;
   bp_[reg] = v;
-  state_dirty_ = true;
 
-  // Texture registers, and which maps the TEV stages read (GENMODE's stage
-  // counts, the stage orders, the indirect references).
-  if ((reg >= 0x80 && reg < 0xC0) || reg == BP_GENMODE || reg == BP_IREF || (reg >= BP_TREF && reg < BP_TREF + 8))
-    textures_dirty_ = true;
+  // Split dirty tracking:
+  //  - BP_GENMODE bits 14-15 (cull mode) are CPU-only (assemble()) and never
+  //    affect textures or pixel shader uniforms.
+  //  - Texture registers 0x80..0xBF only dirty their specific texture unit.
+  if (reg == BP_GENMODE) {
+    constexpr u32 kCullBits = 3u << 14;
+    constexpr u32 kGenmodeTexMask = (0xFu << 10) | (0x7u << 16);  // TEV stages + indirect stages
+    if ((v & ~kCullBits) != (old & ~kCullBits) || dumping_) state_dirty_ = true;
+    if ((v & kGenmodeTexMask) != (old & kGenmodeTexMask)) tex_used_dirty_ = true;
+    return;
+  }
+  if (reg >= 0x80 && reg < 0xC0) {
+    if (v != old) {
+      const u32 unit = (reg & 3u) | (reg >= 0xA0 ? 4u : 0u);
+      dirty_tex_mask_ |= static_cast<u8>(1u << unit);
+      state_dirty_ = true;
+    }
+    return;
+  }
+  if (reg == BP_IREF || (reg >= BP_TREF && reg < BP_TREF + 8)) {
+    if (v != old) {
+      tex_used_dirty_ = true;
+      state_dirty_ = true;
+    }
+    return;
+  }
   switch (reg) {
-    case BP_TRIGGER_EFB_COPY: efb_copy(v); break;
-    case BP_LOAD_TLUT1: load_tlut(); break;
+    case BP_TRIGGER_EFB_COPY:
+      state_dirty_ = true;
+      efb_copy(v);
+      return;
+    case BP_LOAD_TLUT1:
+      load_tlut();
+      return;
     case BP_PRELOAD_MODE:
       if (v) preload_tmem();
-      break;
-    case BP_TEX_INVALIDATE: textures_dirty_ = true; break;
+      return;
+    case BP_TEX_INVALIDATE:
+      memory_hashes_.clear();
+      dirty_tex_mask_ = 0xFF;
+      state_dirty_ = true;
+      return;
     case BP_TEV_REGISTER_L:
     case BP_TEV_REGISTER_L + 2:
     case BP_TEV_REGISTER_L + 4:
     case BP_TEV_REGISTER_L + 6: {
       s32* r = bits(v, 23, 1) ? tev_konst_[(reg - BP_TEV_REGISTER_L) / 2] : tev_colors_[(reg - BP_TEV_REGISTER_L) / 2];
-      r[0] = sbits(v, 0, 11);   // red
-      r[3] = sbits(v, 12, 11);  // alpha
-      break;
+      const s32 nr = sbits(v, 0, 11), na = sbits(v, 12, 11);
+      if (r[0] != nr || r[3] != na) {
+        r[0] = nr, r[3] = na;
+        state_dirty_ = true;
+      }
+      return;
     }
     case BP_TEV_REGISTER_H:
     case BP_TEV_REGISTER_H + 2:
     case BP_TEV_REGISTER_H + 4:
     case BP_TEV_REGISTER_H + 6: {
       s32* r = bits(v, 23, 1) ? tev_konst_[(reg - BP_TEV_REGISTER_H) / 2] : tev_colors_[(reg - BP_TEV_REGISTER_H) / 2];
-      r[2] = sbits(v, 0, 11);   // blue
-      r[1] = sbits(v, 12, 11);  // green
-      break;
+      const s32 nb = sbits(v, 0, 11), ng = sbits(v, 12, 11);
+      if (r[2] != nb || r[1] != ng) {
+        r[2] = nb, r[1] = ng;
+        state_dirty_ = true;
+      }
+      return;
     }
-    default: break;
+    default:
+      if (v != old) state_dirty_ = true;
+      break;
   }
 }
 
@@ -444,13 +892,20 @@ void Frontend::indexed_load(u8 opcode, u32 value, const u32* cp) {
 }
 
 void Frontend::load_tlut() {
-  // Copies a palette from memory into TMEM.
+  // Copies a palette from memory into TMEM. Skip invalidation when the palette
+  // bytes are unchanged (games often reload identical TLUTs between draws).
   const u32 src = (bp_[BP_LOAD_TLUT0] << 5) & kPhysicalMask;
   const u32 dst = bits(bp_[BP_LOAD_TLUT1], 0, 10) << 9;
   const u32 size = bits(bp_[BP_LOAD_TLUT1], 10, 11) * 32;
   if (dst + size > kTmemSize) return;
-  if (const u8* p = read_(context_, src, size)) std::memcpy(tmem_.data() + dst, p, size);
-  textures_dirty_ = true;
+  if (const u8* p = read_(context_, src, size)) {
+    if (size > 0 && std::memcmp(tmem_.data() + dst, p, size) != 0) {
+      std::memcpy(tmem_.data() + dst, p, size);
+      ++tmem_gen_;
+      dirty_tex_mask_ = 0xFF;
+      state_dirty_ = true;
+    }
+  }
 }
 
 void Frontend::preload_tmem() {
@@ -459,6 +914,7 @@ void Frontend::preload_tmem() {
   const u32 even = bits(bp_[BP_PRELOAD_TMEM_EVEN], 0, 15) * 32;
   const u32 count = bits(bp_[BP_PRELOAD_MODE], 0, 15);
   const u32 type = bits(bp_[BP_PRELOAD_MODE], 15, 2);
+  bool changed = false;
   if (type == 3) {
     // RGBA8: alpha/red and green/blue halves of each tile go to different banks.
     const u32 odd = bits(bp_[BP_PRELOAD_TMEM_ODD], 0, 15) * 32;
@@ -467,12 +923,22 @@ void Frontend::preload_tmem() {
     for (u32 i = 0; i < count && even + 32 * (i + 1) <= kTmemSize && odd + 32 * (i + 1) <= kTmemSize; ++i) {
       std::memcpy(tmem_.data() + even + 32 * i, p + 64 * i, 32);
       std::memcpy(tmem_.data() + odd + 32 * i, p + 64 * i + 32, 32);
+      changed = true;
     }
   } else {
     const u32 size = std::min(count * 32, even < kTmemSize ? kTmemSize - even : 0);
-    if (const u8* p = read_(context_, src, size)) std::memcpy(tmem_.data() + even, p, size);
+    if (const u8* p = read_(context_, src, size)) {
+      if (size > 0 && std::memcmp(tmem_.data() + even, p, size) != 0) {
+        std::memcpy(tmem_.data() + even, p, size);
+        changed = true;
+      }
+    }
   }
-  textures_dirty_ = true;
+  if (changed) {
+    ++tmem_gen_;
+    dirty_tex_mask_ = 0xFF;
+    state_dirty_ = true;
+  }
 }
 
 // ---- EFB copies and clears ---------------------------------------------------------------------
@@ -538,19 +1004,29 @@ void Frontend::efb_copy(u32 trigger) {
       const TexFormat tf = copy_texture_format(c.format);
       const u32 size = texture_level_size(tf, width, c.height);
       const u8* mem = read_(context_, dest, size);
-      const u64 memory_hash = mem ? hash_bytes(mem, size) : 0;
       auto it = copies_.find(dest);
+      // Always take a fresh RAM hash of the EFB copy destination and drop any
+      // earlier frame-cached hash for (dest, size), so a CPU write to MEM1 at
+      // `dest` before the next bind_texture() in the same frame is never masked.
+      const u64 mem_hash = mem ? hash_bytes(mem, size) : 0;
+      if (mem) memory_hashes_.erase((u64{size} << 32) | dest);
       if (it == copies_.end() || it->second.width != width || it->second.height != c.height) {
         if (it != copies_.end()) f.releases.push_back(it->second.handle);
-        it = copies_.insert_or_assign(dest, CopiedTexture{new_handle(), width, c.height, tf, memory_hash, 0, false}).first;
+        it = copies_.insert_or_assign(dest, CopiedTexture{new_handle(), width, c.height, tf, mem_hash, 0, false}).first;
       }
       it->second.format = tf;
-      it->second.memory_hash = memory_hash;
+      it->second.memory_hash = mem_hash;
       it->second.last_used = frames_;
       c.dest = it->second.handle;
       f.copies.push_back(c);
       f.commands.push_back({Command::Type::Copy, static_cast<u32>(f.copies.size() - 1)});
-      textures_dirty_ = true;  // a texture at the destination now reads the copy
+      // Only dirty texture units currently pointed at `dest`.
+      for (u32 m = 0; m < 8; ++m) {
+        if (((bits(bp_[tex_reg(BP_TX_SETIMAGE3, m)], 0, 24) << 5) & kPhysicalMask) == dest) {
+          dirty_tex_mask_ |= static_cast<u8>(1u << m);
+          state_dirty_ = true;
+        }
+      }
     }
   }
 
@@ -561,6 +1037,7 @@ void Frontend::efb_copy(u32 trigger) {
                  copy_clear(trigger) ? " + clear" : "");
   if (copy_clear(trigger)) clear(x, y, w, h);
   if (copy_to_xfb(trigger)) {
+    flush_stats();
     static const bool log = std::getenv("OPENGP_FRAME_LOG") != nullptr;
     if (log) {
       static auto last = std::chrono::steady_clock::now();
@@ -754,7 +1231,9 @@ void Frontend::build_uniforms(PixelUniforms& u) const {
     u.orders[i][1] = bp_[BP_TEV_KSEL + i];
   }
 
-  u.misc[0] = genmode;
+  // Cull mode (bits 14-15) is handled on the CPU in assemble(); mask it out so
+  // cull-only BP_GENMODE toggles share uniforms and merge draw calls.
+  u.misc[0] = genmode & ~(3u << 14);
   // A test that always passes is left out of the shader (see pipeline_key).
   u.misc[1] = alpha_test_result(alpha) == AlphaTestResult::Pass ? 0 : alpha;
   u.misc[2] = p3;
@@ -771,27 +1250,37 @@ void Frontend::build_uniforms(PixelUniforms& u) const {
 
 u32 Frontend::draw_state() {
   Frame& f = frame();
-  if (!state_dirty_ && !textures_dirty_ && state_index_ < f.states.size()) return state_index_;
-  const ScopeTimer timer(stats_.state_ns);
+  if (!state_dirty_ && (dirty_tex_mask_ & active_tex_mask_) == 0 && !tex_used_dirty_ && state_index_ < f.states.size())
+      [[likely]]
+    return state_index_;
+  const TickScopeTimer timer(state_ticks_);
 
-  if (textures_dirty_) {
+  if (tex_used_dirty_) {
     // Texture maps the TEV (and indirect stages) read.
     const u32 genmode = bp_[BP_GENMODE];
-    bool used[8] = {};
+    u8 used_mask = 0;
     for (u32 s = 0; s < genmode_num_tev_stages(genmode); ++s) {
       const u32 order = bp_[BP_TREF + s / 2] >> ((s & 1) ? 12 : 0);
-      if (bits(order, 6, 1)) used[bits(order, 0, 3)] = true;
+      if (bits(order, 6, 1)) used_mask |= static_cast<u8>(1u << bits(order, 0, 3));
     }
-    for (u32 i = 0; i < genmode_num_ind_stages(genmode); ++i) used[bits(bp_[BP_IREF], 6 * i, 3)] = true;
-    for (u32 m = 0; m < 8; ++m) {
-      if (used[m]) {
-        state_.textures[m] = bind_texture(m, texsizes_[m]);
-      } else {
-        state_.textures[m] = {};
-        texsizes_[m][0] = texsizes_[m][1] = 1;
-      }
+    for (u32 i = 0; i < genmode_num_ind_stages(genmode); ++i)
+      used_mask |= static_cast<u8>(1u << bits(bp_[BP_IREF], 6 * i, 3));
+    // Newly enabled maps must be bound; newly disabled maps are cleared.
+    dirty_tex_mask_ |= static_cast<u8>(used_mask & ~active_tex_mask_);
+    for (u32 off = static_cast<u32>(active_tex_mask_ & ~used_mask); off; off &= off - 1) {
+      const u32 m = static_cast<u32>(std::countr_zero(off));
+      state_.textures[m] = {};
+      texsizes_[m][0] = texsizes_[m][1] = 1;
     }
-    textures_dirty_ = false;
+    active_tex_mask_ = used_mask;
+    tex_used_dirty_ = false;
+  }
+  if (u32 to_bind = static_cast<u32>(active_tex_mask_ & dirty_tex_mask_)) {
+    dirty_tex_mask_ &= static_cast<u8>(~to_bind);
+    for (; to_bind; to_bind &= to_bind - 1) {
+      const u32 m = static_cast<u32>(std::countr_zero(to_bind));
+      state_.textures[m] = bind_texture(m, texsizes_[m]);
+    }
   }
 
   state_.pipeline = pipeline_key();
@@ -808,7 +1297,7 @@ u32 Frontend::draw_state() {
 // ---- Textures ------------------------------------------------------------------------------------
 
 TextureBinding Frontend::bind_texture(u32 map, s32* size) {
-  const ScopeTimer timer(stats_.texture_ns);
+  const TickScopeTimer timer(texture_ticks_);
   const u32 mode0 = bp_[tex_reg(BP_TX_SETMODE0, map)], mode1 = bp_[tex_reg(BP_TX_SETMODE1, map)];
   const u32 image0 = bp_[tex_reg(BP_TX_SETIMAGE0, map)], image1 = bp_[tex_reg(BP_TX_SETIMAGE1, map)];
   const u32 image3 = bp_[tex_reg(BP_TX_SETIMAGE3, map)], tlut = bp_[tex_reg(BP_TX_SETTLUT, map)];
@@ -829,24 +1318,18 @@ TextureBinding Frontend::bind_texture(u32 map, s32* size) {
   const u32 bytes = texture_size(format, width, height, levels);
   const bool from_tmem = bits(image1, 21, 1);
   const u8* data = nullptr;
+  const u32 tmem_off = from_tmem ? bits(image1, 0, 15) * 32 : 0;
   if (from_tmem) {
-    const u32 tmem = bits(image1, 0, 15) * 32;
     if (format == TexFormat::RGBA8) {
       static bool warned = false;
       if (!warned) std::fprintf(stderr, "[gx] preloaded RGBA8 textures are not supported\n");
       warned = true;
       return binding;
     }
-    if (tmem + bytes <= kTmemSize) data = tmem_.data() + tmem;
+    if (tmem_off + bytes <= kTmemSize) data = tmem_.data() + tmem_off;
   } else {
-    data = read_(context_, address, bytes);
-  }
-  if (!data) return binding;
-
-  const u64 data_hash = from_tmem ? hash_bytes(data, bytes) : memory_hash(data, address, bytes);
-
-  // An EFB copy at this address, not overwritten since?
-  if (!from_tmem) {
+    // Check EFB copies BEFORE hashing texture RAM (avoids hashing twice when
+    // the texture format/mip count differs from the copy format).
     if (auto it = copies_.find(address); it != copies_.end() && it->second.width == width && it->second.height == height) {
       const u32 copy_bytes = texture_level_size(it->second.format, width, height);
       const u8* mem = read_(context_, address, copy_bytes);
@@ -856,7 +1339,11 @@ TextureBinding Frontend::bind_texture(u32 map, s32* size) {
         return binding;
       }
     }
+    data = read_(context_, address, bytes);
   }
+  if (!data) return binding;
+
+  const u64 data_hash = from_tmem ? tmem_hash(tmem_off, bytes) : memory_hash(data, address, bytes);
 
   u64 key = mix(mix(mix(data_hash, address), (u64{width} << 32) | height), (u64{levels} << 8) | static_cast<u32>(format));
   const u32 tlut_offset = bits(tlut, 0, 10) << 9;
@@ -864,7 +1351,7 @@ TextureBinding Frontend::bind_texture(u32 map, s32* size) {
   if (is_paletted(format)) {
     const u32 entries = palette_entries(format);
     const u32 tlut_bytes = std::min(entries * 2, kTmemSize - tlut_offset);
-    key = mix(mix(key, hash_bytes(tmem_.data() + tlut_offset, tlut_bytes)), static_cast<u32>(tlut_format));
+    key = mix(mix(key, tmem_hash(tlut_offset, tlut_bytes)), static_cast<u32>(tlut_format));
   }
 
   Frame& f = frame();
@@ -912,11 +1399,21 @@ u64 Frontend::memory_hash(const u8* data, u32 address, u32 size) {
   return m.hash;
 }
 
+u64 Frontend::tmem_hash(u32 offset, u32 size) {
+  if (tmem_hashes_.size() > 4096) tmem_hashes_.clear();
+  MemoryHash& m = tmem_hashes_[(u64{size} << 32) | offset];
+  if (m.frame != tmem_gen_) {
+    m.hash = hash_bytes(tmem_.data() + offset, size);
+    m.frame = tmem_gen_;
+  }
+  return m.hash;
+}
+
 // ---- Draws ---------------------------------------------------------------------------------------
 
 void Frontend::draw(u8 primitive, u8 vat, u16 count, std::span<const u8> vertices, const u32* cp) {
   if (!output_ || count == 0) return;
-  DrawTimer timer(stats_);
+  DrawTimer timer(draw_ticks_, transform_ticks_, (draw_sample_++ & DrawTimer::kSampleMask) == 0);
   Frame& f = frame();
 
   const u32 state = draw_state();
@@ -926,6 +1423,13 @@ void Frontend::draw(u8 primitive, u8 vat, u16 count, std::span<const u8> vertice
   loader_.setup(cp, vat, ram_, ram_size_);
   const u32 stride = loader_.size();
   if (std::size_t{stride} * count > vertices.size()) return;
+
+  const u32 cull = genmode_cull_mode(bp_[BP_GENMODE]);
+  if (cull == 3 && primitive <= 4 && !dumping_ && !loader_.has_normal()) {
+    vertices_pending_ += count;
+    if (++draws_since_flush_ >= 4096) flush_stats();
+    return;
+  }
 
   const u32 off = bp_[BP_SCISSOR_OFFSET];
   const Viewport vp{xf_.viewport_wd(),
@@ -938,412 +1442,1076 @@ void Frontend::draw(u8 primitive, u8 vat, u16 count, std::span<const u8> vertice
 
   const u32 base = static_cast<u32>(f.vertices.size());
   f.vertices.resize(base + count);
-  clip_.resize(count);
-  skip_.resize(count);
+  const bool need_clip = (cull == 1 || cull == 2) && primitive <= 4;
+  const std::size_t padded = std::size_t{count} + 4;
+  if (need_clip && clip_x_.size() < padded) {
+    clip_x_.resize(padded);
+    clip_y_.resize(padded);
+    clip_w_.resize(padded);
+  }
+  if (skip_.size() < padded) skip_.resize(padded);
   const u32 mia = xf_.reg(XF_MATRIX_INDEX_A), mib = xf_.reg(XF_MATRIX_INDEX_B);
-  TransformedVertex t{};  // an emboss generator may read a later, not yet written coordinate
   timer.transform_starts();
-  add(stats_.vertices, count);
+  vertices_pending_ += count;
   xf_.prepare();
-  loader_.begin(mia, mib, input_);
-  xf_.begin(t);
-  if (!generic_vertices_ && xf_.fast_unlit_tex1()) {
-    const u32 load_mode = loader_.fast_common_layout();
-    static constexpr float kDefaultTex[8][3] = {{0, 0, 1}, {0, 0, 1}, {0, 0, 1}, {0, 0, 1},
-                                                 {0, 0, 1}, {0, 0, 1}, {0, 0, 1}, {0, 0, 1}};
-    if (load_mode >= 5) {  // with a texture coordinate
-      // Fused loader + transform: the loader's fast layout has no matrix
-      // indices, so every vertex of the draw uses the same position and
-      // texture matrix rows. Hoist the matrices, projection, post matrix and
-      // material colours out of the per-vertex loop.
-      const u8* const ram = loader_.fast_ram_ptr();
+  bool any_skip = false;
+
+  const u32 load_mode = (!generic_vertices_ && xf_.fast_unlit_tex1()) ? loader_.fast_common_layout() : 0u;
+  if (load_mode >= 1) {
+      // Fused 4-wide SIMD loader + unlit transform + viewport: in-register
+      // big-endian float3/float2 loads + 4x4 transpose eliminate stack
+      // store-forwarding stalls; packed 4-float row vectors keep all constants
+      // in registers; each Vertex is written with 7 SIMD stores + 1 u64 color store.
+      const u8* __restrict const ram = loader_.fast_ram_ptr();
       const u32 ram_size = loader_.fast_ram_size_v();
       const u32 pos_base = loader_.fast_pos_base(), pos_stride = loader_.fast_pos_stride();
       const u32 col_base = loader_.fast_color_base(), col_stride = loader_.fast_color_stride();
       const u32 tex_base = loader_.fast_tex_base(), tex_stride = loader_.fast_tex_stride();
-      const float* const m = xf_.fast_matrix_row(loader_.fast_default_posmtx());
-      const float* const tm = xf_.fast_matrix_row(loader_.fast_default_texmtx(0));
-      const float* const pp = xf_.fast_proj();
-      const float* const post = xf_.fast_post_row();
+      const float* __restrict const m = xf_.fast_matrix_row(bits(mia, 0, 6));
+      const float* __restrict const tm = xf_.fast_matrix_row(bits(mia, 6, 6));
+      const float* __restrict const pp = xf_.fast_proj();
+      const float* __restrict const post = xf_.fast_post_row();
       const bool src_pos = xf_.fast_src_pos(), dual = xf_.fast_dual_tex(), post_norm = xf_.fast_post_normalize();
       const u32 ncolors = std::min(xf_.fast_num_colors(), 2u);
       const bool c0_from = xf_.fast_color_from_vertex(0), a0_from = xf_.fast_alpha_from_vertex(0);
       const bool c1_from = xf_.fast_color_from_vertex(1), a1_from = xf_.fast_alpha_from_vertex(1);
       const u32 mat0 = xf_.fast_material_packed(0), mat1 = xf_.fast_material_packed(1);
-      const float m0 = m[0], m1 = m[1], m2 = m[2], m3 = m[3], m4 = m[4], m5 = m[5], m6 = m[6], m7 = m[7],
-                  m8 = m[8], m9 = m[9], m10 = m[10], m11 = m[11];
-      const float t0 = tm[0], t1 = tm[1], t2 = tm[2], t3 = tm[3], t4 = tm[4], t5 = tm[5], t6 = tm[6], t7 = tm[7];
-      const float p0 = pp[0], p1 = pp[1], p2 = pp[2], p3 = pp[3], p4 = pp[4], p5 = pp[5];
-      const float q0 = post[0], q1 = post[1], q2 = post[2], q3 = post[3], q4 = post[4], q5 = post[5], q6 = post[6],
-                  q7 = post[7], q8 = post[8], q9 = post[9], q10 = post[10], q11 = post[11];
-      const float wd = vp.wd, ht = vp.ht, zrange = vp.zrange, farz = vp.farz, vx0 = vp.x0, vy0 = vp.y0;
-      const float xs = 2.0f / vp.efb_width, ys = 2.0f / kEfbHeight, zs = 1.0f / 16777216.0f;
-      const bool need_col0 = c0_from || a0_from;
-      const bool need_col1 = ncolors >= 2 && (c1_from || a1_from);
-      const bool need_col = need_col0 || need_col1;
-      auto run_fused = [&](auto cm) __attribute__((always_inline)) {
-        constexpr int CM = decltype(cm)::value;
-        for (u32 i = 0; i < count; ++i) {
-          const u8* src = vertices.data() + std::size_t{i} * stride;
-          // Position: INDEX16 into the float3 array.
-          const u16 pi = be16(src);
-          src += 2;
-          bool skip = pi == 0xFFFF;
-          const u32 pa = (pos_base + u32{pi} * pos_stride) & 0x1FFFFFFF;
-          float x = 0.0f, y = 0.0f, z = 0.0f;
-          if (u64{pa} + 12 <= ram_size) {
-            const u8* p = ram + pa;
-            x = std::bit_cast<float>(be32(p));
-            y = std::bit_cast<float>(be32(p + 4));
-            z = std::bit_cast<float>(be32(p + 8));
-          } else {
-            skip = true;
-          }
-          // Colour 0: absent (white), direct RGBA8, or INDEX16 RGBA8.
-          u32 vcol0 = 0xFFFFFFFFu;
-          if constexpr (CM == 2) {
-            if (need_col) std::memcpy(&vcol0, src, 4);
-            src += 4;
-          } else if constexpr (CM == 3) {
-            const u16 ci = be16(src);
-            src += 2;
-            if (need_col) {
-              const u32 ca = (col_base + u32{ci} * col_stride) & 0x1FFFFFFF;
-              if (u64{ca} + 4 <= ram_size) std::memcpy(&vcol0, ram + ca, 4);
-            }
-          }
-          // Texture coordinate 0 (INDEX16 float2).
-          float tu = 0.0f, tv = 0.0f;
-          const u16 ti = be16(src);
-          if (!src_pos) {
-            const u32 ta = (tex_base + u32{ti} * tex_stride) & 0x1FFFFFFF;
-            if (u64{ta} + 8 <= ram_size) {
-              const u8* p = ram + ta;
-              tu = std::bit_cast<float>(be32(p));
-              tv = std::bit_cast<float>(be32(p + 4));
-            }
-          }
-          const float vx = m0 * x + m1 * y + m2 * z + m3;
-          const float vy = m4 * x + m5 * y + m6 * z + m7;
-          const float vz = m8 * x + m9 * y + m10 * z + m11;
-          const float c0 = p0 * vx + p1 * vz;
-          const float c1 = p2 * vy + p3 * vz;
-          const float c2 = (p4 * vz + p5) * (1.0f - 1e-7f);
-          const float c3 = -vz;
-          u32 col0 = ncolors >= 1 ? mat0 : 0u;
-          if (ncolors >= 1) {
-            if (c0_from) col0 = (col0 & 0xFF000000u) | (vcol0 & 0x00FFFFFFu);
-            if (a0_from) col0 = (col0 & 0x00FFFFFFu) | (vcol0 & 0xFF000000u);
-          }
-          u32 col1 = ncolors >= 2 ? mat1 : 0u;
-          if (ncolors >= 2) {
-            if (c1_from) col1 = (col1 & 0xFF000000u) | 0x00FFFFFFu;
-            if (a1_from) col1 = (col1 & 0x00FFFFFFu) | 0xFF000000u;
-          }
-          float sx = src_pos ? x : tu, sy = src_pos ? y : tv;
-          if (std::isnan(sx)) sx = 1.0f;
-          if (std::isnan(sy)) sy = 1.0f;
-          float dx = t0 * sx + t1 * sy + t2 + t3;
-          float dy = t4 * sx + t5 * sy + t6 + t7;
-          float dz = 1.0f;
-          if (dual) {
-            if (post_norm) {
-              const float len = std::sqrt(dx * dx + dy * dy + dz * dz);
-              if (len != 0.0f) dx = dx / len, dy = dy / len, dz = dz / len;
-            }
-            const float px = q0 * dx + q1 * dy + q2 * dz + q3;
-            const float py = q4 * dx + q5 * dy + q6 * dz + q7;
-            const float pz = q8 * dx + q9 * dy + q10 * dz + q11;
-            dx = px, dy = py, dz = pz;
-          }
-          if (dz == 0.0f) {
-            dx = std::clamp(dx / 2.0f, -1.0f, 1.0f);
-            dy = std::clamp(dy / 2.0f, -1.0f, 1.0f);
-          }
-          Vertex& v = f.vertices[base + i];
-          const float w = c3;
-          v.pos[0] = (c0 * wd + vx0 * w) * xs - w;
-          v.pos[1] = w - (c1 * ht + vy0 * w) * ys;
-          v.pos[2] = (c2 * zrange + farz * w) * zs;
-          v.pos[3] = w;
-          v.color[0] = col0;
-          v.color[1] = col1;
-          v.tex[0][0] = dx, v.tex[0][1] = dy, v.tex[0][2] = dz;
-          std::memcpy(&v.tex[1][0], kDefaultTex, sizeof(kDefaultTex) - 12);
-          clip_[i] = std::array<float, 4>{c0, c1, c2, c3};
-          skip_[i] = skip;
+      const u32 col0_vtx_mask =
+          (ncolors >= 1) ? ((c0_from ? 0x00FFFFFFu : 0u) | (a0_from ? 0xFF000000u : 0u)) : 0u;
+      const u32 col0_const = (ncolors >= 1) ? (mat0 & ~col0_vtx_mask) : 0u;
+      const u32 col1_vtx_mask = (c1_from ? 0x00FFFFFFu : 0u) | (a1_from ? 0xFF000000u : 0u);
+      const u32 col1_const = (ncolors >= 2) ? ((mat1 & ~col1_vtx_mask) | col1_vtx_mask) : 0u;
+      const bool need_col = col0_vtx_mask != 0;
+
+      const Simd4f mr0 = Simd4f::load(m), mr1 = Simd4f::load(m + 4), mr2 = Simd4f::load(m + 8);
+      const Simd4f pr0 = Simd4f::load(pp);
+      const Simd4f pr1 = Simd4f::make(pp[4], pp[5], 1.0f - 1e-7f, 0.0f);
+      const Simd4f tr0 = Simd4f::load(tm), tr1 = Simd4f::load(tm + 4);
+      const Simd4f vpr0 = Simd4f::make(vp.wd, vp.ht, vp.zrange, vp.farz);
+      const Simd4f vpr1 = Simd4f::make(vp.x0, vp.y0, inv_efb_width_, 2.0f / kEfbHeight);
+      const Simd4f vzs = Simd4f::splat(1.0f / 16777216.0f);
+      const Simd4f vzero = Simd4f::splat(0.0f), vone = Simd4f::splat(1.0f), vhalf = Simd4f::splat(0.5f);
+      const DefaultTexFiller def_tex;
+      const u8* __restrict const vdata = vertices.data();
+      Vertex* __restrict const vout_base = f.vertices.data() + base;
+      float* __restrict const cx_ptr = need_clip ? clip_x_.data() : nullptr;
+      float* __restrict const cy_ptr = need_clip ? clip_y_.data() : nullptr;
+      float* __restrict const cw_ptr = need_clip ? clip_w_.data() : nullptr;
+      u8* __restrict const sk_ptr = skip_.data();
+
+      auto run_fused = [&](auto cm_tag, auto has_tex_tag, auto dual_tag) GX_LAMBDA_INLINE {
+        constexpr int CM = decltype(cm_tag)::value;
+        constexpr bool HAS_TEX = decltype(has_tex_tag)::value;
+        constexpr int DUAL = decltype(dual_tag)::value;
+        Simd4f qr0{}, qr1{}, qr2{};
+        if constexpr (DUAL != 0) {
+          qr0 = Simd4f::load(post);
+          qr1 = Simd4f::load(post + 4);
+          qr2 = Simd4f::load(post + 8);
         }
+
+        auto process_chunk = [&](u32 i, auto full4_tag, u32 n) GX_LAMBDA_INLINE {
+          constexpr bool FULL4 = decltype(full4_tag)::value;
+          Simd4f p_in[4];
+          u64 uv_raw[4] = {0, 0, 0, 0};
+          u32 cols0[4];
+          u8 sks[4] = {0, 0, 0, 0};
+          const u32 lim = FULL4 ? 4u : n;
+          for (u32 k = 0; k < lim; ++k) {
+            const u8* src = vdata + std::size_t{i + k} * stride;
+            const u16 pi = be16(src);
+            src += 2;
+            u8 sk = pi == 0xFFFF ? 1u : 0u;
+            const u32 pa = (pos_base + u32{pi} * pos_stride) & 0x1FFFFFFF;
+            if (u64{pa} + 12 <= ram_size) [[likely]] {
+              p_in[k] = Simd4f::load_be_f3(ram + pa);
+            } else {
+              p_in[k] = vzero;
+              sk = 1;
+            }
+            sks[k] = sk;
+            any_skip = any_skip || (sk != 0);
+
+            u32 vcol0 = 0xFFFFFFFFu;
+            if constexpr (CM == 2) {
+              if (need_col) std::memcpy(&vcol0, src, 4);
+              src += 4;
+            } else if constexpr (CM == 3) {
+              const u16 ci = be16(src);
+              src += 2;
+              if (need_col) {
+                const u32 ca = (col_base + u32{ci} * col_stride) & 0x1FFFFFFF;
+                if (u64{ca} + 4 <= ram_size) [[likely]] std::memcpy(&vcol0, ram + ca, 4);
+              }
+            }
+            cols0[k] = col0_const | (vcol0 & col0_vtx_mask);
+
+            if constexpr (HAS_TEX) {
+              const u16 ti = be16(src);
+              if (!src_pos) {
+                const u32 ta = (tex_base + u32{ti} * tex_stride) & 0x1FFFFFFF;
+                if (u64{ta} + 8 <= ram_size) [[likely]] std::memcpy(&uv_raw[k], ram + ta, 8);
+              }
+            }
+          }
+          if constexpr (!FULL4) {
+            for (u32 k = lim; k < 4; ++k) {
+              p_in[k] = p_in[0];
+              uv_raw[k] = uv_raw[0];
+            }
+          }
+
+          Simd4f::transpose4(p_in[0], p_in[1], p_in[2], p_in[3]);
+          const Simd4f x = p_in[0], y = p_in[1], z = p_in[2];
+          const Simd4f vx = Simd4f::add(
+              Simd4f::add(Simd4f::add(Simd4f::mul_lane<0>(x, mr0), Simd4f::mul_lane<1>(y, mr0)),
+                          Simd4f::mul_lane<2>(z, mr0)),
+              Simd4f::dup_lane<3>(mr0));
+          const Simd4f vy = Simd4f::add(
+              Simd4f::add(Simd4f::add(Simd4f::mul_lane<0>(x, mr1), Simd4f::mul_lane<1>(y, mr1)),
+                          Simd4f::mul_lane<2>(z, mr1)),
+              Simd4f::dup_lane<3>(mr1));
+          const Simd4f vz = Simd4f::add(
+              Simd4f::add(Simd4f::add(Simd4f::mul_lane<0>(x, mr2), Simd4f::mul_lane<1>(y, mr2)),
+                          Simd4f::mul_lane<2>(z, mr2)),
+              Simd4f::dup_lane<3>(mr2));
+
+          const Simd4f c0 = Simd4f::add(Simd4f::mul_lane<0>(vx, pr0), Simd4f::mul_lane<1>(vz, pr0));
+          const Simd4f c1 = Simd4f::add(Simd4f::mul_lane<2>(vy, pr0), Simd4f::mul_lane<3>(vz, pr0));
+          const Simd4f c2 = Simd4f::mul_lane<2>(Simd4f::add(Simd4f::mul_lane<0>(vz, pr1), Simd4f::dup_lane<1>(pr1)), pr1);
+          const Simd4f c3 = Simd4f::neg(vz);
+
+          if (need_clip) {
+            c0.store(cx_ptr + i);
+            c1.store(cy_ptr + i);
+            c3.store(cw_ptr + i);
+          }
+
+          Simd4f ox = Simd4f::sub(
+              Simd4f::mul_lane<2>(Simd4f::add(Simd4f::mul_lane<0>(c0, vpr0), Simd4f::mul_lane<0>(c3, vpr1)), vpr1), c3);
+          Simd4f oy = Simd4f::sub(
+              c3, Simd4f::mul_lane<3>(Simd4f::add(Simd4f::mul_lane<1>(c1, vpr0), Simd4f::mul_lane<1>(c3, vpr1)), vpr1));
+          Simd4f oz = Simd4f::mul(Simd4f::add(Simd4f::mul_lane<2>(c2, vpr0), Simd4f::mul_lane<3>(c3, vpr0)), vzs);
+          Simd4f ow = c3;
+          Simd4f::transpose4(ox, oy, oz, ow);
+
+          Simd4f sx, sy;
+          if (src_pos) {
+            sx = simd_replace_nan_one(x);
+            sy = simd_replace_nan_one(y);
+          } else if constexpr (HAS_TEX) {
+            Simd4f tu, tv;
+            Simd4f::load_be_f2_4(uv_raw[0], uv_raw[1], uv_raw[2], uv_raw[3], tu, tv);
+            sx = simd_replace_nan_one(tu);
+            sy = simd_replace_nan_one(tv);
+          } else {
+            sx = vzero;
+            sy = vzero;
+          }
+          Simd4f dx = Simd4f::add(
+              Simd4f::add(Simd4f::add(Simd4f::mul_lane<0>(sx, tr0), Simd4f::mul_lane<1>(sy, tr0)),
+                          Simd4f::dup_lane<2>(tr0)),
+              Simd4f::dup_lane<3>(tr0));
+          Simd4f dy = Simd4f::add(
+              Simd4f::add(Simd4f::add(Simd4f::mul_lane<0>(sx, tr1), Simd4f::mul_lane<1>(sy, tr1)),
+                          Simd4f::dup_lane<2>(tr1)),
+              Simd4f::dup_lane<3>(tr1));
+          Simd4f dz = vone;
+          if constexpr (DUAL != 0) {
+            if constexpr (DUAL == 2) {
+              const Simd4f len = Simd4f::sqrt(
+                  Simd4f::add(Simd4f::add(Simd4f::mul(dx, dx), Simd4f::mul(dy, dy)), Simd4f::mul(dz, dz)));
+              const Simd4m nz = Simd4f::cmpneq(len, vzero);
+              dx = Simd4f::select(nz, Simd4f::div(dx, len), dx);
+              dy = Simd4f::select(nz, Simd4f::div(dy, len), dy);
+              dz = Simd4f::select(nz, Simd4f::div(dz, len), dz);
+            }
+            const Simd4f qx = Simd4f::add(
+                Simd4f::add(Simd4f::add(Simd4f::mul_lane<0>(dx, qr0), Simd4f::mul_lane<1>(dy, qr0)),
+                            Simd4f::mul_lane<2>(dz, qr0)),
+                Simd4f::dup_lane<3>(qr0));
+            const Simd4f qy = Simd4f::add(
+                Simd4f::add(Simd4f::add(Simd4f::mul_lane<0>(dx, qr1), Simd4f::mul_lane<1>(dy, qr1)),
+                            Simd4f::mul_lane<2>(dz, qr1)),
+                Simd4f::dup_lane<3>(qr1));
+            const Simd4f qz = Simd4f::add(
+                Simd4f::add(Simd4f::add(Simd4f::mul_lane<0>(dx, qr2), Simd4f::mul_lane<1>(dy, qr2)),
+                            Simd4f::mul_lane<2>(dz, qr2)),
+                Simd4f::dup_lane<3>(qr2));
+            const Simd4m z0 = Simd4f::cmpeq(qz, vzero);
+            dx = Simd4f::select(z0, simd_clamp_m1_1(Simd4f::mul(qx, vhalf)), qx);
+            dy = Simd4f::select(z0, simd_clamp_m1_1(Simd4f::mul(qy, vhalf)), qy);
+            dz = qz;
+          }
+
+          Simd4f t0 = dx, t1 = dy, t2 = dz, t3 = vzero;
+          Simd4f::transpose4(t0, t1, t2, t3);
+          const Simd4f opos[4] = {ox, oy, oz, ow};
+          const Simd4f otex[4] = {t0, t1, t2, t3};
+          if constexpr (FULL4) {
+            std::memcpy(sk_ptr + i, sks, 4);
+            for (u32 k = 0; k < 4; ++k) {
+              Vertex& v = vout_base[i + k];
+              opos[k].store(v.pos);
+              v.color[0] = cols0[k];
+              v.color[1] = col1_const;
+              def_tex.fill_from_1_after_tex0(&v.tex[0][0], otex[k]);
+            }
+          } else {
+            for (u32 k = 0; k < lim; ++k) {
+              sk_ptr[i + k] = sks[k];
+              Vertex& v = vout_base[i + k];
+              opos[k].store(v.pos);
+              v.color[0] = cols0[k];
+              v.color[1] = col1_const;
+              def_tex.fill_from_1_after_tex0(&v.tex[0][0], otex[k]);
+            }
+          }
+        };
+
+        u32 i = 0;
+        for (; i + 4 <= count; i += 4) process_chunk(i, std::true_type{}, 4);
+        if (i < count) process_chunk(i, std::false_type{}, count - i);
       };
-      if (load_mode == 5) run_fused(std::integral_constant<int, 1>{});
-      else if (load_mode == 6) run_fused(std::integral_constant<int, 2>{});
-      else run_fused(std::integral_constant<int, 3>{});
-    } else {
-      for (u32 i = 0; i < count; ++i) {
-        loader_.load(vertices.data() + std::size_t{i} * stride, input_);
-        float clip[4], tex[3];
-        u32 color[2];
-        xf_.transform_unlit_tex1(input_, clip, color, tex);
-        Vertex& v = f.vertices[base + i];
-        vp.apply(clip, v.pos);
-        v.color[0] = color[0];
-        v.color[1] = color[1];
-        v.tex[0][0] = tex[0], v.tex[0][1] = tex[1], v.tex[0][2] = tex[2];
-        std::memcpy(&v.tex[1][0], kDefaultTex, sizeof(kDefaultTex) - 12);
-        std::memcpy(clip_[i].data(), clip, sizeof(clip));
-        skip_[i] = input_.skip;
+
+      auto dispatch_dual = [&](auto cm_tag, auto has_tex_tag) GX_LAMBDA_INLINE {
+        if (!dual) run_fused(cm_tag, has_tex_tag, std::integral_constant<int, 0>{});
+        else if (!post_norm) run_fused(cm_tag, has_tex_tag, std::integral_constant<int, 1>{});
+        else run_fused(cm_tag, has_tex_tag, std::integral_constant<int, 2>{});
+      };
+      const u32 cm = load_mode & 3u;
+      if (load_mode & 4u) {
+        if (cm == 1) dispatch_dual(std::integral_constant<int, 1>{}, std::true_type{});
+        else if (cm == 2) dispatch_dual(std::integral_constant<int, 2>{}, std::true_type{});
+        else dispatch_dual(std::integral_constant<int, 3>{}, std::true_type{});
+      } else {
+        if (cm == 1) dispatch_dual(std::integral_constant<int, 1>{}, std::false_type{});
+        else if (cm == 2) dispatch_dual(std::integral_constant<int, 2>{}, std::false_type{});
+        else dispatch_dual(std::integral_constant<int, 3>{}, std::false_type{});
+      }
+  } else if (!generic_vertices_ && xf_.fast_unlit_ok() && loader_.fast_unlit_indexed_layout()) {
+    // Broader 4-wide SIMD unlit path: covers INDEX8/INDEX16 positions, colours,
+    // and texcoords, plus 0..2 regular texgens (pos/tex0/tex1, abc1/stq/dual).
+    const u8* __restrict const ram = loader_.fast_ram_ptr();
+    const u32 ram_size = loader_.fast_ram_size_v();
+    const u32 pos_base = loader_.fast_pos_base(), pos_stride = loader_.fast_pos_stride();
+    const bool pos16 = loader_.fast_pos_type() == 3;
+    const u32 col_base = loader_.fast_color_base(), col_stride = loader_.fast_color_stride();
+    const u32 col_type = loader_.fast_color_type();
+    const u32 col_idx_bytes = col_type == 2 ? 1u : col_type == 3 ? 2u : 0u;
+    const u32 num_vtex = loader_.fast_num_tex();
+    const u32 tex_base = loader_.fast_tex_base(), tex_stride = loader_.fast_tex_stride();
+    const bool tex0_16 = num_vtex >= 1 && loader_.fast_tex_type(0) == 3;
+    const u32 tex1_base = loader_.fast_tex1_base(), tex1_stride = loader_.fast_tex1_stride();
+    const bool tex1_16 = num_vtex >= 2 && loader_.fast_tex_type(1) == 3;
+    const float* __restrict const m = xf_.fast_matrix_row(bits(mia, 0, 6));
+    const float* __restrict const pp = xf_.fast_proj();
+    const u32 ncolors = std::min(xf_.fast_num_colors(), 2u);
+    const u32 ntex = xf_.fast_lit_ntexgens();
+    const bool dual = xf_.fast_dual_tex();
+    const bool c0_from = xf_.fast_color_from_vertex(0), a0_from = xf_.fast_alpha_from_vertex(0);
+    const bool c1_from = xf_.fast_color_from_vertex(1), a1_from = xf_.fast_alpha_from_vertex(1);
+    const u32 mat0 = xf_.fast_material_packed(0), mat1 = xf_.fast_material_packed(1);
+    const u32 col0_vtx_mask =
+        (ncolors >= 1) ? ((c0_from ? 0x00FFFFFFu : 0u) | (a0_from ? 0xFF000000u : 0u)) : 0u;
+    const u32 col0_const = (ncolors >= 1) ? (mat0 & ~col0_vtx_mask) : 0u;
+    const u32 col1_vtx_mask = (c1_from ? 0x00FFFFFFu : 0u) | (a1_from ? 0xFF000000u : 0u);
+    const u32 col1_const = (ncolors >= 2) ? ((mat1 & ~col1_vtx_mask) | col1_vtx_mask) : 0u;
+    const bool need_col = col0_vtx_mask != 0;
+
+    u32 tg_src[2] = {0, 0};
+    bool tg_abc1[2] = {false, false}, tg_stq[2] = {false, false}, tg_post_norm[2] = {false, false};
+    Simd4f tg_t0[2]{}, tg_t1[2]{}, tg_t2[2]{}, tg_q0[2]{}, tg_q1[2]{}, tg_q2[2]{};
+    const float* tg_mat[2] = {xf_.fast_matrix_row(bits(mia, 6, 6)), xf_.fast_matrix_row(bits(mia, 12, 6))};
+    for (u32 ti = 0; ti < ntex; ++ti) {
+      tg_src[ti] = xf_.fast_tg_source(ti);
+      tg_abc1[ti] = xf_.fast_tg_abc1(ti);
+      tg_stq[ti] = xf_.fast_tg_stq(ti);
+      tg_post_norm[ti] = xf_.fast_tg_post_norm(ti);
+      tg_t0[ti] = Simd4f::load(tg_mat[ti]);
+      tg_t1[ti] = Simd4f::load(tg_mat[ti] + 4);
+      if (tg_stq[ti]) tg_t2[ti] = Simd4f::load(tg_mat[ti] + 8);
+      if (dual) {
+        const float* pm = xf_.fast_tg_post_row(ti);
+        tg_q0[ti] = Simd4f::load(pm);
+        tg_q1[ti] = Simd4f::load(pm + 4);
+        tg_q2[ti] = Simd4f::load(pm + 8);
       }
     }
+
+    const Simd4f mr0 = Simd4f::load(m), mr1 = Simd4f::load(m + 4), mr2 = Simd4f::load(m + 8);
+    const Simd4f pr0 = Simd4f::load(pp);
+    const Simd4f pr1 = Simd4f::make(pp[4], pp[5], 1.0f - 1e-7f, 0.0f);
+    const Simd4f vpr0 = Simd4f::make(vp.wd, vp.ht, vp.zrange, vp.farz);
+    const Simd4f vpr1 = Simd4f::make(vp.x0, vp.y0, inv_efb_width_, 2.0f / kEfbHeight);
+    const Simd4f vzs = Simd4f::splat(1.0f / 16777216.0f);
+    const Simd4f vzero = Simd4f::splat(0.0f), vone = Simd4f::splat(1.0f), vhalf = Simd4f::splat(0.5f);
+    const DefaultTexFiller def_tex;
+    const u8* __restrict const vdata = vertices.data();
+    Vertex* __restrict const vout_base = f.vertices.data() + base;
+    float* __restrict const cx_ptr = need_clip ? clip_x_.data() : nullptr;
+    float* __restrict const cy_ptr = need_clip ? clip_y_.data() : nullptr;
+    float* __restrict const cw_ptr = need_clip ? clip_w_.data() : nullptr;
+    u8* __restrict const sk_ptr = skip_.data();
+
+    auto eval_unlit_tg4 = [&](u32 idx, Simd4f x, Simd4f y, Simd4f z, Simd4f u0, Simd4f v0, Simd4f u1, Simd4f v1,
+                              Simd4f& odx, Simd4f& ody, Simd4f& odz) GX_LAMBDA_INLINE {
+      const u32 src = tg_src[idx];
+      Simd4f sx, sy, sz;
+      if (src == 5) {
+        sx = u0, sy = v0, sz = vone;
+      } else if (src == 6) {
+        sx = u1, sy = v1, sz = vone;
+      } else {
+        sx = x, sy = y, sz = z;
+      }
+      sx = simd_replace_nan_one(sx);
+      sy = simd_replace_nan_one(sy);
+      sz = tg_abc1[idx] ? simd_replace_nan_one(sz) : vone;
+      const Simd4f t0 = tg_t0[idx], t1 = tg_t1[idx];
+      Simd4f dx = Simd4f::add(
+          Simd4f::add(Simd4f::add(Simd4f::mul_lane<0>(sx, t0), Simd4f::mul_lane<1>(sy, t0)),
+                      Simd4f::mul_lane<2>(sz, t0)),
+          Simd4f::dup_lane<3>(t0));
+      Simd4f dy = Simd4f::add(
+          Simd4f::add(Simd4f::add(Simd4f::mul_lane<0>(sx, t1), Simd4f::mul_lane<1>(sy, t1)),
+                      Simd4f::mul_lane<2>(sz, t1)),
+          Simd4f::dup_lane<3>(t1));
+      Simd4f dz = vone;
+      if (tg_stq[idx]) {
+        const Simd4f t2 = tg_t2[idx];
+        dz = Simd4f::add(
+            Simd4f::add(Simd4f::add(Simd4f::mul_lane<0>(sx, t2), Simd4f::mul_lane<1>(sy, t2)),
+                        Simd4f::mul_lane<2>(sz, t2)),
+            Simd4f::dup_lane<3>(t2));
+      }
+      if (dual) {
+        if (tg_post_norm[idx]) {
+          const Simd4f len = Simd4f::sqrt(
+              Simd4f::add(Simd4f::add(Simd4f::mul(dx, dx), Simd4f::mul(dy, dy)), Simd4f::mul(dz, dz)));
+          const Simd4m nzm = Simd4f::cmpneq(len, vzero);
+          dx = Simd4f::select(nzm, Simd4f::div(dx, len), dx);
+          dy = Simd4f::select(nzm, Simd4f::div(dy, len), dy);
+          dz = Simd4f::select(nzm, Simd4f::div(dz, len), dz);
+        }
+        const Simd4f q0 = tg_q0[idx], q1 = tg_q1[idx], q2 = tg_q2[idx];
+        const Simd4f qx = Simd4f::add(
+            Simd4f::add(Simd4f::add(Simd4f::mul_lane<0>(dx, q0), Simd4f::mul_lane<1>(dy, q0)),
+                        Simd4f::mul_lane<2>(dz, q0)),
+            Simd4f::dup_lane<3>(q0));
+        const Simd4f qy = Simd4f::add(
+            Simd4f::add(Simd4f::add(Simd4f::mul_lane<0>(dx, q1), Simd4f::mul_lane<1>(dy, q1)),
+                        Simd4f::mul_lane<2>(dz, q1)),
+            Simd4f::dup_lane<3>(q1));
+        const Simd4f qz = Simd4f::add(
+            Simd4f::add(Simd4f::add(Simd4f::mul_lane<0>(dx, q2), Simd4f::mul_lane<1>(dy, q2)),
+                        Simd4f::mul_lane<2>(dz, q2)),
+            Simd4f::dup_lane<3>(q2));
+        dx = qx, dy = qy, dz = qz;
+      }
+      if (dual || tg_stq[idx]) {
+        const Simd4m z0 = Simd4f::cmpeq(dz, vzero);
+        dx = Simd4f::select(z0, simd_clamp_m1_1(Simd4f::mul(dx, vhalf)), dx);
+        dy = Simd4f::select(z0, simd_clamp_m1_1(Simd4f::mul(dy, vhalf)), dy);
+      }
+      odx = dx, ody = dy, odz = dz;
+    };
+
+    auto process_gen_unlit_chunk = [&](u32 i, auto full4_tag, u32 n) GX_LAMBDA_INLINE {
+      constexpr bool FULL4 = decltype(full4_tag)::value;
+      const u32 lim = FULL4 ? 4u : n;
+      Simd4f p_in[4];
+      u64 uv0_raw[4] = {0, 0, 0, 0}, uv1_raw[4] = {0, 0, 0, 0};
+      u32 cols0[4];
+      u8 sks[4] = {0, 0, 0, 0};
+
+      for (u32 k = 0; k < lim; ++k) {
+        const u8* src = vdata + std::size_t{i + k} * stride;
+        u32 pi;
+        u8 sk;
+        if (pos16) {
+          pi = be16(src);
+          src += 2;
+          sk = pi == 0xFFFFu ? 1u : 0u;
+        } else {
+          pi = *src++;
+          sk = pi == 0xFFu ? 1u : 0u;
+        }
+        const u32 pa = (pos_base + pi * pos_stride) & 0x1FFFFFFF;
+        if (u64{pa} + 12 <= ram_size) [[likely]] {
+          p_in[k] = Simd4f::load_be_f3(ram + pa);
+        } else {
+          p_in[k] = vzero;
+          sk = 1;
+        }
+        sks[k] = sk;
+        any_skip = any_skip || (sk != 0);
+
+        u32 vcol0 = 0xFFFFFFFFu;
+        if (col_type == 1) {
+          if (need_col) std::memcpy(&vcol0, src, 4);
+          src += 4;
+        } else if (col_type >= 2) {
+          const u32 ci = col_type == 2 ? *src : be16(src);
+          src += col_idx_bytes;
+          if (need_col) {
+            const u32 ca = (col_base + ci * col_stride) & 0x1FFFFFFF;
+            if (u64{ca} + 4 <= ram_size) [[likely]] std::memcpy(&vcol0, ram + ca, 4);
+          }
+        }
+        cols0[k] = col0_const | (vcol0 & col0_vtx_mask);
+
+        if (num_vtex >= 1) {
+          const u32 ti = tex0_16 ? be16(src) : *src;
+          src += tex0_16 ? 2 : 1;
+          const u32 ta = (tex_base + ti * tex_stride) & 0x1FFFFFFF;
+          if (u64{ta} + 8 <= ram_size) [[likely]] std::memcpy(&uv0_raw[k], ram + ta, 8);
+        }
+        if (num_vtex >= 2) {
+          const u32 ti = tex1_16 ? be16(src) : *src;
+          src += tex1_16 ? 2 : 1;
+          const u32 ta = (tex1_base + ti * tex1_stride) & 0x1FFFFFFF;
+          if (u64{ta} + 8 <= ram_size) [[likely]] std::memcpy(&uv1_raw[k], ram + ta, 8);
+        }
+      }
+      if constexpr (!FULL4) {
+        for (u32 k = lim; k < 4; ++k) {
+          p_in[k] = p_in[0];
+          uv0_raw[k] = uv0_raw[0];
+          uv1_raw[k] = uv1_raw[0];
+        }
+      }
+
+      Simd4f::transpose4(p_in[0], p_in[1], p_in[2], p_in[3]);
+      const Simd4f x = p_in[0], y = p_in[1], z = p_in[2];
+      const Simd4f vx = Simd4f::add(
+          Simd4f::add(Simd4f::add(Simd4f::mul_lane<0>(x, mr0), Simd4f::mul_lane<1>(y, mr0)),
+                      Simd4f::mul_lane<2>(z, mr0)),
+          Simd4f::dup_lane<3>(mr0));
+      const Simd4f vy = Simd4f::add(
+          Simd4f::add(Simd4f::add(Simd4f::mul_lane<0>(x, mr1), Simd4f::mul_lane<1>(y, mr1)),
+                      Simd4f::mul_lane<2>(z, mr1)),
+          Simd4f::dup_lane<3>(mr1));
+      const Simd4f vz = Simd4f::add(
+          Simd4f::add(Simd4f::add(Simd4f::mul_lane<0>(x, mr2), Simd4f::mul_lane<1>(y, mr2)),
+                      Simd4f::mul_lane<2>(z, mr2)),
+          Simd4f::dup_lane<3>(mr2));
+
+      const Simd4f c0 = Simd4f::add(Simd4f::mul_lane<0>(vx, pr0), Simd4f::mul_lane<1>(vz, pr0));
+      const Simd4f c1 = Simd4f::add(Simd4f::mul_lane<2>(vy, pr0), Simd4f::mul_lane<3>(vz, pr0));
+      const Simd4f c2 = Simd4f::mul_lane<2>(Simd4f::add(Simd4f::mul_lane<0>(vz, pr1), Simd4f::dup_lane<1>(pr1)), pr1);
+      const Simd4f c3 = Simd4f::neg(vz);
+
+      if (need_clip) {
+        c0.store(cx_ptr + i);
+        c1.store(cy_ptr + i);
+        c3.store(cw_ptr + i);
+      }
+
+      Simd4f ox = Simd4f::sub(
+          Simd4f::mul_lane<2>(Simd4f::add(Simd4f::mul_lane<0>(c0, vpr0), Simd4f::mul_lane<0>(c3, vpr1)), vpr1), c3);
+      Simd4f oy = Simd4f::sub(
+          c3, Simd4f::mul_lane<3>(Simd4f::add(Simd4f::mul_lane<1>(c1, vpr0), Simd4f::mul_lane<1>(c3, vpr1)), vpr1));
+      Simd4f oz = Simd4f::mul(Simd4f::add(Simd4f::mul_lane<2>(c2, vpr0), Simd4f::mul_lane<3>(c3, vpr0)), vzs);
+      Simd4f ow = c3;
+      Simd4f::transpose4(ox, oy, oz, ow);
+      const Simd4f opos[4] = {ox, oy, oz, ow};
+
+      if constexpr (FULL4) std::memcpy(sk_ptr + i, sks, 4);
+      else for (u32 k = 0; k < lim; ++k) sk_ptr[i + k] = sks[k];
+
+      if (ntex == 0) {
+        for (u32 k = 0; k < lim; ++k) {
+          Vertex& v = vout_base[i + k];
+          opos[k].store(v.pos);
+          v.color[0] = cols0[k];
+          v.color[1] = col1_const;
+          def_tex.fill_from_0(&v.tex[0][0]);
+        }
+      } else {
+        Simd4f vu0 = vzero, vv0 = vzero, vu1 = vzero, vv1 = vzero;
+        if (num_vtex >= 1) Simd4f::load_be_f2_4(uv0_raw[0], uv0_raw[1], uv0_raw[2], uv0_raw[3], vu0, vv0);
+        if (num_vtex >= 2) Simd4f::load_be_f2_4(uv1_raw[0], uv1_raw[1], uv1_raw[2], uv1_raw[3], vu1, vv1);
+        if (ntex == 1) {
+          Simd4f t0x, t0y, t0z, t0w = vzero;
+          eval_unlit_tg4(0, x, y, z, vu0, vv0, vu1, vv1, t0x, t0y, t0z);
+          Simd4f::transpose4(t0x, t0y, t0z, t0w);
+          const Simd4f otex0[4] = {t0x, t0y, t0z, t0w};
+          for (u32 k = 0; k < lim; ++k) {
+            Vertex& v = vout_base[i + k];
+            opos[k].store(v.pos);
+            v.color[0] = cols0[k];
+            v.color[1] = col1_const;
+            def_tex.fill_from_1_after_tex0(&v.tex[0][0], otex0[k]);
+          }
+        } else {
+          Simd4f t0x, t0y, t0z, t1x, t1y, t1z;
+          eval_unlit_tg4(0, x, y, z, vu0, vv0, vu1, vv1, t0x, t0y, t0z);
+          eval_unlit_tg4(1, x, y, z, vu0, vv0, vu1, vv1, t1x, t1y, t1z);
+          Simd4f r0 = t0x, r1 = t0y, r2 = t0z, r3 = t1x;
+          Simd4f::transpose4(r0, r1, r2, r3);
+          const Simd4f ot0[4] = {r0, r1, r2, r3};
+          alignas(16) float s1y[4], s1z[4];
+          t1y.store(s1y);
+          t1z.store(s1z);
+          for (u32 k = 0; k < lim; ++k) {
+            Vertex& v = vout_base[i + k];
+            opos[k].store(v.pos);
+            v.color[0] = cols0[k];
+            v.color[1] = col1_const;
+            ot0[k].store(&v.tex[0][0]);
+            v.tex[1][1] = s1y[k];
+            v.tex[1][2] = s1z[k];
+            def_tex.fill_from_2(&v.tex[2][0]);
+          }
+        }
+      }
+    };
+
+    u32 i = 0;
+    for (; i + 4 <= count; i += 4) process_gen_unlit_chunk(i, std::true_type{}, 4);
+    if (i < count) process_gen_unlit_chunk(i, std::false_type{}, count - i);
+  } else if (!generic_vertices_ && xf_.fast_unlit_tex1()) {
+    loader_.begin(mia, mib, input_);
+    const DefaultTexFiller def_tex;
+    for (u32 i = 0; i < count; ++i) {
+      loader_.load(vertices.data() + std::size_t{i} * stride, input_);
+      float clip[4], tex[3];
+      u32 color[2];
+      xf_.transform_unlit_tex1(input_, clip, color, tex);
+      Vertex& v = f.vertices[base + i];
+      vp.apply(clip, v.pos);
+      v.color[0] = color[0];
+      v.color[1] = color[1];
+      v.tex[0][0] = tex[0], v.tex[0][1] = tex[1], v.tex[0][2] = tex[2];
+      def_tex.fill_from_1(&v.tex[1][0]);
+      if (need_clip) clip_x_[i] = clip[0], clip_y_[i] = clip[1], clip_w_[i] = clip[3];
+      skip_[i] = input_.skip;
+      any_skip = any_skip || input_.skip;
+    }
   } else if (!generic_vertices_ && xf_.fast_lit_ok() && loader_.fast_lit_layout()) {
+    // Fused 4-wide SIMD lit transform: packed 4-float row registers + compact
+    // light descriptors keep register pressure low on both NEON and SSE2.
     const u8* const ram = loader_.fast_ram_ptr();
     const u32 ram_size = loader_.fast_ram_size_v();
     const u32 pos_base = loader_.fast_pos_base(), pos_stride = loader_.fast_pos_stride();
+    const bool pos16 = loader_.fast_pos_type() == 3;
     const u32 norm_base = loader_.fast_norm_base(), norm_stride = loader_.fast_norm_stride();
     const bool norm16 = loader_.fast_norm_type() == 3;
+    const u32 norm_fmt = loader_.fast_norm_format();  // 1: s8, 3: s16, >=4: f32
     const u32 col_base = loader_.fast_color_base(), col_stride = loader_.fast_color_stride();
     const u32 col_type = loader_.fast_color_type();
-    const bool has_tex = loader_.fast_has_tex();
+    const u32 num_vtex = loader_.fast_num_tex();
     const u32 tex_base = loader_.fast_tex_base(), tex_stride = loader_.fast_tex_stride();
-    const float* const mptr = xf_.fast_matrix_row(loader_.fast_default_posmtx());
-    const float* const nmptr = xf_.fast_normal_matrix(loader_.fast_default_posmtx());
+    const bool tex0_16 = num_vtex >= 1 && loader_.fast_tex_type(0) == 3;
+    const u32 tex1_base = loader_.fast_tex1_base(), tex1_stride = loader_.fast_tex1_stride();
+    const bool tex1_16 = num_vtex >= 2 && loader_.fast_tex_type(1) == 3;
+    const u32 posmtx = bits(mia, 0, 6);
+    const float* const m = xf_.fast_matrix_row(posmtx);
+    const float* const nm = xf_.fast_normal_matrix(posmtx);
     const float* const pp = xf_.fast_proj();
     const u32 ncolors = xf_.fast_lit_ncolors();
     const u32 ntex = xf_.fast_lit_ntexgens();
     const bool dual = xf_.fast_dual_tex();
-    // Per-texgen state (0-2 texture coordinate generators, each a regular
-    // matrix times position, normal or texture coordinate 0).
+
     u32 tg_src[2] = {0, 0};
     bool tg_abc1[2] = {false, false}, tg_stq[2] = {false, false}, tg_post_norm[2] = {false, false};
-    const float* tg_mat[2] = {xf_.fast_matrix_row(loader_.fast_default_texmtx(0)),
-                              xf_.fast_matrix_row(loader_.fast_default_texmtx(1))};
-    const float* tg_post[2] = {xf_.fast_tg_post_row(0), xf_.fast_tg_post_row(0)};
+    Simd4f tg_t0[2]{}, tg_t1[2]{}, tg_t2[2]{}, tg_q0[2]{}, tg_q1[2]{}, tg_q2[2]{};
+    const float* tg_mat[2] = {xf_.fast_matrix_row(bits(mia, 6, 6)), xf_.fast_matrix_row(bits(mia, 12, 6))};
     for (u32 i = 0; i < ntex; ++i) {
       tg_src[i] = xf_.fast_tg_source(i);
       tg_abc1[i] = xf_.fast_tg_abc1(i);
       tg_stq[i] = xf_.fast_tg_stq(i);
       tg_post_norm[i] = xf_.fast_tg_post_norm(i);
-      tg_post[i] = xf_.fast_tg_post_row(i);
+      tg_t0[i] = Simd4f::load(tg_mat[i]);
+      tg_t1[i] = Simd4f::load(tg_mat[i] + 4);
+      if (tg_stq[i]) tg_t2[i] = Simd4f::load(tg_mat[i] + 8);
+      if (dual) {
+        const float* pm = xf_.fast_tg_post_row(i);
+        tg_q0[i] = Simd4f::load(pm);
+        tg_q1[i] = Simd4f::load(pm + 4);
+        tg_q2[i] = Simd4f::load(pm + 8);
+      }
     }
-    // Channel data, unrolled for the two colour channels.
-    const bool cl0 = xf_.fast_color_lighting(0), cl1 = ncolors > 1 && xf_.fast_color_lighting(1);
-    const u32 diff0 = xf_.fast_color_diffuse(0), att0 = xf_.fast_color_attenuation(0);
-    const u32 diff1 = ncolors > 1 ? xf_.fast_color_diffuse(1) : 0;
-    const u32 att1 = ncolors > 1 ? xf_.fast_color_attenuation(1) : 0;
-    const u32 mask0 = xf_.fast_color_mask(0);
-    const u32 mask1 = ncolors > 1 ? xf_.fast_color_mask(1) : 0u;
-    const u32 mat0 = xf_.fast_material_packed(0), mat1 = xf_.fast_material_packed(1);
-    const u32 amb0 = xf_.fast_ambient_packed(0), amb1 = xf_.fast_ambient_packed(1);
-    const bool c0_from = xf_.fast_color_from_vertex(0), a0_from = xf_.fast_alpha_from_vertex(0);
-    const bool c1_from = xf_.fast_color_from_vertex(1), a1_from = xf_.fast_alpha_from_vertex(1);
-    const bool am0_from = xf_.fast_color_amb_from_vertex(0), am1_from = xf_.fast_color_amb_from_vertex(1);
-    static constexpr float kDefaultTex[8][3] = {{0, 0, 1}, {0, 0, 1}, {0, 0, 1}, {0, 0, 1},
-                                                 {0, 0, 1}, {0, 0, 1}, {0, 0, 1}, {0, 0, 1}};
-    const float wd = vp.wd, ht = vp.ht, zrange = vp.zrange, farz = vp.farz, vx0 = vp.x0, vy0 = vp.y0;
-    const float xs = 2.0f / vp.efb_width, ys = 2.0f / kEfbHeight, zs = 1.0f / 16777216.0f;
-    const u32 col_idx_bytes = col_type == 2 ? 1u : col_type == 3 ? 2u : 0u;  // INDEX8=2, INDEX16=3
-    const bool need_vcol = (ncolors > 0 && (c0_from || a0_from || (cl0 && am0_from))) ||
-                           (ncolors > 1 && (c1_from || a1_from || (cl1 && am1_from)));
-    // The last normal loaded: a vertex without one, here or in a later draw, uses it.
-    FVec3 n0{input_.normal[0][0], input_.normal[0][1], input_.normal[0][2]};
-    for (u32 i = 0; i < count; ++i) {
-      const u8* src = vertices.data() + std::size_t{i} * stride;
-      const u16 pi = be16(src);
-      src += 2;
-      bool skip = pi == 0xFFFF;
-      const u32 pa = (pos_base + u32{pi} * pos_stride) & 0x1FFFFFFF;
-      float x = 0.0f, y = 0.0f, z = 0.0f;
-      if (u64{pa} + 12 <= ram_size) {
-        const u8* p = ram + pa;
-        x = std::bit_cast<float>(be32(p));
-        y = std::bit_cast<float>(be32(p + 4));
-        z = std::bit_cast<float>(be32(p + 8));
-      } else {
-        skip = true;
-      }
-      // Normal 0 (INDEX16/INDEX8 float3); tangent/binormal are not used by
-      // the supported texgens.
-      u32 ni;
-      if (norm16) {
-        ni = be16(src);
-        src += 2;
-      } else {
-        ni = *src++;
-      }
-      const u32 na = (norm_base + u32{ni} * norm_stride) & 0x1FFFFFFF;
-      if (u64{na} + 12 <= ram_size) {
-        const u8* p = ram + na;
-        n0.x = std::bit_cast<float>(be32(p));
-        n0.y = std::bit_cast<float>(be32(p + 4));
-        n0.z = std::bit_cast<float>(be32(p + 8));
-      }
-      // Colour 0 (optional); channel 1 has no vertex attribute in this layout.
-      u32 vcol0 = 0xFFFFFFFFu;
-      if (col_type == 1) {
-        if (need_vcol) std::memcpy(&vcol0, src, 4);
-        src += 4;
-      } else if (col_type == 2 || col_type == 3) {
-        const u32 ci = col_type == 2 ? *src : be16(src);
-        src += col_idx_bytes;
-        if (need_vcol) {
-          const u32 ca = (col_base + ci * col_stride) & 0x1FFFFFFF;
-          if (u64{ca} + 4 <= ram_size) std::memcpy(&vcol0, ram + ca, 4);
-        }
-      }
-      // Texture coordinate 0 (INDEX16 float2).
-      float tu = 0.0f, tv = 0.0f;
-      if (has_tex) {
-        const u16 ti = be16(src);
-        src += 2;
-        const u32 ta = (tex_base + u32{ti} * tex_stride) & 0x1FFFFFFF;
-        if (u64{ta} + 8 <= ram_size) {
-          const u8* p = ram + ta;
-          tu = std::bit_cast<float>(be32(p));
-          tv = std::bit_cast<float>(be32(p + 4));
-        }
-      }
-      // Position and projection.
-      const float vx = mptr[0] * x + mptr[1] * y + mptr[2] * z + mptr[3];
-      const float vy = mptr[4] * x + mptr[5] * y + mptr[6] * z + mptr[7];
-      const float vz = mptr[8] * x + mptr[9] * y + mptr[10] * z + mptr[11];
-      const float c0 = pp[0] * vx + pp[1] * vz;
-      const float c1 = pp[2] * vy + pp[3] * vz;
-      const float c2 = (pp[4] * vz + pp[5]) * (1.0f - 1e-7f);
-      const float c3 = -vz;
-      // Normal matrix, normalised.
-      FVec3 nw = f_mul33(nmptr, n0).normalized();
-      // Colour channels: material/ambient constants or vertex bytes, lit by
-      // the channel's lights.
-      auto channel = [&](u32 c, const u32 mat, const u32 amb, bool from_v, bool alpha_v, bool amb_v,
-                         bool lighting, u32 diff, u32 att, u32 mask)
-                        __attribute__((always_inline)) -> u32 {
-        const u32 vc = c == 0 ? vcol0 : 0xFFFFFFFFu;
-        u8 rgb[3];
-        if (from_v) {
-          rgb[0] = static_cast<u8>(vc), rgb[1] = static_cast<u8>(vc >> 8), rgb[2] = static_cast<u8>(vc >> 16);
-        } else {
-          rgb[0] = static_cast<u8>(mat), rgb[1] = static_cast<u8>(mat >> 8), rgb[2] = static_cast<u8>(mat >> 16);
-        }
-        const u8 a = alpha_v ? static_cast<u8>(vc >> 24) : static_cast<u8>(mat >> 24);
-        if (!lighting) {
-          return u32{rgb[0]} | (u32{rgb[1]} << 8) | (u32{rgb[2]} << 16) | (u32{a} << 24);
-        }
-        float lit[3];
-        if (amb_v) {
-          lit[0] = static_cast<float>(static_cast<u8>(vc));
-          lit[1] = static_cast<float>(static_cast<u8>(vc >> 8));
-          lit[2] = static_cast<float>(static_cast<u8>(vc >> 16));
-        } else {
-          lit[0] = static_cast<float>(static_cast<u8>(amb));
-          lit[1] = static_cast<float>(static_cast<u8>(amb >> 8));
-          lit[2] = static_cast<float>(static_cast<u8>(amb >> 16));
-        }
-        for (u32 msk = mask; msk; msk &= msk - 1) {
+
+    struct PreLight {
+      Simd4f lc, lp, ld, lca, lda, ldn;
+    };
+    struct PreChannel {
+      bool lighting, from_v, alpha_v, amb_v;
+      u32 diff, att;
+      u32 mat, amb;
+      Simd4f amb_rgb;
+      u32 num_lights;
+      PreLight lights[8];
+    };
+    PreChannel chs[2];
+    for (u32 c = 0; c < ncolors; ++c) {
+      PreChannel& ch = chs[c];
+      ch.lighting = xf_.fast_color_lighting(c);
+      ch.from_v = xf_.fast_color_from_vertex(c);
+      ch.alpha_v = xf_.fast_alpha_from_vertex(c);
+      ch.amb_v = xf_.fast_color_amb_from_vertex(c);
+      ch.diff = xf_.fast_color_diffuse(c);
+      ch.att = xf_.fast_color_attenuation(c);
+      ch.mat = xf_.fast_material_packed(c);
+      ch.amb = xf_.fast_ambient_packed(c);
+      ch.amb_rgb = Simd4f::make(static_cast<float>(static_cast<u8>(ch.amb)),
+                                static_cast<float>(static_cast<u8>(ch.amb >> 8)),
+                                static_cast<float>(static_cast<u8>(ch.amb >> 16)), 0.0f);
+      ch.num_lights = 0;
+      if (ch.lighting) {
+        for (u32 msk = xf_.fast_color_mask(c); msk; msk &= msk - 1) {
           const u32 li = static_cast<u32>(std::countr_zero(msk));
+          PreLight& pl = ch.lights[ch.num_lights++];
           const float* lc = xf_.fast_light_color(li);
-          const float* lca = xf_.fast_light_cosatt(li);
-          const float* lda = xf_.fast_light_distatt(li);
           const float* lp = xf_.fast_light_pos(li);
-          const float* ld = xf_.fast_light_dir(li);
-          FVec3 ldir{lp[0] - vx, lp[1] - vy, lp[2] - vz};
-          float attn = 1.0f;
-          switch (att) {
-            case 0:
-            case 2:
-              ldir = ldir.normalized();
-              if (ldir.is_zero()) ldir = nw;
-              break;
-            case 1: {
-              ldir = ldir.normalized();
-              attn = ldir.dot(nw) >= 0.0f ? std::max(0.0f, FVec3{ld[0], ld[1], ld[2]}.dot(nw)) : 0.0f;
-              const FVec3 vec_att{1.0f, attn, attn * attn};
-              FVec3 dist{lda[0], lda[1], lda[2]};
-              if (diff != 0) dist = dist.normalized();
-              attn = f_safe_divide(std::max(0.0f, vec_att.dot(FVec3{lca[0], lca[1], lca[2]})),
-                                   vec_att.dot(dist));
-              break;
-            }
-            default: {
-              const float dist2 = ldir.length_sq();
-              const float dist = std::sqrt(dist2);
-              ldir = FVec3{ldir.x / dist, ldir.y / dist, ldir.z / dist};
-              attn = std::max(0.0f, ldir.dot(FVec3{ld[0], ld[1], ld[2]}));
-              const float cos_att = lca[0] + lca[1] * attn + lca[2] * attn * attn;
-              const float dist_att = lda[0] + lda[1] * dist + lda[2] * dist2;
-              attn = f_safe_divide(std::max(0.0f, cos_att), dist_att);
-              break;
-            }
+          pl.lc = Simd4f::make(lc[0], lc[1], lc[2], 0.0f);
+          pl.lp = Simd4f::make(lp[0], lp[1], lp[2], 0.0f);
+          if (ch.att == 1 || ch.att == 3) {
+            const float* ld = xf_.fast_light_dir(li);
+            const float* lca = xf_.fast_light_cosatt(li);
+            const float* lda = xf_.fast_light_distatt(li);
+            const float* ldn = xf_.fast_light_distatt_norm(li);
+            pl.ld = Simd4f::make(ld[0], ld[1], ld[2], 0.0f);
+            pl.lca = Simd4f::make(lca[0], lca[1], lca[2], 0.0f);
+            pl.lda = Simd4f::make(lda[0], lda[1], lda[2], 0.0f);
+            pl.ldn = Simd4f::make(ldn[0], ldn[1], ldn[2], 0.0f);
           }
-          const float dif = ldir.dot(nw);
-          float s;
-          switch (diff) {
-            case 0: s = attn; break;
-            case 1: s = attn * dif; break;
-            default: s = attn * std::max(0.0f, dif); break;
-          }
-          lit[0] += lc[0] * s;
-          lit[1] += lc[1] * s;
-          lit[2] += lc[2] * s;
         }
-        const u8 r = f_modulate(rgb[0], lit[0]);
-        const u8 g = f_modulate(rgb[1], lit[1]);
-        const u8 b = f_modulate(rgb[2], lit[2]);
-        return u32{r} | (u32{g} << 8) | (u32{b} << 16) | (u32{a} << 24);
-      };
-      const u32 col0 = channel(0, mat0, amb0, c0_from, a0_from, am0_from, cl0, diff0, att0, mask0);
-      const u32 col1 = ncolors > 1 ? channel(1, mat1, amb1, c1_from, a1_from, am1_from, cl1, diff1, att1, mask1)
-                                   : 0u;
-      auto texgen = [&](u32 idx) __attribute__((always_inline)) -> FVec3 {
-        const u32 src = tg_src[idx];
-        float sx, sy, sz;
-        if (src == 1) {
-          sx = n0.x, sy = n0.y, sz = n0.z;  // as loaded, before the normal matrix
-        } else if (src == 5) {
-          sx = tu, sy = tv, sz = 1.0f;
-        } else {
-          sx = x, sy = y, sz = z;
-        }
-        if (std::isnan(sx)) sx = 1.0f;
-        if (std::isnan(sy)) sy = 1.0f;
-        if (std::isnan(sz)) sz = 1.0f;
-        if (!tg_abc1[idx]) sz = 1.0f;
-        const float* tm = tg_mat[idx];
-        float dx = tm[0] * sx + tm[1] * sy + tm[2] * sz + tm[3];
-        float dy = tm[4] * sx + tm[5] * sy + tm[6] * sz + tm[7];
-        float dz = tg_stq[idx] ? tm[8] * sx + tm[9] * sy + tm[10] * sz + tm[11] : 1.0f;
-        if (dual) {
-          if (tg_post_norm[idx]) {
-            const float len = std::sqrt(dx * dx + dy * dy + dz * dz);
-            if (len != 0.0f) dx = dx / len, dy = dy / len, dz = dz / len;
-          }
-          const float* post = tg_post[idx];
-          const float px = post[0] * dx + post[1] * dy + post[2] * dz + post[3];
-          const float py = post[4] * dx + post[5] * dy + post[6] * dz + post[7];
-          const float pz = post[8] * dx + post[9] * dy + post[10] * dz + post[11];
-          dx = px, dy = py, dz = pz;
-        }
-        if (dz == 0.0f) {
-          dx = std::clamp(dx / 2.0f, -1.0f, 1.0f);
-          dy = std::clamp(dy / 2.0f, -1.0f, 1.0f);
-        }
-        return {dx, dy, dz};
-      };
-      const FVec3 tg0 = ntex > 0 ? texgen(0) : FVec3{0.0f, 0.0f, 1.0f};
-      const FVec3 tg1 = ntex > 1 ? texgen(1) : FVec3{0.0f, 0.0f, 1.0f};
-      Vertex& v = f.vertices[base + i];
-      const float w = c3;
-      v.pos[0] = (c0 * wd + vx0 * w) * xs - w;
-      v.pos[1] = w - (c1 * ht + vy0 * w) * ys;
-      v.pos[2] = (c2 * zrange + farz * w) * zs;
-      v.pos[3] = w;
-      v.color[0] = col0;
-      v.color[1] = col1;
-      if (ntex > 0) v.tex[0][0] = tg0.x, v.tex[0][1] = tg0.y, v.tex[0][2] = tg0.z;
-      if (ntex > 1) v.tex[1][0] = tg1.x, v.tex[1][1] = tg1.y, v.tex[1][2] = tg1.z;
-      std::memcpy(&v.tex[ntex][0], kDefaultTex, sizeof(kDefaultTex) - 12 * ntex);
-      clip_[i] = std::array<float, 4>{c0, c1, c2, c3};
-      skip_[i] = skip;
+      }
     }
-    input_.normal[0][0] = n0.x, input_.normal[0][1] = n0.y, input_.normal[0][2] = n0.z;
+
+    const Simd4f mr0 = Simd4f::load(m), mr1 = Simd4f::load(m + 4), mr2 = Simd4f::load(m + 8);
+    const Simd4f nmr0 = Simd4f::make(nm[0], nm[1], nm[2], 0.0f);
+    const Simd4f nmr1 = Simd4f::make(nm[3], nm[4], nm[5], 0.0f);
+    const Simd4f nmr2 = Simd4f::make(nm[6], nm[7], nm[8], 0.0f);
+    const Simd4f pr0 = Simd4f::load(pp);
+    const Simd4f pr1 = Simd4f::make(pp[4], pp[5], 1.0f - 1e-7f, 0.0f);
+    const Simd4f vpr0 = Simd4f::make(vp.wd, vp.ht, vp.zrange, vp.farz);
+    const Simd4f vpr1 = Simd4f::make(vp.x0, vp.y0, inv_efb_width_, 2.0f / kEfbHeight);
+    const Simd4f vzs = Simd4f::splat(1.0f / 16777216.0f);
+    const Simd4f vzero = Simd4f::splat(0.0f), vone = Simd4f::splat(1.0f), vhalf = Simd4f::splat(0.5f);
+    const DefaultTexFiller def_tex;
+
+    const u32 col_idx_bytes = col_type == 2 ? 1u : col_type == 3 ? 2u : 0u;
+    const bool need_vcol = (ncolors > 0 && (chs[0].from_v || chs[0].alpha_v || (chs[0].lighting && chs[0].amb_v))) ||
+                           (ncolors > 1 && (chs[1].from_v || chs[1].alpha_v || (chs[1].lighting && chs[1].amb_v)));
+    const u8* __restrict const vdata = vertices.data();
+    Vertex* __restrict const vout_base = f.vertices.data() + base;
+    float* __restrict const cx_ptr = need_clip ? clip_x_.data() : nullptr;
+    float* __restrict const cy_ptr = need_clip ? clip_y_.data() : nullptr;
+    float* __restrict const cw_ptr = need_clip ? clip_w_.data() : nullptr;
+    u8* __restrict const sk_ptr = skip_.data();
+
+    Simd4f last_n_vec = Simd4f::make(input_.normal[0][0], input_.normal[0][1], input_.normal[0][2], 0.0f);
+
+    auto eval_channel4 = [&](u32 c, const PreChannel& ch, const u32 vcols0[4], Simd4f vx, Simd4f vy, Simd4f vz,
+                             Simd4f nwx, Simd4f nwy, Simd4f nwz, u32 out[4]) GX_LAMBDA_INLINE {
+      u32 m0, m1, m2, m3, a0, a1, a2, a3;
+      if (c == 0) {
+        m0 = ch.from_v ? vcols0[0] : ch.mat;
+        m1 = ch.from_v ? vcols0[1] : ch.mat;
+        m2 = ch.from_v ? vcols0[2] : ch.mat;
+        m3 = ch.from_v ? vcols0[3] : ch.mat;
+        a0 = (ch.alpha_v ? vcols0[0] : ch.mat) & 0xFF000000u;
+        a1 = (ch.alpha_v ? vcols0[1] : ch.mat) & 0xFF000000u;
+        a2 = (ch.alpha_v ? vcols0[2] : ch.mat) & 0xFF000000u;
+        a3 = (ch.alpha_v ? vcols0[3] : ch.mat) & 0xFF000000u;
+      } else {
+        m0 = m1 = m2 = m3 = ch.from_v ? 0xFFFFFFFFu : ch.mat;
+        a0 = a1 = a2 = a3 = ch.alpha_v ? 0xFF000000u : (ch.mat & 0xFF000000u);
+      }
+      if (!ch.lighting) {
+        out[0] = (m0 & 0x00FFFFFFu) | a0;
+        out[1] = (m1 & 0x00FFFFFFu) | a1;
+        out[2] = (m2 & 0x00FFFFFFu) | a2;
+        out[3] = (m3 & 0x00FFFFFFu) | a3;
+        return;
+      }
+      Simd4f lit_r, lit_g, lit_b;
+      if (ch.amb_v) {
+        if (c == 0) {
+          lit_r = Simd4f::make(static_cast<float>(static_cast<u8>(vcols0[0])),
+                               static_cast<float>(static_cast<u8>(vcols0[1])),
+                               static_cast<float>(static_cast<u8>(vcols0[2])),
+                               static_cast<float>(static_cast<u8>(vcols0[3])));
+          lit_g = Simd4f::make(static_cast<float>(static_cast<u8>(vcols0[0] >> 8)),
+                               static_cast<float>(static_cast<u8>(vcols0[1] >> 8)),
+                               static_cast<float>(static_cast<u8>(vcols0[2] >> 8)),
+                               static_cast<float>(static_cast<u8>(vcols0[3] >> 8)));
+          lit_b = Simd4f::make(static_cast<float>(static_cast<u8>(vcols0[0] >> 16)),
+                               static_cast<float>(static_cast<u8>(vcols0[1] >> 16)),
+                               static_cast<float>(static_cast<u8>(vcols0[2] >> 16)),
+                               static_cast<float>(static_cast<u8>(vcols0[3] >> 16)));
+        } else {
+          lit_r = lit_g = lit_b = Simd4f::splat(255.0f);
+        }
+      } else {
+        lit_r = Simd4f::dup_lane<0>(ch.amb_rgb);
+        lit_g = Simd4f::dup_lane<1>(ch.amb_rgb);
+        lit_b = Simd4f::dup_lane<2>(ch.amb_rgb);
+      }
+
+      if (ch.att == 0 || ch.att == 2) {
+        for (u32 li = 0; li < ch.num_lights; ++li) {
+          const PreLight& pl = ch.lights[li];
+          Simd4f ldx = Simd4f::sub(Simd4f::dup_lane<0>(pl.lp), vx);
+          Simd4f ldy = Simd4f::sub(Simd4f::dup_lane<1>(pl.lp), vy);
+          Simd4f ldz = Simd4f::sub(Simd4f::dup_lane<2>(pl.lp), vz);
+          const Simd4f len = Simd4f::sqrt(
+              Simd4f::add(Simd4f::add(Simd4f::mul(ldx, ldx), Simd4f::mul(ldy, ldy)), Simd4f::mul(ldz, ldz)));
+          const Simd4m nz = Simd4f::cmpneq(len, vzero);
+          ldx = Simd4f::select(nz, Simd4f::div(ldx, len), ldx);
+          ldy = Simd4f::select(nz, Simd4f::div(ldy, len), ldy);
+          ldz = Simd4f::select(nz, Simd4f::div(ldz, len), ldz);
+          const Simd4m isz =
+              Simd4f::mask_and(Simd4f::mask_and(Simd4f::cmpeq(ldx, vzero), Simd4f::cmpeq(ldy, vzero)),
+                               Simd4f::cmpeq(ldz, vzero));
+          ldx = Simd4f::select(isz, nwx, ldx);
+          ldy = Simd4f::select(isz, nwy, ldy);
+          ldz = Simd4f::select(isz, nwz, ldz);
+          Simd4f s = vone;
+          if (ch.diff != 0) {
+            const Simd4f dif =
+                Simd4f::add(Simd4f::add(Simd4f::mul(ldx, nwx), Simd4f::mul(ldy, nwy)), Simd4f::mul(ldz, nwz));
+            s = ch.diff == 1 ? dif : simd_max_zero(dif);
+          }
+          lit_r = Simd4f::add(lit_r, Simd4f::mul_lane<0>(s, pl.lc));
+          lit_g = Simd4f::add(lit_g, Simd4f::mul_lane<1>(s, pl.lc));
+          lit_b = Simd4f::add(lit_b, Simd4f::mul_lane<2>(s, pl.lc));
+        }
+      } else if (ch.att == 1) {
+        for (u32 li = 0; li < ch.num_lights; ++li) {
+          const PreLight& pl = ch.lights[li];
+          Simd4f ldx = Simd4f::sub(Simd4f::dup_lane<0>(pl.lp), vx);
+          Simd4f ldy = Simd4f::sub(Simd4f::dup_lane<1>(pl.lp), vy);
+          Simd4f ldz = Simd4f::sub(Simd4f::dup_lane<2>(pl.lp), vz);
+          const Simd4f len = Simd4f::sqrt(
+              Simd4f::add(Simd4f::add(Simd4f::mul(ldx, ldx), Simd4f::mul(ldy, ldy)), Simd4f::mul(ldz, ldz)));
+          const Simd4m nz = Simd4f::cmpneq(len, vzero);
+          ldx = Simd4f::select(nz, Simd4f::div(ldx, len), ldx);
+          ldy = Simd4f::select(nz, Simd4f::div(ldy, len), ldy);
+          ldz = Simd4f::select(nz, Simd4f::div(ldz, len), ldz);
+          const Simd4f dif =
+              Simd4f::add(Simd4f::add(Simd4f::mul(ldx, nwx), Simd4f::mul(ldy, nwy)), Simd4f::mul(ldz, nwz));
+          const Simd4f ld_dot_nw =
+              Simd4f::add(Simd4f::add(Simd4f::mul_lane<0>(nwx, pl.ld), Simd4f::mul_lane<1>(nwy, pl.ld)),
+                          Simd4f::mul_lane<2>(nwz, pl.ld));
+          const Simd4f a = Simd4f::select(Simd4f::cmpge(dif, vzero), simd_max_zero(ld_dot_nw), vzero);
+          const Simd4f a2 = Simd4f::mul(a, a);
+          const Simd4f cos_dot = Simd4f::add(
+              Simd4f::add(Simd4f::mul_lane<0>(vone, pl.lca), Simd4f::mul_lane<1>(a, pl.lca)),
+              Simd4f::mul_lane<2>(a2, pl.lca));
+          const Simd4f dv = ch.diff != 0 ? pl.ldn : pl.lda;
+          const Simd4f dist_dot = Simd4f::add(
+              Simd4f::add(Simd4f::mul_lane<0>(vone, dv), Simd4f::mul_lane<1>(a, dv)), Simd4f::mul_lane<2>(a2, dv));
+          const Simd4f attn = simd_safe_divide(simd_max_zero(cos_dot), dist_dot);
+          const Simd4f s =
+              ch.diff == 0 ? attn : ch.diff == 1 ? Simd4f::mul(attn, dif) : Simd4f::mul(attn, simd_max_zero(dif));
+          lit_r = Simd4f::add(lit_r, Simd4f::mul_lane<0>(s, pl.lc));
+          lit_g = Simd4f::add(lit_g, Simd4f::mul_lane<1>(s, pl.lc));
+          lit_b = Simd4f::add(lit_b, Simd4f::mul_lane<2>(s, pl.lc));
+        }
+      } else {
+        for (u32 li = 0; li < ch.num_lights; ++li) {
+          const PreLight& pl = ch.lights[li];
+          Simd4f ldx = Simd4f::sub(Simd4f::dup_lane<0>(pl.lp), vx);
+          Simd4f ldy = Simd4f::sub(Simd4f::dup_lane<1>(pl.lp), vy);
+          Simd4f ldz = Simd4f::sub(Simd4f::dup_lane<2>(pl.lp), vz);
+          const Simd4f dist2 =
+              Simd4f::add(Simd4f::add(Simd4f::mul(ldx, ldx), Simd4f::mul(ldy, ldy)), Simd4f::mul(ldz, ldz));
+          const Simd4f dist = Simd4f::sqrt(dist2);
+          ldx = Simd4f::div(ldx, dist);
+          ldy = Simd4f::div(ldy, dist);
+          ldz = Simd4f::div(ldz, dist);
+          const Simd4f a = simd_max_zero(
+              Simd4f::add(Simd4f::add(Simd4f::mul_lane<0>(ldx, pl.ld), Simd4f::mul_lane<1>(ldy, pl.ld)),
+                          Simd4f::mul_lane<2>(ldz, pl.ld)));
+          const Simd4f cos_att = Simd4f::add(
+              Simd4f::add(Simd4f::dup_lane<0>(pl.lca), Simd4f::mul_lane<1>(a, pl.lca)),
+              Simd4f::mul(Simd4f::mul_lane<2>(a, pl.lca), a));
+          const Simd4f dist_att = Simd4f::add(
+              Simd4f::add(Simd4f::dup_lane<0>(pl.lda), Simd4f::mul_lane<1>(dist, pl.lda)),
+              Simd4f::mul_lane<2>(dist2, pl.lda));
+          const Simd4f attn = simd_safe_divide(simd_max_zero(cos_att), dist_att);
+          const Simd4f dif =
+              Simd4f::add(Simd4f::add(Simd4f::mul(ldx, nwx), Simd4f::mul(ldy, nwy)), Simd4f::mul(ldz, nwz));
+          const Simd4f s =
+              ch.diff == 0 ? attn : ch.diff == 1 ? Simd4f::mul(attn, dif) : Simd4f::mul(attn, simd_max_zero(dif));
+          lit_r = Simd4f::add(lit_r, Simd4f::mul_lane<0>(s, pl.lc));
+          lit_g = Simd4f::add(lit_g, Simd4f::mul_lane<1>(s, pl.lc));
+          lit_b = Simd4f::add(lit_b, Simd4f::mul_lane<2>(s, pl.lc));
+        }
+      }
+      Simd4f::modulate_pack4_u32(lit_r, lit_g, lit_b, m0, m1, m2, m3, a0, a1, a2, a3, out);
+    };
+
+    auto eval_texgen4 = [&](u32 idx, Simd4f x, Simd4f y, Simd4f z, Simd4f nx, Simd4f ny, Simd4f nz, Simd4f u0,
+                            Simd4f v0, Simd4f u1, Simd4f v1, Simd4f& odx, Simd4f& ody, Simd4f& odz) GX_LAMBDA_INLINE {
+      const u32 src = tg_src[idx];
+      Simd4f sx, sy, sz;
+      if (src == 1) {
+        sx = nx, sy = ny, sz = nz;
+      } else if (src == 5) {
+        sx = u0, sy = v0, sz = vone;
+      } else if (src == 6) {
+        sx = u1, sy = v1, sz = vone;
+      } else {
+        sx = x, sy = y, sz = z;
+      }
+      sx = simd_replace_nan_one(sx);
+      sy = simd_replace_nan_one(sy);
+      sz = tg_abc1[idx] ? simd_replace_nan_one(sz) : vone;
+      const Simd4f t0 = tg_t0[idx], t1 = tg_t1[idx];
+      Simd4f dx = Simd4f::add(
+          Simd4f::add(Simd4f::add(Simd4f::mul_lane<0>(sx, t0), Simd4f::mul_lane<1>(sy, t0)),
+                      Simd4f::mul_lane<2>(sz, t0)),
+          Simd4f::dup_lane<3>(t0));
+      Simd4f dy = Simd4f::add(
+          Simd4f::add(Simd4f::add(Simd4f::mul_lane<0>(sx, t1), Simd4f::mul_lane<1>(sy, t1)),
+                      Simd4f::mul_lane<2>(sz, t1)),
+          Simd4f::dup_lane<3>(t1));
+      Simd4f dz = vone;
+      if (tg_stq[idx]) {
+        const Simd4f t2 = tg_t2[idx];
+        dz = Simd4f::add(
+            Simd4f::add(Simd4f::add(Simd4f::mul_lane<0>(sx, t2), Simd4f::mul_lane<1>(sy, t2)),
+                        Simd4f::mul_lane<2>(sz, t2)),
+            Simd4f::dup_lane<3>(t2));
+      }
+      if (dual) {
+        if (tg_post_norm[idx]) {
+          const Simd4f len = Simd4f::sqrt(
+              Simd4f::add(Simd4f::add(Simd4f::mul(dx, dx), Simd4f::mul(dy, dy)), Simd4f::mul(dz, dz)));
+          const Simd4m nzm = Simd4f::cmpneq(len, vzero);
+          dx = Simd4f::select(nzm, Simd4f::div(dx, len), dx);
+          dy = Simd4f::select(nzm, Simd4f::div(dy, len), dy);
+          dz = Simd4f::select(nzm, Simd4f::div(dz, len), dz);
+        }
+        const Simd4f q0 = tg_q0[idx], q1 = tg_q1[idx], q2 = tg_q2[idx];
+        const Simd4f qx = Simd4f::add(
+            Simd4f::add(Simd4f::add(Simd4f::mul_lane<0>(dx, q0), Simd4f::mul_lane<1>(dy, q0)),
+                        Simd4f::mul_lane<2>(dz, q0)),
+            Simd4f::dup_lane<3>(q0));
+        const Simd4f qy = Simd4f::add(
+            Simd4f::add(Simd4f::add(Simd4f::mul_lane<0>(dx, q1), Simd4f::mul_lane<1>(dy, q1)),
+                        Simd4f::mul_lane<2>(dz, q1)),
+            Simd4f::dup_lane<3>(q1));
+        const Simd4f qz = Simd4f::add(
+            Simd4f::add(Simd4f::add(Simd4f::mul_lane<0>(dx, q2), Simd4f::mul_lane<1>(dy, q2)),
+                        Simd4f::mul_lane<2>(dz, q2)),
+            Simd4f::dup_lane<3>(q2));
+        dx = qx, dy = qy, dz = qz;
+      }
+      if (dual || tg_stq[idx]) {
+        const Simd4m z0 = Simd4f::cmpeq(dz, vzero);
+        dx = Simd4f::select(z0, simd_clamp_m1_1(Simd4f::mul(dx, vhalf)), dx);
+        dy = Simd4f::select(z0, simd_clamp_m1_1(Simd4f::mul(dy, vhalf)), dy);
+      }
+      odx = dx, ody = dy, odz = dz;
+    };
+
+    auto process_lit_chunk = [&](u32 i, auto full4_tag, u32 n) GX_LAMBDA_INLINE {
+      constexpr bool FULL4 = decltype(full4_tag)::value;
+      const u32 lim = FULL4 ? 4u : n;
+      Simd4f p_in[4], n_in[4];
+      u64 uv0_raw[4] = {0, 0, 0, 0}, uv1_raw[4] = {0, 0, 0, 0};
+      u32 vcols0[4] = {0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu};
+      u8 sks[4] = {0, 0, 0, 0};
+
+      for (u32 k = 0; k < lim; ++k) {
+        const u8* src = vdata + std::size_t{i + k} * stride;
+        u32 pi;
+        u8 sk;
+        if (pos16) {
+          pi = be16(src);
+          src += 2;
+          sk = pi == 0xFFFFu ? 1u : 0u;
+        } else {
+          pi = *src++;
+          sk = pi == 0xFFu ? 1u : 0u;
+        }
+        const u32 pa = (pos_base + pi * pos_stride) & 0x1FFFFFFF;
+        if (u64{pa} + 12 <= ram_size) [[likely]] {
+          p_in[k] = Simd4f::load_be_f3(ram + pa);
+        } else {
+          p_in[k] = vzero;
+          sk = 1;
+        }
+        sks[k] = sk;
+        any_skip = any_skip || (sk != 0);
+
+        u32 ni;
+        if (norm16) {
+          ni = be16(src);
+          src += 2;
+        } else {
+          ni = *src++;
+        }
+        const u32 na = (norm_base + ni * norm_stride) & 0x1FFFFFFF;
+        if (norm_fmt >= 4) {
+          if (u64{na} + 12 <= ram_size) [[likely]] last_n_vec = Simd4f::load_be_f3(ram + na);
+        } else if (norm_fmt == 3) {
+          if (u64{na} + 6 <= ram_size) [[likely]] last_n_vec = Simd4f::load_be_s16_3(ram + na, 1.0f / 16384.0f);
+        } else {
+          if (u64{na} + 3 <= ram_size) [[likely]] {
+            const u8* p = ram + na;
+            constexpr float kS8Scale = 1.0f / 64.0f;
+            last_n_vec = Simd4f::make(static_cast<s8>(p[0]) * kS8Scale, static_cast<s8>(p[1]) * kS8Scale,
+                                      static_cast<s8>(p[2]) * kS8Scale, 0.0f);
+          }
+        }
+        n_in[k] = last_n_vec;
+
+        u32 vcol0 = 0xFFFFFFFFu;
+        if (col_type == 1) {
+          if (need_vcol) std::memcpy(&vcol0, src, 4);
+          src += 4;
+        } else if (col_type == 2 || col_type == 3) {
+          const u32 ci = col_type == 2 ? *src : be16(src);
+          src += col_idx_bytes;
+          if (need_vcol) {
+            const u32 ca = (col_base + ci * col_stride) & 0x1FFFFFFF;
+            if (u64{ca} + 4 <= ram_size) [[likely]] std::memcpy(&vcol0, ram + ca, 4);
+          }
+        }
+        vcols0[k] = vcol0;
+
+        if (num_vtex >= 1) {
+          const u32 ti = tex0_16 ? be16(src) : *src;
+          src += tex0_16 ? 2 : 1;
+          const u32 ta = (tex_base + ti * tex_stride) & 0x1FFFFFFF;
+          if (u64{ta} + 8 <= ram_size) [[likely]] std::memcpy(&uv0_raw[k], ram + ta, 8);
+        }
+        if (num_vtex >= 2) {
+          const u32 ti = tex1_16 ? be16(src) : *src;
+          src += tex1_16 ? 2 : 1;
+          const u32 ta = (tex1_base + ti * tex1_stride) & 0x1FFFFFFF;
+          if (u64{ta} + 8 <= ram_size) [[likely]] std::memcpy(&uv1_raw[k], ram + ta, 8);
+        }
+      }
+      if constexpr (!FULL4) {
+        for (u32 k = lim; k < 4; ++k) {
+          p_in[k] = p_in[0];
+          n_in[k] = n_in[0];
+          vcols0[k] = vcols0[0];
+          uv0_raw[k] = uv0_raw[0];
+          uv1_raw[k] = uv1_raw[0];
+        }
+      }
+
+      Simd4f::transpose4(p_in[0], p_in[1], p_in[2], p_in[3]);
+      Simd4f::transpose4(n_in[0], n_in[1], n_in[2], n_in[3]);
+      const Simd4f x = p_in[0], y = p_in[1], z = p_in[2];
+      const Simd4f vx = Simd4f::add(
+          Simd4f::add(Simd4f::add(Simd4f::mul_lane<0>(x, mr0), Simd4f::mul_lane<1>(y, mr0)),
+                      Simd4f::mul_lane<2>(z, mr0)),
+          Simd4f::dup_lane<3>(mr0));
+      const Simd4f vy = Simd4f::add(
+          Simd4f::add(Simd4f::add(Simd4f::mul_lane<0>(x, mr1), Simd4f::mul_lane<1>(y, mr1)),
+                      Simd4f::mul_lane<2>(z, mr1)),
+          Simd4f::dup_lane<3>(mr1));
+      const Simd4f vz = Simd4f::add(
+          Simd4f::add(Simd4f::add(Simd4f::mul_lane<0>(x, mr2), Simd4f::mul_lane<1>(y, mr2)),
+                      Simd4f::mul_lane<2>(z, mr2)),
+          Simd4f::dup_lane<3>(mr2));
+      const Simd4f c0 = Simd4f::add(Simd4f::mul_lane<0>(vx, pr0), Simd4f::mul_lane<1>(vz, pr0));
+      const Simd4f c1 = Simd4f::add(Simd4f::mul_lane<2>(vy, pr0), Simd4f::mul_lane<3>(vz, pr0));
+      const Simd4f c2 = Simd4f::mul_lane<2>(Simd4f::add(Simd4f::mul_lane<0>(vz, pr1), Simd4f::dup_lane<1>(pr1)), pr1);
+      const Simd4f c3 = Simd4f::neg(vz);
+
+      if (need_clip) {
+        c0.store(cx_ptr + i);
+        c1.store(cy_ptr + i);
+        c3.store(cw_ptr + i);
+      }
+
+      Simd4f ox = Simd4f::sub(
+          Simd4f::mul_lane<2>(Simd4f::add(Simd4f::mul_lane<0>(c0, vpr0), Simd4f::mul_lane<0>(c3, vpr1)), vpr1), c3);
+      Simd4f oy = Simd4f::sub(
+          c3, Simd4f::mul_lane<3>(Simd4f::add(Simd4f::mul_lane<1>(c1, vpr0), Simd4f::mul_lane<1>(c3, vpr1)), vpr1));
+      Simd4f oz = Simd4f::mul(Simd4f::add(Simd4f::mul_lane<2>(c2, vpr0), Simd4f::mul_lane<3>(c3, vpr0)), vzs);
+      Simd4f ow = c3;
+      Simd4f::transpose4(ox, oy, oz, ow);
+
+      const Simd4f snx = n_in[0], sny = n_in[1], snz = n_in[2];
+      Simd4f nwx = Simd4f::add(
+          Simd4f::add(Simd4f::mul_lane<0>(snx, nmr0), Simd4f::mul_lane<1>(sny, nmr0)), Simd4f::mul_lane<2>(snz, nmr0));
+      Simd4f nwy = Simd4f::add(
+          Simd4f::add(Simd4f::mul_lane<0>(snx, nmr1), Simd4f::mul_lane<1>(sny, nmr1)), Simd4f::mul_lane<2>(snz, nmr1));
+      Simd4f nwz = Simd4f::add(
+          Simd4f::add(Simd4f::mul_lane<0>(snx, nmr2), Simd4f::mul_lane<1>(sny, nmr2)), Simd4f::mul_lane<2>(snz, nmr2));
+      const Simd4f nlen = Simd4f::sqrt(
+          Simd4f::add(Simd4f::add(Simd4f::mul(nwx, nwx), Simd4f::mul(nwy, nwy)), Simd4f::mul(nwz, nwz)));
+      const Simd4m nnz = Simd4f::cmpneq(nlen, vzero);
+      nwx = Simd4f::select(nnz, Simd4f::div(nwx, nlen), nwx);
+      nwy = Simd4f::select(nnz, Simd4f::div(nwy, nlen), nwy);
+      nwz = Simd4f::select(nnz, Simd4f::div(nwz, nlen), nwz);
+
+      alignas(16) u32 out_col0[4], out_col1[4] = {0, 0, 0, 0};
+      eval_channel4(0, chs[0], vcols0, vx, vy, vz, nwx, nwy, nwz, out_col0);
+      if (ncolors > 1) eval_channel4(1, chs[1], vcols0, vx, vy, vz, nwx, nwy, nwz, out_col1);
+
+      Simd4f vu0 = vzero, vv0 = vzero, vu1 = vzero, vv1 = vzero;
+      if (num_vtex >= 1) Simd4f::load_be_f2_4(uv0_raw[0], uv0_raw[1], uv0_raw[2], uv0_raw[3], vu0, vv0);
+      if (num_vtex >= 2) Simd4f::load_be_f2_4(uv1_raw[0], uv1_raw[1], uv1_raw[2], uv1_raw[3], vu1, vv1);
+      const Simd4f opos[4] = {ox, oy, oz, ow};
+      if constexpr (FULL4) std::memcpy(sk_ptr + i, sks, 4);
+      else for (u32 k = 0; k < lim; ++k) sk_ptr[i + k] = sks[k];
+
+      if (ntex == 0) {
+        for (u32 k = 0; k < lim; ++k) {
+          Vertex& v = vout_base[i + k];
+          opos[k].store(v.pos);
+          v.color[0] = out_col0[k];
+          v.color[1] = out_col1[k];
+          def_tex.fill_from_0(&v.tex[0][0]);
+        }
+      } else if (ntex == 1) {
+        Simd4f t0x, t0y, t0z, t0w = vzero;
+        eval_texgen4(0, x, y, z, snx, sny, snz, vu0, vv0, vu1, vv1, t0x, t0y, t0z);
+        Simd4f::transpose4(t0x, t0y, t0z, t0w);
+        const Simd4f otex0[4] = {t0x, t0y, t0z, t0w};
+        for (u32 k = 0; k < lim; ++k) {
+          Vertex& v = vout_base[i + k];
+          opos[k].store(v.pos);
+          v.color[0] = out_col0[k];
+          v.color[1] = out_col1[k];
+          def_tex.fill_from_1_after_tex0(&v.tex[0][0], otex0[k]);
+        }
+      } else {
+        Simd4f t0x, t0y, t0z, t1x, t1y, t1z;
+        eval_texgen4(0, x, y, z, snx, sny, snz, vu0, vv0, vu1, vv1, t0x, t0y, t0z);
+        eval_texgen4(1, x, y, z, snx, sny, snz, vu0, vv0, vu1, vv1, t1x, t1y, t1z);
+        Simd4f r0 = t0x, r1 = t0y, r2 = t0z, r3 = t1x;
+        Simd4f::transpose4(r0, r1, r2, r3);
+        const Simd4f ot0[4] = {r0, r1, r2, r3};
+        alignas(16) float s1y[4], s1z[4];
+        t1y.store(s1y);
+        t1z.store(s1z);
+        for (u32 k = 0; k < lim; ++k) {
+          Vertex& v = vout_base[i + k];
+          opos[k].store(v.pos);
+          v.color[0] = out_col0[k];
+          v.color[1] = out_col1[k];
+          ot0[k].store(&v.tex[0][0]);  // writes tex[0][0..2] + tex[1][0]!
+          v.tex[1][1] = s1y[k];
+          v.tex[1][2] = s1z[k];
+          def_tex.fill_from_2(&v.tex[2][0]);
+        }
+      }
+    };
+    u32 i = 0;
+    for (; i + 4 <= count; i += 4) process_lit_chunk(i, std::true_type{}, 4);
+    if (i < count) process_lit_chunk(i, std::false_type{}, count - i);
+    alignas(16) float final_n[4];
+    last_n_vec.store(final_n);
+    input_.normal[0][0] = final_n[0], input_.normal[0][1] = final_n[1], input_.normal[0][2] = final_n[2];
   } else {
+    loader_.begin(mia, mib, input_);
+    TransformedVertex t{};  // an emboss generator may read a later, not yet written coordinate
+    xf_.begin(t);
     for (u32 i = 0; i < count; ++i) {
       loader_.load(vertices.data() + std::size_t{i} * stride, input_);
       xf_.transform(input_, t);
@@ -1352,13 +2520,15 @@ void Frontend::draw(u8 primitive, u8 vat, u16 count, std::span<const u8> vertice
       v.color[0] = t.color[0];
       v.color[1] = t.color[1];
       std::memcpy(v.tex, t.tex, sizeof(v.tex));
-      std::memcpy(clip_[i].data(), t.clip, sizeof(t.clip));
+      if (need_clip) clip_x_[i] = t.clip[0], clip_y_[i] = t.clip[1], clip_w_[i] = t.clip[3];
       skip_[i] = input_.skip;
+      any_skip = any_skip || input_.skip;
     }
   }
 
   const u32 first = static_cast<u32>(f.indices.size());
-  assemble(primitive, base, count, vp);
+  assemble(primitive, base, count, vp, any_skip);
+  if (++draws_since_flush_ >= 4096) flush_stats();
   if (side_ && f.indices.size() > first) {
     if (xf_.perspective()) {
       run_.active = false;
@@ -1584,7 +2754,7 @@ void Frontend::widen_overlay(u32 first_vertex, const DrawState& state) {
   }
 }
 
-void Frontend::assemble(u8 primitive, u32 base, u16 count, const Viewport& vp) {
+void Frontend::assemble(u8 primitive, u32 base, u16 count, const Viewport& vp, bool any_skip) {
   Frame& f = frame();
   const u32 cull = genmode_cull_mode(bp_[BP_GENMODE]);
   const bool flip = vp.ht > 0;  // a positive viewport height mirrors y, and with it the winding
@@ -1600,29 +2770,43 @@ void Frontend::assemble(u8 primitive, u32 base, u16 count, const Viewport& vp) {
     case 4: max_triangles = count >= 3 ? count - 2u : 0u; break;
     default: break;
   }
+  if (max_triangles && cull == 3) return;
   const std::size_t first_index = f.indices.size();
   f.indices.resize(first_index + std::size_t{max_triangles} * 3);
   u32* out = f.indices.data() + first_index;
 
-  auto tri = [&](u32 a, u32 b, u32 c) {
-    if (skip_[a] || skip_[b] || skip_[c]) return;
+  const float* const cx = clip_x_.data();
+  const float* const cy = clip_y_.data();
+  const float* const cw = clip_w_.data();
+  const u8* const sk = skip_.data();
+  const bool keep_le = (cull == 1) != flip;
+  const Simd4f vzero = Simd4f::splat(0.0f);
+
+  // Homogeneous orientation test (Dolphin's Clipper::IsBackface; Dolphin's
+  // Clipper.cpp has portions by Markus Trenkwalder, BSD-3-Clause, see
+  // THIRD-PARTY-NOTICES.md). Bit-exact with scalar IEEE-754 left-to-right eval.
+  auto keep_mask4 = [&](Simd4f ax, Simd4f ay, Simd4f aw, Simd4f bx, Simd4f by, Simd4f bw, Simd4f cxv, Simd4f cyv,
+                        Simd4f cwv) GX_LAMBDA_INLINE -> u32 {
+    const Simd4f t0 = Simd4f::mul(Simd4f::sub(Simd4f::mul(ax, cwv), Simd4f::mul(cxv, aw)), by);
+    const Simd4f t1 = Simd4f::mul(Simd4f::sub(Simd4f::mul(cxv, ay), Simd4f::mul(ax, cyv)), bw);
+    const Simd4f t2 = Simd4f::mul(Simd4f::sub(Simd4f::mul(cyv, aw), Simd4f::mul(ay, cwv)), bx);
+    const Simd4f nz = Simd4f::add(Simd4f::add(t0, t1), t2);
+    Simd4m m = Simd4f::cmple(nz, vzero);
+    if (!keep_le) m = Simd4f::mask_not(m);
+    return Simd4f::movemask(m);
+  };
+
+  // Branchless index emission: `f.indices` has room for all `max_triangles`
+  // triangles, so before triangle `t` at least 3 slots remain at `out`.
+  auto tri = [&](u32 a, u32 b, u32 c) GX_LAMBDA_INLINE {
+    bool keep = !(any_skip && (sk[a] | sk[b] | sk[c]));
     if (cull != 0) {
-      if (cull == 3) return;
-      const float* p0 = clip_[a].data();
-      const float* p1 = clip_[b].data();
-      const float* p2 = clip_[c].data();
-      // Homogeneous orientation test (Dolphin's Clipper::IsBackface; Dolphin's
-      // Clipper.cpp has portions by Markus Trenkwalder, BSD-3-Clause, see
-      // THIRD-PARTY-NOTICES.md). Note the sense: GX "cull back" removes the
-      // triangles this calls front facing (see Dolphin's
-      // Clipper::ProcessTriangle).
-      const float nz = (p0[0] * p2[3] - p2[0] * p0[3]) * p1[1] + (p2[0] * p0[1] - p0[0] * p2[1]) * p1[3] +
-                       (p2[1] * p0[3] - p0[1] * p2[3]) * p1[0];
-      const bool back = (nz <= 0.0f) != flip;
-      if ((cull == 1 && !back) || (cull == 2 && back)) return;
+      const float nz = (cx[a] * cw[c] - cx[c] * cw[a]) * cy[b] + (cx[c] * cy[a] - cx[a] * cy[c]) * cw[b] +
+                       (cy[c] * cw[a] - cy[a] * cw[c]) * cx[b];
+      keep = keep && ((nz <= 0.0f) == keep_le);
     }
     out[0] = base + a, out[1] = base + b, out[2] = base + c;
-    out += 3;
+    out += keep ? 3 : 0;
   };
 
   // Lines and points become quads of the configured width (in 1/6 pixels).
@@ -1640,7 +2824,7 @@ void Frontend::assemble(u8 primitive, u32 base, u16 count, const Viewport& vp) {
     f.indices.insert(f.indices.end(), {q, q + 1, q + 2, q + 1, q + 3, q + 2});
   };
   auto line = [&](u32 a, u32 b) {
-    if (skip_[a] || skip_[b]) return;
+    if (sk[a] || sk[b]) return;
     const float width = static_cast<float>(bits(lp, 0, 8)) / 6.0f;
     const Vertex& va = f.vertices[base + a];
     const Vertex& vb = f.vertices[base + b];
@@ -1653,7 +2837,7 @@ void Frontend::assemble(u8 primitive, u32 base, u16 count, const Viewport& vp) {
     quad_from(a, dx, dy, b, dx, dy);
   };
   auto point = [&](u32 a) {
-    if (skip_[a]) return;
+    if (sk[a]) return;
     const float size = static_cast<float>(bits(lp, 8, 8)) / 6.0f;
     const float dx = size / vp.efb_width, dy = size / kEfbHeight;
     // Top edge (a - dy) and bottom edge (a + dy), each spanning -dx..+dx.
@@ -1672,22 +2856,105 @@ void Frontend::assemble(u8 primitive, u32 base, u16 count, const Viewport& vp) {
   switch (primitive) {
     case 0:  // quads
     case 1:  // quads (2)
-      for (u32 i = 0; i + 4 <= count; i += 4) {
-        tri(i, i + 1, i + 2);
-        tri(i, i + 2, i + 3);
+      if (cull == 0 && !any_skip) {
+        for (u32 i = 0; i + 4 <= count; i += 4) {
+          const u32 bi = base + i;
+          out[0] = bi, out[1] = bi + 1, out[2] = bi + 2;
+          out[3] = bi, out[4] = bi + 2, out[5] = bi + 3;
+          out += 6;
+        }
+      } else {
+        for (u32 i = 0; i + 4 <= count; i += 4) {
+          tri(i, i + 1, i + 2);
+          tri(i, i + 2, i + 3);
+        }
       }
       break;
     case 2:  // triangles
-      for (u32 i = 0; i + 3 <= count; i += 3) tri(i, i + 1, i + 2);
+      if (cull == 0 && !any_skip) {
+        for (u32 i = 0; i + 3 <= count; i += 3) {
+          const u32 bi = base + i;
+          out[0] = bi, out[1] = bi + 1, out[2] = bi + 2;
+          out += 3;
+        }
+      } else {
+        for (u32 i = 0; i + 3 <= count; i += 3) tri(i, i + 1, i + 2);
+      }
       break;
     case 3:  // triangle strip
-      for (u32 i = 0; i + 3 <= count; ++i) {
-        if (i & 1) tri(i, i + 2, i + 1);
-        else tri(i, i + 1, i + 2);
+      if (cull == 0 && !any_skip) {
+        u32 i = 0;
+        for (; i + 4 <= count; i += 2) {
+          const u32 bi = base + i;
+          out[0] = bi, out[1] = bi + 1, out[2] = bi + 2;
+          out[3] = bi + 1, out[4] = bi + 3, out[5] = bi + 2;
+          out += 6;
+        }
+        if (i + 3 <= count) {
+          const u32 bi = base + i;
+          out[0] = bi, out[1] = bi + 1, out[2] = bi + 2;
+          out += 3;
+        }
+      } else if (cull != 0) {
+        // 4-wide SIMD strip culling: exact even/odd vertex ordering per lane.
+        u32 i = 0;
+        for (; i + 6 <= count; i += 4) {
+          Simd4f ax, bx, cxv, ay, by, cyv, aw, bw, cwv;
+          Simd4f::strip_shuffle(Simd4f::load(cx + i), Simd4f::load(cx + i + 2), ax, bx, cxv);
+          Simd4f::strip_shuffle(Simd4f::load(cy + i), Simd4f::load(cy + i + 2), ay, by, cyv);
+          Simd4f::strip_shuffle(Simd4f::load(cw + i), Simd4f::load(cw + i + 2), aw, bw, cwv);
+          u32 m = keep_mask4(ax, ay, aw, bx, by, bw, cxv, cyv, cwv);
+          if (m == 0) continue;
+          if (any_skip) [[unlikely]] {
+            if (sk[i] | sk[i + 1] | sk[i + 2]) m &= ~1u;
+            if (sk[i + 1] | sk[i + 3] | sk[i + 2]) m &= ~2u;
+            if (sk[i + 2] | sk[i + 3] | sk[i + 4]) m &= ~4u;
+            if (sk[i + 3] | sk[i + 5] | sk[i + 4]) m &= ~8u;
+          }
+          const u32 bi = base + i;
+          out[0] = bi, out[1] = bi + 1, out[2] = bi + 2;
+          out += (m & 1u) ? 3 : 0;
+          out[0] = bi + 1, out[1] = bi + 3, out[2] = bi + 2;
+          out += (m & 2u) ? 3 : 0;
+          out[0] = bi + 2, out[1] = bi + 3, out[2] = bi + 4;
+          out += (m & 4u) ? 3 : 0;
+          out[0] = bi + 3, out[1] = bi + 5, out[2] = bi + 4;
+          out += (m & 8u) ? 3 : 0;
+        }
+        for (; i + 3 <= count; ++i) {
+          if (i & 1) tri(i, i + 2, i + 1);
+          else tri(i, i + 1, i + 2);
+        }
+      } else {
+        for (u32 i = 0; i + 3 <= count; ++i) {
+          if (i & 1) tri(i, i + 2, i + 1);
+          else tri(i, i + 1, i + 2);
+        }
       }
       break;
     case 4:  // triangle fan
-      for (u32 i = 1; i + 2 <= count; ++i) tri(0, i, i + 1);
+      if (cull == 0 && !any_skip) {
+        for (u32 i = 1; i + 2 <= count; ++i) {
+          out[0] = base, out[1] = base + i, out[2] = base + i + 1;
+          out += 3;
+        }
+      } else if (cull != 0 && (!any_skip || !sk[0])) {
+        const Simd4f ax = Simd4f::splat(cx[0]), ay = Simd4f::splat(cy[0]), aw = Simd4f::splat(cw[0]);
+        u32 i = 1;
+        for (; i + 5 <= count; i += 4) {
+          u32 m = keep_mask4(ax, ay, aw, Simd4f::load(cx + i), Simd4f::load(cy + i), Simd4f::load(cw + i),
+                             Simd4f::load(cx + i + 1), Simd4f::load(cy + i + 1), Simd4f::load(cw + i + 1));
+          if (m == 0) continue;
+          for (u32 k = 0; k < 4; ++k) {
+            const bool keep = ((m & (1u << k)) != 0) && !(any_skip && (sk[i + k] | sk[i + k + 1]));
+            out[0] = base, out[1] = base + i + k, out[2] = base + i + k + 1;
+            out += keep ? 3 : 0;
+          }
+        }
+        for (; i + 2 <= count; ++i) tri(0, i, i + 1);
+      } else {
+        for (u32 i = 1; i + 2 <= count; ++i) tri(0, i, i + 1);
+      }
       break;
     case 5:  // lines
       for (u32 i = 0; i + 2 <= count; i += 2) line(i, i + 1);
