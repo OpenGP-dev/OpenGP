@@ -6,8 +6,9 @@
 //
 //   * The EFB is a colour + depth render target (640x528, times the
 //     internal resolution scale; wider for widescreen, see gx/frame.h).
-//   * Draws use one pipeline per blend/depth combination, all with the TEV
-//     ubershader (shaders/tev.frag).
+//   * Draws use one pipeline per blend/depth/shader combination, picking
+//     bit-exact precompiled TEV fast paths for common 1-3 stage setups and
+//     falling back to the general 16-stage ubershader (shaders/tev.frag).
 //   * EFB copies render into textures the frame's draws can then sample;
 //     copies to the XFB are what gets presented.
 //
@@ -18,6 +19,7 @@
 #include <atomic>
 #include <condition_variable>
 #include <deque>
+#include <list>
 #include <memory>
 #include <mutex>
 #include <span>
@@ -129,6 +131,9 @@ class Renderer {
   void set_vsync(bool vsync);
   // Drawn over every presented frame (nullptr: nothing).
   void set_overlay(Overlay* overlay) { overlay_ = overlay; }
+  // Forces the general 16-stage TEV ubershader and full vertex layout (for
+  // differential bit-exactness testing).
+  void set_force_ubershader(bool force) { force_ubershader_ = force; }
 
   // Presents the last frame (with the overlay): again, for when the game has
   // shown nothing new for a while, or for the first time after a render()
@@ -150,6 +155,16 @@ class Renderer {
   u64 live_texture_bytes() const;
 
  private:
+  // TEV fragment shader variants:
+  //   0..1:   Full 16-stage ubershader (late-Z, early-Z)
+  //   2..5:   1-stage modulate fast path (base, AT, Fog, AT+Fog)
+  //   6..9:   1-stage general fast path  (base, AT, Fog, AT+Fog)
+  //   10..13: 2-stage modulate fast path (base, AT, Fog, AT+Fog)
+  //   14..17: 2-stage general fast path  (base, AT, Fog, AT+Fog)
+  //   18..21: 3-stage general fast path  (base, AT, Fog, AT+Fog)
+  //   22..23: 3-stage lit fast path      (base, Fog)
+  static constexpr u32 kTevShaderCount = 24;
+
   struct Texture {
     SDL_GPUTexture* texture = nullptr;
     u32 width = 0, height = 0;  // host size (EFB copies: scaled)
@@ -157,16 +172,89 @@ class Renderer {
     bool uploaded = false;  // a decoded texture (not an EFB copy target)
   };
 
+  struct Mod1Uniforms {
+    s32 tex_info[4];
+    u32 params[4];
+    s32 fog_color[4];
+    s32 fog_i[4];
+    float fog_f[4];
+    float fog_range[3][4];
+    u32 fog_misc[4];
+  };
+
+  struct Mod2Uniforms {
+    s32 tex_info[2][4];
+    u32 params[4];
+    s32 fog_color[4];
+    s32 fog_i[4];
+    float fog_f[4];
+    float fog_range[3][4];
+    u32 fog_misc[4];
+  };
+
+  struct Lit3Uniforms {
+    s32 tex_info[2][4];
+    s32 k0_a[4];
+    s32 k0_c[4];
+    s32 k_spec[4];
+    u32 params[4];
+    s32 fog_color[4];
+    s32 fog_i[4];
+    float fog_f[4];
+    float fog_range[3][4];
+  };
+
+  template <u32 Stages>
+  struct FastUniforms {
+    s32 init_prev[4];
+    s32 tex_info[2][4];
+    s32 st_k[Stages * 4][4];
+    u32 st_cfg[Stages][4];
+    u32 misc_fast[4];
+    s32 alpha_ref[4];
+    s32 fog_color[4];
+    s32 fog_i[4];
+    float fog_f[4];
+    float fog_range[3][4];
+  };
+
+  struct PreparedUniform {
+    u8 shader_no_early = 0;   // shader index when early_z == 0
+    u8 shader_early = 1;      // shader index when early_z == 1
+    u16 uniform_size = 0;     // byte size to push when using fast shader (0 = push gx::PixelUniforms)
+    union {
+      Mod1Uniforms mod1;
+      Mod2Uniforms mod2;
+      Lit3Uniforms lit3;
+      FastUniforms<1> fast1;
+      FastUniforms<2> fast2;
+      FastUniforms<3> fast3;
+    } data;
+  };
+
+  struct ResolvedState {
+    u32 epoch = 0;
+    u8 sidx = 0;
+    u8 num_samplers = 0;
+    SDL_GPUGraphicsPipeline* pipeline = nullptr;
+    SDL_GPUTexture* textures[8] = {};
+    SDL_GPUSampler* samplers[8] = {};
+  };
+
+  void bump_state_epoch();
   bool create_device(SDL_Window* window, bool debug, const char* preferred, std::string* error);
-  SDL_GPUGraphicsPipeline* tev_pipeline(gx::PipelineKey key);
+  SDL_GPUGraphicsPipeline* tev_pipeline(gx::PipelineKey key, u8 shader_idx, bool compact_vb);
   SDL_GPUGraphicsPipeline* clear_pipeline(bool color, bool alpha, bool depth);
   SDL_GPUSampler* sampler(u32 mode0, u32 mode1, bool native_lod);
   SDL_GPUShader* shader(const ShaderCode& code, bool fragment, u32 samplers, u32 uniforms);
+  void prepare_uniforms(const gx::Frame& frame, bool& compact_verts);
   bool resize_efb(u32 width);
-  bool upload(SDL_GPUCommandBuffer* cmd, const gx::Frame& frame);
+  bool upload(SDL_GPUCommandBuffer* cmd, const gx::Frame& frame, bool compact_verts);
   void begin_efb(SDL_GPUCommandBuffer* cmd);
+  void flush_pending_clear(SDL_GPUCommandBuffer* cmd);
   void end_pass();
-  void draw(const gx::Frame& frame, const gx::DrawCmd& d);
+  void draw(const gx::Frame& frame, const gx::DrawCmd& d, bool compact_verts);
+  void handle_clear(SDL_GPUCommandBuffer* cmd, const gx::ClearCmd& c);
   void clear(const gx::ClearCmd& c);
   void copy(SDL_GPUCommandBuffer* cmd, const gx::CopyCmd& c);
   void present(SDL_GPUCommandBuffer* cmd, const Texture* xfb, float aspect);
@@ -188,6 +276,7 @@ class Renderer {
   SDL_GPUDevice* device_ = nullptr;
   u32 shader_format_ = 0;  // the SDL_GPUShaderFormat the shaders are given in (SPIR-V, MSL or DXBC)
   Overlay* overlay_ = nullptr;
+  bool force_ubershader_ = false;
   u32 last_xfb_ = 0;  // texture handle of the last frame presented
   float last_aspect_ = 4.0f / 3.0f;
   u32 scale_ = 1, requested_scale_ = 1;
@@ -196,16 +285,25 @@ class Renderer {
   SDL_GPUTexture* efb_color_ = nullptr;
   SDL_GPUTexture* efb_depth_ = nullptr;
   bool efb_initialised_ = false;
+  bool efb_uniform_alpha_ = true;  // true while every EFB pixel holds efb_alpha_value_
+  float efb_alpha_value_ = 1.0f;
+  bool pending_clear_color_ = false;
+  bool pending_clear_depth_ = false;
+  float pending_clear_rgba_[4] = {0, 0, 0, 1};
+  float pending_clear_z_ = 1.0f;
   SDL_GPUTexture* white_ = nullptr;  // bound where no texture is
 
   SDL_GPUShader* tev_vs_ = nullptr;
-  SDL_GPUShader* tev_fs_ = nullptr;
-  SDL_GPUShader* tev_fs_early_ = nullptr;
+  SDL_GPUShader* tev_vs_compact_full_ = nullptr;
+  SDL_GPUShader* tev_vs_c1_ = nullptr;
+  SDL_GPUShader* tev_vs_c2_ = nullptr;
+  SDL_GPUShader* tev_fs_[kTevShaderCount] = {};
   SDL_GPUShader* fullscreen_vs_ = nullptr;
   SDL_GPUShader* copy_fs_ = nullptr;
   SDL_GPUShader* color_fs_ = nullptr;
   SDL_GPUShader* blit_fs_ = nullptr;
   SDL_GPUShader* sample_fs_ = nullptr;
+  SDL_GPUShader* read_depth_fs_ = nullptr;
   SDL_GPUGraphicsPipeline* read_color_pipeline_ = nullptr;
   SDL_GPUGraphicsPipeline* read_depth_pipeline_ = nullptr;
   SDL_GPUTexture* read_color_ = nullptr;  // EFB read back at native resolution
@@ -228,20 +326,24 @@ class Renderer {
   SDL_GPUGraphicsPipeline* capture_pipeline_ = nullptr;
   SDL_GPUSampler* linear_ = nullptr;
   SDL_GPUSampler* nearest_ = nullptr;
-  std::unordered_map<u32, SDL_GPUGraphicsPipeline*> tev_pipelines_;
+  std::unordered_map<u64, SDL_GPUGraphicsPipeline*> tev_pipelines_;
   std::unordered_map<u32, SDL_GPUGraphicsPipeline*> clear_pipelines_;
   std::unordered_map<u64, SDL_GPUSampler*> samplers_;
   std::unordered_map<u32, Texture> textures_;
   // Released decoded textures, kept for reuse by later textures of the same
   // size: creating one costs a command buffer submission in SDL's Vulkan
-  // backend (about 75 us), and a course start creates dozens.
+  // backend (about 75 us), and a course start creates dozens. Stored in FIFO
+  // release order (for O(1) age eviction) and indexed by (width, height,
+  // levels) buckets (for O(1) lookup).
   struct PooledTexture {
     SDL_GPUTexture* texture;
     u32 width, height, levels;
     u64 released;  // frame
     u64 bytes;
   };
-  std::deque<PooledTexture> texture_pool_;
+  using PoolList = std::list<PooledTexture>;
+  PoolList texture_pool_lru_;
+  std::unordered_map<u64, std::deque<PoolList::iterator>> texture_pool_buckets_;
   u64 texture_pool_bytes_ = 0;
   u64 frames_rendered_ = 0;
   SDL_GPUTexture* pooled_texture(u32 width, u32 height, u32 levels);
@@ -253,13 +355,22 @@ class Renderer {
   SDL_GPUTransferBuffer* transfer_ = nullptr;
   u32 transfer_capacity_ = 0;
 
-  // Per-frame render state
+  // Per-frame scratch and render state
+  std::vector<PreparedUniform> prepared_uniforms_;
+  std::vector<ResolvedState> resolved_states_;
+  u32 state_epoch_ = 0;
   SDL_GPUCommandBuffer* cmd_ = nullptr;
   SDL_GPURenderPass* pass_ = nullptr;
   bool pass_is_efb_ = false;
   SDL_GPUGraphicsPipeline* bound_pipeline_ = nullptr;
   bool vertices_bound_ = false;  // in this EFB pass
   u32 pushed_uniforms_ = ~0u;
+  u8 pushed_shader_ = 0xFF;
+  bool bound_scissor_valid_ = false;
+  s32 bound_scissor_[4] = {};
+  u32 bound_samplers_count_ = 0;
+  SDL_GPUTexture* bound_textures_[8] = {};
+  SDL_GPUSampler* bound_samplers_[8] = {};
 };
 
 // Writes an RGBA8 image as a PNG file.
