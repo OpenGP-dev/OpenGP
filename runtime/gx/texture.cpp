@@ -98,6 +98,10 @@ const u32* ia4_lut() {
 }
 
 void decode_palette_table(u32* out, u32 count, const u8* tlut, TlutFormat format) {
+  if (!tlut) {
+    std::memset(out, 0, count * sizeof(u32));
+    return;
+  }
   switch (format) {
     case TlutFormat::IA8:
       for (u32 i = 0; i < count; ++i) out[i] = decode_ia8(tlut + 2 * i);
@@ -414,6 +418,10 @@ void decode_padded(u32* __restrict dst, const u8* __restrict src, TexFormat form
       break;
     }
     case TexFormat::C14X2: {
+      if (!tlut) {
+        std::memset(dst, 0, std::size_t{width} * height * sizeof(u32));
+        break;
+      }
       auto decode_c14 = [&](auto&& lookup) {
         for (u32 y = 0; y < height; y += 4) {
           u32* row_base = dst + std::size_t{y} * width;
@@ -522,7 +530,8 @@ void decode_texture(u32* dst, const u8* src, TexFormat format, u32 width, u32 he
     return;
   }
   decode_padded(scratch.data(), src, format, pw, ph, tlut, tlut_format);
-  for (u32 y = 0; y < height; ++y) std::memcpy(dst + y * width, scratch.data() + y * pw, width * sizeof(u32));
+  for (u32 y = 0; y < height; ++y)
+    std::memcpy(dst + std::size_t{y} * width, scratch.data() + std::size_t{y} * pw, width * sizeof(u32));
 }
 
 TexFormat copy_texture_format(CopyFormat format) {

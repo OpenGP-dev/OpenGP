@@ -142,7 +142,7 @@ Gpu::Gpu(hw::Hardware& hw)
 Gpu::~Gpu() {
   {
     std::lock_guard lock(wake_mutex_);
-    stop_.store(true, std::memory_order_release);
+    stop_.store(true, std::memory_order_seq_cst);
   }
   worker_cv_.notify_one();
   worker_.join();
@@ -249,7 +249,7 @@ void Gpu::wait_for_room(u64 tail) {
       head_cache_ = head_.load(std::memory_order_seq_cst);
       return tail - head_cache_ < kMaxQueued;
     });
-    guest_waiting_.store(false, std::memory_order_relaxed);
+    guest_waiting_.store(false, std::memory_order_release);
   }
   os::g_guest_wait.set(nullptr);
 }
@@ -259,15 +259,15 @@ void Gpu::wait_for_overflow() {
   {
     std::unique_lock lock(wake_mutex_);
     guest_waiting_.store(true, std::memory_order_seq_cst);
-    guest_cv_.wait(lock, [this] { return !has_overflow_.load(std::memory_order_acquire); });
-    guest_waiting_.store(false, std::memory_order_relaxed);
+    guest_cv_.wait(lock, [this] { return !has_overflow_.load(std::memory_order_seq_cst); });
+    guest_waiting_.store(false, std::memory_order_release);
   }
   os::g_guest_wait.set(nullptr);
 }
 
 void Gpu::enqueue_cp_write(u32 offset, u16 value) {
   // From a register write, with the hardware's lock held: it can't wait.
-  if (!has_overflow_.load(std::memory_order_relaxed)) [[likely]] {
+  if (!has_overflow_.load(std::memory_order_acquire)) [[likely]] {
     const u64 t = tail_.load(std::memory_order_relaxed);
     if (t - head_cache_ < kMaxQueued ||
         t - (head_cache_ = head_.load(std::memory_order_acquire)) < kMaxQueued) [[likely]] {
@@ -287,13 +287,13 @@ void Gpu::enqueue_cp_write(u32 offset, u16 value) {
     std::lock_guard lock(wake_mutex_);
     overflow_.push_back(op);
     has_overflow_.store(true, std::memory_order_seq_cst);
-    notify = worker_sleeping_.load(std::memory_order_relaxed);
+    notify = worker_sleeping_.load(std::memory_order_seq_cst);
   }
   if (notify) worker_cv_.notify_one();
 }
 
 void Gpu::on_gather_burst(const u8* bytes) {
-  if (has_overflow_.load(std::memory_order_relaxed)) [[unlikely]] wait_for_overflow();
+  if (has_overflow_.load(std::memory_order_acquire)) [[unlikely]] wait_for_overflow();
   const u64 t = tail_.load(std::memory_order_relaxed);
   if (t - head_cache_ >= kMaxQueued) [[unlikely]] {
     head_cache_ = head_.load(std::memory_order_acquire);
@@ -325,10 +325,10 @@ void Gpu::flush() {
     guest_waiting_.store(true, std::memory_order_seq_cst);
     guest_cv_.wait(lock, [this, target] {
       return head_.load(std::memory_order_seq_cst) == target &&
-             !has_overflow_.load(std::memory_order_acquire) &&
-             !overflow_busy_.load(std::memory_order_acquire);
+             !has_overflow_.load(std::memory_order_seq_cst) &&
+             !overflow_busy_.load(std::memory_order_seq_cst);
     });
-    guest_waiting_.store(false, std::memory_order_relaxed);
+    guest_waiting_.store(false, std::memory_order_release);
   }
   os::g_guest_wait.set(nullptr);
 }
@@ -341,7 +341,7 @@ void Gpu::worker_loop() {
   u64 h = 0;
 
   for (;;) {
-    if (stop_.load(std::memory_order_relaxed)) [[unlikely]] return;
+    if (stop_.load(std::memory_order_acquire)) [[unlikely]] return;
 
     const u64 t = tail_.load(std::memory_order_acquire);
     if (h != t) {
@@ -391,19 +391,19 @@ void Gpu::worker_loop() {
     }
 
     std::unique_lock lock(wake_mutex_);
-    if (stop_.load(std::memory_order_relaxed)) return;
+    if (stop_.load(std::memory_order_acquire)) return;
     worker_sleeping_.store(true, std::memory_order_seq_cst);
-    if (tail_.load(std::memory_order_seq_cst) != h || has_overflow_.load(std::memory_order_acquire)) {
-      worker_sleeping_.store(false, std::memory_order_relaxed);
+    if (tail_.load(std::memory_order_seq_cst) != h || has_overflow_.load(std::memory_order_seq_cst)) {
+      worker_sleeping_.store(false, std::memory_order_release);
       continue;
     }
     if (guest_waiting_.load(std::memory_order_seq_cst)) guest_cv_.notify_all();
     worker_cv_.wait(lock, [this, h] {
-      return stop_.load(std::memory_order_relaxed) ||
+      return stop_.load(std::memory_order_acquire) ||
              tail_.load(std::memory_order_acquire) != h ||
              has_overflow_.load(std::memory_order_acquire);
     });
-    worker_sleeping_.store(false, std::memory_order_relaxed);
+    worker_sleeping_.store(false, std::memory_order_release);
   }
 }
 

@@ -208,12 +208,12 @@ struct Simd4f {
   }
   GX_INLINE static void modulate_pack4(Simd4f lit_r, Simd4f lit_g, Simd4f lit_b, const u32 mat_rgba[4],
                                        const u32 alpha_hi[4], u32 out[4]) {
-    const __m128i neg1 = _mm_set1_epi32(-1), c255 = _mm_set1_epi32(255), ff = _mm_set1_epi32(0xFF);
+    const __m128 c255f = _mm_set1_ps(255.0f);
+    const __m128i neg1 = _mm_set1_epi32(-1), ff = _mm_set1_epi32(0xFF);
     auto mod = [&](__m128 lit, __m128i m) -> __m128i {
-      __m128i l = _mm_cvttps_epi32(lit);
+      // _mm_min_ps(255, lit): clamps >= 255 (and +Inf) to 255 while preserving NaN (2nd operand -> INT_MIN -> 0).
+      __m128i l = _mm_cvttps_epi32(_mm_min_ps(c255f, lit));
       l = _mm_and_si128(l, _mm_cmpgt_epi32(l, neg1));
-      const __m128i gt = _mm_cmpgt_epi32(l, c255);
-      l = _mm_or_si128(_mm_andnot_si128(gt, l), _mm_and_si128(gt, c255));
       const __m128i adj = _mm_add_epi32(l, _mm_srli_epi32(l, 7));
       return _mm_srli_epi32(_mm_mullo_epi16(m, adj), 8);
     };
@@ -227,12 +227,11 @@ struct Simd4f {
   }
   GX_INLINE static void modulate_pack4_u32(Simd4f lit_r, Simd4f lit_g, Simd4f lit_b, u32 m0, u32 m1, u32 m2, u32 m3,
                                            u32 a0, u32 a1, u32 a2, u32 a3, u32 out[4]) {
-    const __m128i neg1 = _mm_set1_epi32(-1), c255 = _mm_set1_epi32(255), ff = _mm_set1_epi32(0xFF);
+    const __m128 c255f = _mm_set1_ps(255.0f);
+    const __m128i neg1 = _mm_set1_epi32(-1), ff = _mm_set1_epi32(0xFF);
     auto mod = [&](__m128 lit, __m128i m) -> __m128i {
-      __m128i l = _mm_cvttps_epi32(lit);
+      __m128i l = _mm_cvttps_epi32(_mm_min_ps(c255f, lit));
       l = _mm_and_si128(l, _mm_cmpgt_epi32(l, neg1));
-      const __m128i gt = _mm_cmpgt_epi32(l, c255);
-      l = _mm_or_si128(_mm_andnot_si128(gt, l), _mm_and_si128(gt, c255));
       const __m128i adj = _mm_add_epi32(l, _mm_srli_epi32(l, 7));
       return _mm_srli_epi32(_mm_mullo_epi16(m, adj), 8);
     };
@@ -316,7 +315,7 @@ struct Simd4f {
   GX_INLINE static void modulate_pack4(Simd4f lit_r, Simd4f lit_g, Simd4f lit_b, const u32 mat_rgba[4],
                                        const u32 alpha_hi[4], u32 out[4]) {
     auto mod = [](u8 mat, float light) -> u8 {
-      const int l = std::clamp(static_cast<int>(light), 0, 255);
+      const int l = !(light > 0.0f) ? 0 : light >= 255.0f ? 255 : static_cast<int>(light);
       return static_cast<u8>((mat * (l + (l >> 7))) >> 8);
     };
     for (int k = 0; k < 4; ++k) {
@@ -804,7 +803,7 @@ void Frontend::bp_write(u8 reg, u32 value) {
   if (reg == BP_GENMODE) {
     constexpr u32 kCullBits = 3u << 14;
     constexpr u32 kGenmodeTexMask = (0xFu << 10) | (0x7u << 16);  // TEV stages + indirect stages
-    if ((v & ~kCullBits) != (old & ~kCullBits)) state_dirty_ = true;
+    if ((v & ~kCullBits) != (old & ~kCullBits) || dumping_) state_dirty_ = true;
     if ((v & kGenmodeTexMask) != (old & kGenmodeTexMask)) tex_used_dirty_ = true;
     return;
   }
@@ -835,6 +834,7 @@ void Frontend::bp_write(u8 reg, u32 value) {
       if (v) preload_tmem();
       return;
     case BP_TEX_INVALIDATE:
+      memory_hashes_.clear();
       dirty_tex_mask_ = 0xFF;
       state_dirty_ = true;
       return;
@@ -1005,22 +1005,11 @@ void Frontend::efb_copy(u32 trigger) {
       const u32 size = texture_level_size(tf, width, c.height);
       const u8* mem = read_(context_, dest, size);
       auto it = copies_.find(dest);
-      const bool existing_same =
-          it != copies_.end() && !it->second.xfb && it->second.width == width && it->second.height == c.height &&
-          it->second.format == tf;
-      // Reuse this frame's cached RAM hash when repeatedly copying to the same
-      // EFB copy destination; for a new or resized destination, take a fresh
-      // hash and populate `memory_hashes_` so bind_texture() hits it in O(1).
-      u64 mem_hash = 0;
-      if (mem) {
-        if (existing_same) {
-          mem_hash = memory_hash(mem, dest, size);
-        } else {
-          mem_hash = hash_bytes(mem, size);
-          if (memory_hashes_.size() > 16384) memory_hashes_.clear();
-          memory_hashes_[(u64{size} << 32) | dest] = {frames_ + 1, mem_hash};
-        }
-      }
+      // Always take a fresh RAM hash of the EFB copy destination and drop any
+      // earlier frame-cached hash for (dest, size), so a CPU write to MEM1 at
+      // `dest` before the next bind_texture() in the same frame is never masked.
+      const u64 mem_hash = mem ? hash_bytes(mem, size) : 0;
+      if (mem) memory_hashes_.erase((u64{size} << 32) | dest);
       if (it == copies_.end() || it->second.width != width || it->second.height != c.height) {
         if (it != copies_.end()) f.releases.push_back(it->second.handle);
         it = copies_.insert_or_assign(dest, CopiedTexture{new_handle(), width, c.height, tf, mem_hash, 0, false}).first;

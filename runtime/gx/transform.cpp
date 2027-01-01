@@ -43,7 +43,7 @@ float safe_divide(float n, float d) { return d == 0.0f ? (n > 0.0f ? 1.0f : 0.0f
 
 // Material times light, with the hardware's rounding.
 u8 modulate(u8 material, float light) {
-  const int l = std::clamp(static_cast<int>(light), 0, 255);
+  const int l = !(light > 0.0f) ? 0 : light >= 255.0f ? 255 : static_cast<int>(light);
   return static_cast<u8>((material * (l + (l >> 7))) >> 8);
 }
 

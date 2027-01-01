@@ -272,3 +272,100 @@ TEST_CASE("interleaved CpWrite read toggles and gather bursts execute in strict 
     m.write(kPeCtrl, m.read(kPeCtrl) | kClearToken);
   }
 }
+
+TEST_CASE("concurrent heavy bursts, CpWrites, and rapid shutdown cycles stay race-free") {
+  // Rapidly create and tear down Gpu with in-flight bursts and CpWrites.
+  const u8 nop[32] = {};
+  for (int iter = 0; iter < 24; ++iter) {
+    Machine m;
+    for (int b = 0; b < 256; ++b) m.gpu->on_gather_burst(nop);
+    m.token(static_cast<u16>(iter + 1));
+    m.write(kCpCtrl, 0x11);
+    if (iter % 2 == 0) {
+      REQUIRE(m.wait(hw::INT_PE_TOKEN));
+      REQUIRE(m.read(kPeToken) == static_cast<u16>(iter + 1));
+      CHECK(m.cp32(0x30) == 0);
+    }
+    // Odd iterations intentionally destroy Gpu while work may still be in flight.
+  }
+
+  // Heavy burst flood interleaved with CpWrite toggles and frequent flush barriers.
+  Machine m;
+  for (int round = 1; round <= 16; ++round) {
+    for (int b = 0; b < 4096; ++b) m.gpu->on_gather_burst(nop);
+    m.write(kCpCtrl, 0x11);
+    const u16 tok = static_cast<u16>(0x4000 + round);
+    m.token(tok);
+    REQUIRE(m.cp32(0x30) == 0);
+    REQUIRE(m.wait(hw::INT_PE_TOKEN));
+    REQUIRE(m.read(kPeToken) == tok);
+    m.write(kPeCtrl, m.read(kPeCtrl) | kClearToken);
+  }
+}
+
+TEST_CASE("forced ring-full overflow_ CpWrite fallback preserves strict FIFO ordering and flush visibility") {
+  struct BlockingOutput : gx::FrameOutput {
+    std::atomic<bool> block{false};
+    std::atomic<bool> blocked_now{false};
+    void submit(std::unique_ptr<gx::Frame>) override {}
+    std::unique_ptr<gx::Frame> recycle() override { return nullptr; }
+    void wait_for_room() override {
+      while (block.load(std::memory_order_acquire)) {
+        blocked_now.store(true, std::memory_order_release);
+        std::this_thread::sleep_for(std::chrono::microseconds(50));
+      }
+      blocked_now.store(false, std::memory_order_release);
+    }
+  };
+
+  Machine m;
+  BlockingOutput out;
+  m.gpu->set_output(&out);
+  REQUIRE(m.cp32(0x30) == 0);
+
+  // Pin the worker inside wait_for_room() on burst 64 (freezing head_ at the batch start),
+  // fill the remaining 65,536 - 64 ring slots so the ring is 100% full, then issue CpWrites
+  // that must fall back to overflow_ without deadlocking.
+  const u8 nop[32] = {};
+  out.block.store(true, std::memory_order_release);
+  for (int i = 0; i < 64; ++i) m.gpu->on_gather_burst(nop);
+  while (!out.blocked_now.load(std::memory_order_acquire)) std::this_thread::sleep_for(std::chrono::microseconds(50));
+  for (int i = 0; i < 65536 - 64; ++i) m.gpu->on_gather_burst(nop);
+
+  // Ring is full: these CpWrites must go into overflow_ in strict order.
+  for (u16 v = 1; v <= 7; ++v) m.write(0xCC000006, v);
+  m.write(0xCC00000A, 0x5A);
+  m.write(0xCC00000A, 0x42);
+
+  std::thread releaser([&] {
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    out.block.store(false, std::memory_order_release);
+  });
+  // Next gather burst must wait_for_overflow(), then execute strictly after overflow_.
+  m.token(0xBEEF);
+  m.write(0xCC00000A, 0x77);
+  releaser.join();
+
+  CHECK(m.cp32(0x30) == 0);
+  CHECK(m.read(0xCC000006) == 7);
+  CHECK(m.read(0xCC00000A) == 0x77);
+  CHECK(m.read(kPeToken) == 0xBEEF);
+
+  // Verify flush() (via before_read()) waits for overflow_busy_ to complete as well.
+  out.block.store(true, std::memory_order_release);
+  int sent = 0;
+  while (!out.blocked_now.load(std::memory_order_acquire)) {
+    m.gpu->on_gather_burst(nop);
+    ++sent;
+    if (sent % 64 == 0) std::this_thread::sleep_for(std::chrono::microseconds(200));
+  }
+  for (int i = 0; i < 65536 - sent; ++i) m.gpu->on_gather_burst(nop);
+  m.write(0xCC00000A, 0x99);
+  std::thread releaser2([&] {
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    out.block.store(false, std::memory_order_release);
+  });
+  CHECK(m.read(0xCC00000A) == 0x99);
+  releaser2.join();
+  m.gpu->set_output(nullptr);
+}
