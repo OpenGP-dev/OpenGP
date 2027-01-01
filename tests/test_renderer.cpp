@@ -283,9 +283,10 @@ gx::PixelUniforms base_uniforms(u32 stages, u32 texgens) {
   return u;
 }
 
-void add_gradient_quad(gx::Frame& f, u32 state, float z = 0.35f) {
+void add_gradient_quad(gx::Frame& f, u32 state, float z = 0.35f, float x0 = -1.0f, float y0 = -1.0f, float x1 = 1.0f,
+                       float y1 = 1.0f, u32 const_col0 = 0u) {
   const u32 first = static_cast<u32>(f.vertices.size());
-  const float pos[4][2] = {{-1.0f, 1.0f}, {1.0f, 1.0f}, {-1.0f, -1.0f}, {1.0f, -1.0f}};
+  const float pos[4][2] = {{x0, y1}, {x1, y1}, {x0, y0}, {x1, y0}};
   const float uv0[4][3] = {{0.0f, 0.0f, 1.0f}, {1.0f, 0.0f, 1.0f}, {0.0f, 1.0f, 1.0f}, {1.0f, 1.0f, 1.0f}};
   const float uv1[4][3] = {{0.5f, 0.0f, 1.0f}, {1.5f, 0.5f, 1.25f}, {0.0f, 1.0f, 0.8f}, {1.0f, 1.5f, 1.0f}};
   const u32 col0[4] = {0xFF2040E0u, 0xC080F040u, 0x80F06020u, 0x40A0B0C0u};
@@ -296,12 +297,13 @@ void add_gradient_quad(gx::Frame& f, u32 state, float z = 0.35f) {
     v.pos[1] = pos[i][1];
     v.pos[2] = z + static_cast<float>(i) * 0.05f;
     v.pos[3] = 1.0f;
-    v.color[0] = col0[i];
+    v.color[0] = const_col0 ? const_col0 : col0[i];
     v.color[1] = col1[i];
     for (u32 k = 0; k < 3; ++k) {
       v.tex[0][k] = uv0[i][k];
       v.tex[1][k] = uv1[i][k];
       v.tex[2][k] = uv0[3 - i][k];
+      v.tex[3][k] = uv1[3 - i][k];
     }
     f.vertices.push_back(v);
   }
@@ -553,7 +555,235 @@ TEST_CASE("specialized TEV fast paths are bit-exact against the general ubershad
         check_case("Fallback 3 texgens + swap + op/scale + compare", u, kOpaquePipe);
       }
 
-      // Randomized TEV fuzzer: 40 deterministic random 1/2/3-stage states.
+      // Edge case: alpha == 1 passes alpha test (== 1) then becomes 0 in output/blending across fast paths.
+      {
+        auto render_alpha1 = [&](video::Renderer& r, const gx::PixelUniforms& u) {
+          gx::Frame f;
+          f.uniforms.push_back(u);
+          gx::DrawState s{};
+          s.pipeline.bits = kWrite;
+          for (u32 m = 0; m < 3; ++m) s.textures[m].texture = 10u + m;
+          s.scissor[2] = static_cast<s32>(kWidth);
+          s.scissor[3] = static_cast<s32>(kHeight);
+          f.states.push_back(s);
+          f.clears.push_back({0, 0, kWidth, kHeight, true, true, true, 0xCC112233u, 0.9f});
+          f.commands.push_back({gx::Command::Type::Clear, 0});
+          add_gradient_quad(f, 0, 0.35f, -1.0f, -1.0f, 1.0f, 1.0f, 0x01806040u);
+          auto rb = std::make_shared<gx::EfbReadback>(false, true);
+          f.readbacks.push_back(rb);
+          f.commands.push_back({gx::Command::Type::Readback, 0});
+          r.render(f, nullptr, false);
+          REQUIRE(rb->ready());
+          return rb->pixels;
+        };
+        // Mod1 with alpha == 1 and alpha test (a == 1 AND ALWAYS)
+        auto u1 = base_uniforms(1, 1);
+        u1.orders[0][0] = (1u << 6) | (0u << 7);
+        u1.stages[0][0] = pack_cc(15, 10, 8, 15);
+        u1.stages[0][1] = pack_ac(7, 7, 7, 5);  // ras.a == 1
+        u1.misc[1] = (2u << 16) | (7u << 19) | (0u << 22);  // == ref0 AND ALWAYS
+        u1.alpha_ref[0] = 1;
+        auto g1 = render_alpha1(fast, u1);
+        auto w1 = render_alpha1(ref, u1);
+        CHECK(max_channel_delta(g1, w1) == 0);
+        CHECK((g1[200 * kWidth + 300] >> 24) == 0u);  // passed AT == 1, then zeroed to 0
+        // Mod2 with alpha == 1 and alpha test (a == 1)
+        auto u2 = base_uniforms(2, 2);
+        u2.orders[0][0] = (0u | (0u << 3) | (1u << 6) | (0u << 7)) | ((1u | (1u << 3) | (1u << 6) | (7u << 7)) << 12);
+        u2.stages[0][0] = pack_cc(15, 10, 8, 15);
+        u2.stages[0][1] = pack_ac(7, 7, 7, 5);
+        u2.stages[1][0] = pack_cc(15, 0, 8, 15);
+        u2.stages[1][1] = pack_ac(7, 7, 7, 0);
+        u2.misc[1] = (2u << 16) | (7u << 19) | (0u << 22);
+        u2.alpha_ref[0] = 1;
+        auto g2 = render_alpha1(fast, u2);
+        auto w2 = render_alpha1(ref, u2);
+        CHECK(max_channel_delta(g2, w2) == 0);
+        CHECK((g2[200 * kWidth + 300] >> 24) == 0u);
+        // Fast1 with alpha == 1 + dst_alpha == 0x100 (override alpha to 0!)
+        auto u3 = base_uniforms(1, 0);
+        u3.orders[0][0] = 0u;
+        u3.stages[0][0] = pack_cc(15, 15, 15, 10);
+        u3.stages[0][1] = pack_ac(7, 7, 7, 5);
+        u3.misc2[0] = 0x100u;  // dst_alpha enabled with value 0
+        check_case("Fast1 dst_alpha == 0x100 (override to 0)", u3, kOpaquePipe);
+        u1.misc[1] = 0;
+        u1.misc2[0] = 0x100u;
+        check_case("Mod1 dst_alpha == 0x100 (override to 0)", u1, kOpaquePipe);
+        u2.misc[1] = 0;
+        u2.misc2[0] = 0x100u;
+        check_case("Mod2 dst_alpha == 0x100 (override to 0)", u2, kOpaquePipe);
+      }
+
+      // Edge cases: non-contiguous texgen indices (tc >= num_texgens), indirect with compact VB,
+      // out-of-range alpha_ref, and ALL 8 alpha compare ops x 4 logic ops.
+      {
+        // num_texgens == 2, stage references tc = 5 (clamps to uv[0] in both tev.frag and fast paths)
+        auto u = base_uniforms(1, 2);
+        u.orders[0][0] = (0u | (5u << 3) | (1u << 6) | (0u << 7));
+        u.stages[0][0] = pack_cc(15, 10, 8, 15);
+        u.stages[0][1] = pack_ac(7, 4, 5, 7);
+        check_case("Mod1 non-contiguous tc=5 with num_texgens=2", u, kOpaquePipe);
+        // Out-of-range alpha_ref (-5, 300) must fall through Mod1 -> Fast1 cleanly
+        u.misc[1] = (4u << 16) | (1u << 19) | (0u << 22);
+        u.alpha_ref[0] = -5;
+        u.alpha_ref[1] = 300;
+        check_case("Out-of-range alpha_ref fallback", u, kBlendPipe);
+        // Indirect texturing with num_texgens == 2 (compact VB -> tev_vert_compact_full + tev.frag)
+        auto ui = base_uniforms(1, 2);
+        ui.orders[0][0] = (0u | (1u << 3) | (1u << 6) | (0u << 7));
+        ui.stages[0][0] = pack_cc(15, 10, 8, 15);
+        ui.stages[0][1] = pack_ac(7, 4, 5, 7);
+        ui.stages[0][2] = 0u | (1u << 9);  // bt=0, mtx=1
+        ui.stages[0][3] = 3u | (1u << 8);  // itc=3 (>= num_texgens -> clamps to 0), imap=1
+        ui.indmtx[0][0] = 64;
+        ui.indmtx[1][1] = 64;
+        ui.indmtx[0][3] = 4;
+        check_case("Indirect texturing with compact VB + itc >= num_texgens", ui, kOpaquePipe);
+        // Always-fail (NEVER && NEVER) and always-pass (ALWAYS && ALWAYS) + XOR/XNOR alpha tests
+        for (u32 c0 : {0u, 1u, 2u, 3u, 4u, 5u, 6u, 7u}) {
+          auto ua = base_uniforms(1, 1);
+          ua.orders[0][0] = (1u << 6) | (0u << 7);
+          ua.stages[0][0] = pack_cc(15, 10, 8, 15);
+          ua.stages[0][1] = pack_ac(7, 7, 7, 5);
+          ua.misc[1] = (c0 << 16) | (((7u - c0) & 7u) << 19) | ((c0 & 3u) << 22);
+          ua.alpha_ref[0] = 128;
+          ua.alpha_ref[1] = 192;
+          check_case("Alpha compare op matrix", ua, kBlendPipe);
+        }
+      }
+
+      // Edge case: widescreen (efb_width = 854) + range-adjusted fog + mixed shader families
+      // (Mod1, Mod2, Lit3, Fast1, Fast3, Full, Clear) in ONE render pass!
+      {
+        auto build_mixed_frame = [&](bool widescreen, bool force_3_texgens) {
+          gx::Frame f;
+          f.efb_width = widescreen ? 854u : kWidth;
+          f.clears.push_back({0, 0, f.efb_width, kHeight, true, true, true, 0xFF102030u, 0.95f});
+          f.commands.push_back({gx::Command::Type::Clear, 0});
+
+          std::vector<gx::PixelUniforms> us;
+          // 0: Mod1 + fog + range
+          {
+            auto u = base_uniforms(1, 1);
+            u.orders[0][0] = (1u << 6) | (0u << 7);
+            u.stages[0][0] = pack_cc(15, 10, 8, 15);
+            u.stages[0][1] = pack_ac(7, 5, 4, 7);
+            add_fog(u, 4, false, true);
+            us.push_back(u);
+          }
+          // 1: Mod1 opaque (no fog, 1 uniform buffer)
+          {
+            auto u = base_uniforms(1, 1);
+            u.orders[0][0] = (1u << 6) | (0u << 7);
+            u.stages[0][0] = pack_cc(15, 8, 10, 15);
+            u.stages[0][1] = pack_ac(7, 7, 7, 4);
+            us.push_back(u);
+          }
+          // 2: Mod2 + fog + range (2 samplers, 2 uniform buffers)
+          {
+            auto u = base_uniforms(2, 2);
+            u.orders[0][0] = (0u | (1u << 3) | (1u << 6) | (0u << 7)) | ((1u | (0u << 3) | (1u << 6) | (7u << 7)) << 12);
+            u.stages[0][0] = pack_cc(15, 10, 8, 15);
+            u.stages[0][1] = pack_ac(7, 1, 4, 7);
+            u.stages[1][0] = pack_cc(15, 0, 8, 15);
+            u.stages[1][1] = pack_ac(7, 0, 4, 7);
+            add_fog(u, 5, false, true);
+            us.push_back(u);
+          }
+          // 3: Lit3 + fog + range (2 samplers, 2 uniform buffers)
+          {
+            auto u = base_uniforms(3, 2);
+            u.orders[0][0] = (0u | (1u << 3) | (1u << 6) | (7u << 7)) | ((0u | (0u << 3) | (0u << 6) | (0u << 7)) << 12);
+            u.orders[1][0] = (1u | (0u << 3) | (1u << 6) | (0u << 7));
+            u.orders[0][1] |= (4u << 4);
+            u.stages[0][0] = pack_cc(2, 8, 14, 15);
+            u.stages[0][1] = pack_ac(7, 7, 7, 7, 0, 0, 0, 0, 0);
+            u.stages[1][0] = pack_cc(15, 15, 15, 0, 0, 0, 0);
+            u.stages[1][1] = pack_ac(1, 7, 5, 7);
+            u.stages[2][0] = pack_cc(15, 0, 10, 8);
+            u.stages[2][1] = pack_ac(0, 4, 4, 7);
+            add_fog(u, 6, false, true);
+            us.push_back(u);
+          }
+          // 4: Full ubershader (8 samplers, 2 uniform buffers, optional 3 texgens forcing full VB)
+          {
+            auto u = base_uniforms(2, force_3_texgens ? 3u : 2u);
+            u.orders[0][0] = (0u | (0u << 3) | (1u << 6) | (0u << 7)) |
+                             (((force_3_texgens ? 2u : 1u) | ((force_3_texgens ? 2u : 1u) << 3) | (1u << 6) | (0u << 7)) << 12);
+            u.stages[0][0] = pack_cc(15, 8, 10, 15, 1, 1, 1, 0, 1);  // dest=C0 -> Full
+            u.stages[0][1] = pack_ac(7, 4, 5, 7, 1, 1);              // swap table 1 -> Full
+            u.stages[1][0] = pack_cc(2, 8, 10, 15);
+            u.stages[1][1] = pack_ac(7, 7, 7, 0);
+            add_fog(u, 7, false, true);
+            us.push_back(u);
+          }
+          // 5: Fast3 + fog + range after Full (switches 8 -> 2 samplers & back!)
+          {
+            auto u = base_uniforms(3, 2);
+            u.orders[0][0] = (0u | (0u << 3) | (1u << 6) | (0u << 7)) | ((1u | (1u << 3) | (1u << 6) | (1u << 7)) << 12);
+            u.orders[1][0] = (0u | (0u << 3) | (1u << 6) | (0u << 7));
+            u.stages[0][0] = pack_cc(15, 8, 10, 15);
+            u.stages[0][1] = pack_ac(7, 4, 5, 7);
+            u.stages[1][0] = pack_cc(0, 8, 14, 15, 0, 0, 0);
+            u.stages[1][1] = pack_ac(0, 4, 6, 7);
+            u.stages[2][0] = pack_cc(15, 2, 9, 0);
+            u.stages[2][1] = pack_ac(7, 7, 7, 0);
+            add_fog(u, 2, true, true);
+            us.push_back(u);
+          }
+          f.uniforms = us;
+          const u32 tile_w = f.efb_width / 3u;
+          const u32 tile_h = kHeight / 2u;
+          for (u32 i = 0; i < us.size(); ++i) {
+            gx::DrawState s{};
+            s.pipeline.bits = (i & 1u) ? kBlendPipe : kOpaquePipe;
+            s.uniforms = i;
+            for (u32 m = 0; m < 3; ++m) {
+              s.textures[m].texture = 10u + ((m + i) % 3u);
+              s.textures[m].mode0 = (m & 1u) ? 0x90u : 0x00u;
+            }
+            const u32 col = i % 3u, row = i / 3u;
+            s.scissor[0] = static_cast<s32>(col * tile_w);
+            s.scissor[1] = static_cast<s32>(row * tile_h);
+            s.scissor[2] = static_cast<s32>(tile_w);
+            s.scissor[3] = static_cast<s32>(tile_h);
+            f.states.push_back(s);
+            const float x0 = -1.0f + 2.0f * static_cast<float>(col) / 3.0f;
+            const float x1 = -1.0f + 2.0f * static_cast<float>(col + 1u) / 3.0f;
+            const float y1 = 1.0f - static_cast<float>(row);
+            const float y0 = y1 - 1.0f;
+            add_gradient_quad(f, i, 0.25f + 0.05f * static_cast<float>(i), x0, y0, x1, y1);
+          }
+          auto rb = std::make_shared<gx::EfbReadback>(false, true);
+          f.readbacks.push_back(rb);
+          f.commands.push_back({gx::Command::Type::Readback, 0});
+          return std::pair{std::move(f), rb};
+        };
+
+        for (bool wide : {false, true}) {
+          for (bool three_tc : {false, true}) {
+            auto [ff, rbf] = build_mixed_frame(wide, three_tc);
+            auto [fr, rbr] = build_mixed_frame(wide, three_tc);
+            fast.render(ff, nullptr, false);
+            ref.render(fr, nullptr, false);
+            REQUIRE(rbf->ready());
+            REQUIRE(rbr->ready());
+            CAPTURE(wide);
+            CAPTURE(three_tc);
+            CHECK(max_channel_delta(rbf->pixels, rbr->pixels) == 0);
+          }
+        }
+        // Reset back to 640 EFB width before the fuzzer.
+        gx::Frame reset_f;
+        reset_f.efb_width = kWidth;
+        fast.render(reset_f, nullptr, false);
+        ref.render(reset_f, nullptr, false);
+      }
+
+      // Randomized TEV fuzzer: 240 deterministic random 1/2/3/4-stage states rendered as 30 tiled
+      // 4x2 multi-draw frames (8 states per render pass), exercising shader/sampler/uniform transitions,
+      // swap tables, compare modes, dest regs, indirect texturing, logic ops, all alpha-test & fog modes.
       u64 rng = 0x9E3779B97F4A7C15ull;
       auto next_u32 = [&]() -> u32 {
         rng ^= rng >> 12;
@@ -561,47 +791,231 @@ TEST_CASE("specialized TEV fast paths are bit-exact against the general ubershad
         rng ^= rng >> 27;
         return static_cast<u32>((rng * 0x2545F4914F6CDD1Dull) >> 32);
       };
-      for (u32 iter = 0; iter < 40; ++iter) {
-        const u32 stages = 1u + (next_u32() % 3u);
-        const u32 texgens = next_u32() % 4u;  // includes 0, 1, 2 (compact) and 3 (full VB)
-        auto u = base_uniforms(stages, texgens);
-        for (u32 s = 0; s < stages; ++s) {
-          const u32 map = next_u32() % (texgens >= 3 ? 3u : 2u);
-          const u32 tc = next_u32() % 3u;
-          const u32 ten = next_u32() & 1u;
-          const u32 ras = (next_u32() % 4u) == 0 ? 7u : (next_u32() & 1u);
-          const u32 ord = map | (tc << 3) | (ten << 6) | (ras << 7);
-          u.orders[s >> 1][0] |= (s & 1u) ? (ord << 12) : ord;
-          const u32 kc = next_u32() % 20u;
-          const u32 ka = next_u32() % 20u;
-          if ((s & 1u) == 0) u.orders[s >> 1][1] |= (kc << 4) | (ka << 9);
-          else u.orders[s >> 1][1] |= (kc << 14) | (ka << 19);
+      constexpr u32 kFuzzFrames = 30;
+      constexpr u32 kTilesPerFrame = 8;  // 4x2 grid => 240 randomized TEV states total
+      for (u32 frame_idx = 0; frame_idx < kFuzzFrames; ++frame_idx) {
+        gx::Frame ff;
+        ff.efb_width = (frame_idx % 5u == 4u) ? 854u : kWidth;
+        ff.clears.push_back({0, 0, ff.efb_width, kHeight, true, true, true, 0xCC335577u, 0.9f});
+        ff.commands.push_back({gx::Command::Type::Clear, 0});
+        // Every 4th frame keeps all 8 tiles <= 2 texgens (compact VB); others allow 3..4 texgens too.
+        const bool compact_frame = (frame_idx % 4u) != 3u;
+        const u32 tile_w = ff.efb_width / 4u;
+        const u32 tile_h = kHeight / 2u;
 
-          const u32 bias = (next_u32() % 8u == 0) ? (next_u32() % 3u) : 0u;
-          const u32 op = (next_u32() % 8u == 0) ? 1u : 0u;
-          const u32 sc = (next_u32() % 8u == 0) ? (next_u32() % 4u) : 0u;
-          const u32 cl = next_u32() & 1u;
-          u.stages[s][0] = pack_cc(next_u32() & 15u, next_u32() & 15u, next_u32() & 15u, next_u32() & 15u, bias, op, cl, sc, 0);
-          u.stages[s][1] = pack_ac(next_u32() & 7u, next_u32() & 7u, next_u32() & 7u, next_u32() & 7u, 0, 0, bias, op, next_u32() & 1u, sc, 0);
+        for (u32 tile = 0; tile < kTilesPerFrame; ++tile) {
+          const u32 stages = (next_u32() % 10u == 0) ? 4u : (1u + (next_u32() % 3u));
+          const u32 texgens = compact_frame ? (next_u32() % 3u) : (next_u32() % 5u);
+          auto u = base_uniforms(stages, texgens);
+          // Randomize initial TEV registers (including negative signed 11-bit values).
+          for (u32 r = 0; r < 4; ++r)
+            for (u32 c = 0; c < 4; ++c) u.colors[r][c] = static_cast<s32>(next_u32() % 512u) - 128;
+
+          for (u32 s = 0; s < stages; ++s) {
+            const u32 map = next_u32() % (texgens >= 3 ? 3u : 2u);
+            const u32 tc = (next_u32() % 6u == 0) ? (2u + (next_u32() % 6u)) : (next_u32() % 3u);
+            const u32 ten = next_u32() & 1u;
+            const u32 ras = (next_u32() % 4u == 0) ? 7u : (next_u32() & 1u);
+            const u32 ord = map | (tc << 3) | (ten << 6) | (ras << 7);
+            u.orders[s >> 1][0] |= (s & 1u) ? (ord << 12) : ord;
+            const u32 kc = next_u32() % 32u;
+            const u32 ka = next_u32() % 32u;
+            if ((s & 1u) == 0) u.orders[s >> 1][1] |= (kc << 4) | (ka << 9);
+            else u.orders[s >> 1][1] |= (kc << 14) | (ka << 19);
+
+            const u32 bias = (next_u32() % 10u == 0) ? (next_u32() % 4u) : 0u;  // includes bias==3 compare!
+            const u32 op = (next_u32() % 10u == 0) ? 1u : 0u;
+            const u32 sc = (next_u32() % 10u == 0) ? (next_u32() % 4u) : 0u;
+            const u32 dest_c = (next_u32() % 12u == 0) ? (next_u32() & 3u) : 0u;
+            const u32 dest_a = (next_u32() % 12u == 0) ? (next_u32() & 3u) : 0u;
+            const u32 rswap = (next_u32() % 14u == 0) ? 1u : 0u;
+            const u32 tswap = (next_u32() % 14u == 0) ? 1u : 0u;
+            const u32 cl = next_u32() & 1u;
+            u.stages[s][0] =
+                pack_cc(next_u32() & 15u, next_u32() & 15u, next_u32() & 15u, next_u32() & 15u, bias, op, cl, sc, dest_c);
+            u.stages[s][1] = pack_ac(next_u32() & 7u, next_u32() & 7u, next_u32() & 7u, next_u32() & 7u, rswap, tswap,
+                                     bias, op, next_u32() & 1u, sc, dest_a);
+            if (next_u32() % 24u == 0 && texgens > 0) {
+              u.stages[s][2] = (1u << 9);  // indirect stage 0 with matrix 1
+              u.stages[0][3] = (next_u32() % 4u) | ((next_u32() % 2u) << 8);
+              u.indmtx[0][0] = 64;
+              u.indmtx[1][1] = 64;
+              u.indmtx[0][3] = 4;
+            }
+          }
+          if ((next_u32() % 3u) == 0) {
+            u.misc[1] = ((next_u32() & 7u) << 16) | ((next_u32() & 7u) << 19) | ((next_u32() & 3u) << 22);
+            u.alpha_ref[0] = static_cast<s32>(next_u32() & 255u);
+            u.alpha_ref[1] = static_cast<s32>(next_u32() & 255u);
+          }
+          if ((next_u32() % 3u) == 0) {
+            const u32 fns[5] = {2, 4, 5, 6, 7};
+            add_fog(u, fns[next_u32() % 5u], (next_u32() & 1u) != 0, (next_u32() & 1u) != 0);
+          }
+          if ((next_u32() % 4u) == 0) u.misc2[0] = 0x100u | (next_u32() & 255u);
+          if ((next_u32() % 16u) == 0) {
+            static constexpr u32 kLogicModes[4] = {0u, 10u, 12u, 15u};
+            u.misc2[3] = 0x10u | kLogicModes[next_u32() & 3u];
+          }
+          ff.uniforms.push_back(u);
+
+          gx::DrawState s{};
+          s.pipeline.bits = (next_u32() & 1u) ? kBlendPipe : kOpaquePipe;
+          s.uniforms = tile;
+          for (u32 m = 0; m < 3; ++m) {
+            s.textures[m].texture = 10u + ((m + tile) % 3u);
+            s.textures[m].mode0 = ((m + frame_idx) & 1u) ? 0x90u : 0x00u;
+          }
+          const u32 col = tile % 4u, row = tile / 4u;
+          s.scissor[0] = static_cast<s32>(col * tile_w);
+          s.scissor[1] = static_cast<s32>(row * tile_h);
+          s.scissor[2] = static_cast<s32>(tile_w);
+          s.scissor[3] = static_cast<s32>(tile_h);
+          ff.states.push_back(s);
+          const float x0 = -1.0f + 0.5f * static_cast<float>(col);
+          const float x1 = x0 + 0.5f;
+          const float y1 = 1.0f - static_cast<float>(row);
+          const float y0 = y1 - 1.0f;
+          add_gradient_quad(ff, tile, 0.2f + 0.05f * static_cast<float>(tile), x0, y0, x1, y1);
         }
-        const bool use_at = (next_u32() % 3u) == 0;
-        if (use_at) {
-          u.misc[1] = ((1u + (next_u32() % 6u)) << 16) | ((1u + (next_u32() % 6u)) << 19) | ((next_u32() & 3u) << 22);
-          u.alpha_ref[0] = static_cast<s32>(next_u32() & 255u);
-          u.alpha_ref[1] = static_cast<s32>(next_u32() & 255u);
+
+        gx::Frame fr = ff;
+        auto rbf = std::make_shared<gx::EfbReadback>(false, true);
+        auto rbr = std::make_shared<gx::EfbReadback>(false, true);
+        ff.readbacks.push_back(rbf);
+        ff.commands.push_back({gx::Command::Type::Readback, 0});
+        fr.readbacks.push_back(rbr);
+        fr.commands.push_back({gx::Command::Type::Readback, 0});
+        fast.render(ff, nullptr, false);
+        ref.render(fr, nullptr, false);
+        REQUIRE(rbf->ready());
+        REQUIRE(rbr->ready());
+        CAPTURE(frame_idx);
+        CAPTURE(compact_frame);
+        CHECK(max_channel_delta(rbf->pixels, rbr->pixels) == 0);
+      }
+
+      // Structured fuzzer specifically targeting Mod1, Mod2, and Lit3 fast-path permutations
+      // (32 randomized specialized states in 4 tiled frames => 272 randomized TEV states total).
+      for (u32 sframe = 0; sframe < 4u; ++sframe) {
+        gx::Frame ff;
+        ff.efb_width = (sframe == 3u) ? 854u : kWidth;
+        ff.clears.push_back({0, 0, ff.efb_width, kHeight, true, true, true, 0xCC224466u, 0.9f});
+        ff.commands.push_back({gx::Command::Type::Clear, 0});
+        const u32 tile_w = ff.efb_width / 4u;
+        const u32 tile_h = kHeight / 2u;
+        for (u32 tile = 0; tile < 8u; ++tile) {
+          const u32 kind = (sframe * 8u + tile) % 3u;  // 0=Mod1, 1=Mod2, 2=Lit3
+          gx::PixelUniforms u{};
+          if (kind == 0u) {
+            u = base_uniforms(1, 1u + (next_u32() & 1u));
+            u.orders[0][0] = (1u << 6) | (0u << 7);
+            u.stages[0][0] = (next_u32() & 1u) ? pack_cc(15, 8, 10, 15, 0, 0, next_u32() & 1u)
+                                               : pack_cc(15, 10, 8, 15, 0, 0, next_u32() & 1u);
+            const u32 am = next_u32() % 6u;
+            const u32 ac_cl = next_u32() & 1u;
+            if (am == 0u) u.stages[0][1] = pack_ac(7, 7, 7, next_u32() & 3u, 0, 0, 0, 0, ac_cl);
+            else if (am == 1u) u.stages[0][1] = pack_ac(7, 7, 7, 5, 0, 0, 0, 0, ac_cl);
+            else if (am == 2u) u.stages[0][1] = pack_ac(7, 7, 7, 4, 0, 0, 0, 0, ac_cl);
+            else if (am == 3u) u.stages[0][1] = pack_ac(7, next_u32() & 3u, 4, 7, 0, 0, 0, 0, ac_cl);
+            else if (am == 4u) u.stages[0][1] = pack_ac(7, 5, 4, 7, 0, 0, 0, 0, ac_cl);
+            else u.stages[0][1] = pack_ac(7, 4, 5, 7, 0, 0, 0, 0, ac_cl);
+          } else if (kind == 1u) {
+            u = base_uniforms(2, 2);
+            const u32 m0 = next_u32() & 1u, t0 = next_u32() & 1u;
+            const u32 m1 = next_u32() & 1u, t1 = next_u32() & 1u;
+            u.orders[0][0] = (m0 | (t0 << 3) | (1u << 6) | (0u << 7)) | ((m1 | (t1 << 3) | (1u << 6) | (7u << 7)) << 12);
+            u.stages[0][0] = (next_u32() & 1u) ? pack_cc(15, 8, 10, 15) : pack_cc(15, 10, 8, 15);
+            u.stages[1][0] = (next_u32() & 1u) ? pack_cc(15, 8, 0, 15) : pack_cc(15, 0, 8, 15);
+            const u32 am = next_u32() % 6u;
+            const u32 a0_cl = next_u32() & 1u, a1_cl = next_u32() & 1u;
+            if (am == 0u) u.stages[0][1] = pack_ac(7, 7, 7, next_u32() & 3u, 0, 0, 0, 0, a0_cl);
+            else if (am == 1u) u.stages[0][1] = pack_ac(7, 7, 7, 5, 0, 0, 0, 0, a0_cl);
+            else if (am == 2u) u.stages[0][1] = pack_ac(7, 7, 7, 4, 0, 0, 0, 0, a0_cl);
+            else if (am == 3u) u.stages[0][1] = pack_ac(7, next_u32() & 3u, 4, 7, 0, 0, 0, 0, a0_cl);
+            else if (am == 4u) u.stages[0][1] = pack_ac(7, 5, 4, 7, 0, 0, 0, 0, a0_cl);
+            else u.stages[0][1] = pack_ac(7, 4, 5, 7, 0, 0, 0, 0, a0_cl);
+            const u32 a1m = next_u32() % 3u;
+            if (a1m == 0u) u.stages[1][1] = pack_ac(7, 7, 7, 0, 0, 0, 0, 0, a1_cl);
+            else if (a1m == 1u) u.stages[1][1] = pack_ac(7, 0, 4, 7, 0, 0, 0, 0, a1_cl);
+            else u.stages[1][1] = pack_ac(7, 4, 0, 7, 0, 0, 0, 0, a1_cl);
+          } else {
+            u = base_uniforms(3, 2);
+            const u32 lmode = next_u32() % 3u;
+            const u32 tc0 = next_u32() & 1u, tc2 = next_u32() & 1u;
+            u.orders[0][0] = (0u | (tc0 << 3) | (1u << 6) | (7u << 7)) | ((0u | (0u << 3) | (0u << 6) | (0u << 7)) << 12);
+            u.orders[0][1] |= ((next_u32() % 20u) << 4) | ((next_u32() % 20u) << 19);
+            u.orders[1][1] |= ((next_u32() % 20u) << 4) | ((next_u32() % 20u) << 9);
+            static constexpr u32 kRgbConsts[6] = {0, 2, 4, 6, 12, 14};
+            u.stages[0][0] = pack_cc(kRgbConsts[next_u32() % 6u], 8, kRgbConsts[next_u32() % 6u], 15);
+            u.stages[0][1] = pack_ac(7, 7, 7, 7, 0, 0, 0, 0, next_u32() & 1u);
+            const u32 kA1_sel = (next_u32() % 4u) == 0 ? 6u : (1u + (next_u32() % 3u));
+            if (lmode == 0u) {
+              u.orders[1][0] = (1u | (tc2 << 3) | (1u << 6) | (0u << 7));
+              u.stages[1][0] = pack_cc(15, 15, 15, 0, 0, 0, next_u32() & 1u);
+              u.stages[1][1] = pack_ac(kA1_sel, 7, 5, 7);
+              u.stages[2][0] = pack_cc(15, 0, 10, 8);
+              u.stages[2][1] = pack_ac(0, 4, 4, 7);
+            } else if (lmode == 1u) {
+              u.orders[1][0] = (0u | (0u << 3) | (0u << 6) | (1u << 7));
+              u.stages[1][0] = pack_cc(15, 0, 10, 15, 0, 0, next_u32() & 1u);
+              u.stages[1][1] = pack_ac(kA1_sel, 7, 5, 7);
+              u.stages[2][0] = pack_cc(15, kRgbConsts[1u + (next_u32() % 5u)], 10, 0);
+              u.stages[2][1] = pack_ac(7, 7, 7, 0, 0, 0, next_u32() & 1u);
+            } else {
+              u.orders[1][0] = (1u | (tc2 << 3) | (1u << 6) | (0u << 7));
+              u.stages[1][0] = pack_cc(15, 0, 10, 15, 0, 0, next_u32() & 1u);
+              u.stages[1][1] = pack_ac(7, 7, 7, 0, 0, 0, next_u32() & 1u);
+              u.stages[2][0] = pack_cc(15, 0, 8, 15, 0, 0, next_u32() & 1u);
+              u.stages[2][1] = pack_ac(kA1_sel, 7, 5, 7);
+            }
+          }
+          for (u32 r = 0; r < 4; ++r)
+            for (u32 c = 0; c < 4; ++c) u.colors[r][c] = static_cast<s32>(next_u32() % 512u) - 128;
+          if (kind != 2u && (next_u32() & 1u)) {
+            u.misc[1] = ((next_u32() & 7u) << 16) | ((next_u32() & 7u) << 19) | ((next_u32() & 3u) << 22);
+            u.alpha_ref[0] = static_cast<s32>(next_u32() & 255u);
+            u.alpha_ref[1] = static_cast<s32>(next_u32() & 255u);
+          }
+          if ((next_u32() & 1u) != 0u) {
+            const u32 fns[5] = {2, 4, 5, 6, 7};
+            add_fog(u, fns[next_u32() % 5u], (next_u32() & 1u) != 0, (next_u32() & 1u) != 0);
+          }
+          if ((next_u32() % 3u) == 0u) u.misc2[0] = 0x100u | (next_u32() & 255u);
+          ff.uniforms.push_back(u);
+
+          gx::DrawState s{};
+          s.pipeline.bits = (next_u32() & 1u) ? kBlendPipe : kOpaquePipe;
+          s.uniforms = tile;
+          for (u32 m = 0; m < 2; ++m) {
+            s.textures[m].texture = 10u + ((m + tile) % 3u);
+            s.textures[m].mode0 = ((m + sframe) & 1u) ? 0x90u : 0x00u;
+          }
+          const u32 col = tile % 4u, row = tile / 4u;
+          s.scissor[0] = static_cast<s32>(col * tile_w);
+          s.scissor[1] = static_cast<s32>(row * tile_h);
+          s.scissor[2] = static_cast<s32>(tile_w);
+          s.scissor[3] = static_cast<s32>(tile_h);
+          ff.states.push_back(s);
+          const float x0 = -1.0f + 0.5f * static_cast<float>(col);
+          const float x1 = x0 + 0.5f;
+          const float y1 = 1.0f - static_cast<float>(row);
+          const float y0 = y1 - 1.0f;
+          add_gradient_quad(ff, tile, 0.2f + 0.05f * static_cast<float>(tile), x0, y0, x1, y1);
         }
-        if ((next_u32() % 3u) == 0) {
-          const u32 fns[5] = {2, 4, 5, 6, 7};
-          add_fog(u, fns[next_u32() % 5u], (next_u32() & 1u) != 0, (next_u32() & 1u) != 0);
-        }
-        if ((next_u32() % 4u) == 0) u.misc2[0] = 0x100u | (next_u32() & 255u);
-        const u32 pipe = (next_u32() & 1u) ? kBlendPipe : kOpaquePipe;
-        CAPTURE(iter);
-        CAPTURE(stages);
-        CAPTURE(texgens);
-        const auto got = render_tev_case(fast, u, pipe);
-        const auto want = render_tev_case(ref, u, pipe);
-        CHECK(max_channel_delta(got, want) == 0);
+        gx::Frame fr = ff;
+        auto rbf = std::make_shared<gx::EfbReadback>(false, true);
+        auto rbr = std::make_shared<gx::EfbReadback>(false, true);
+        ff.readbacks.push_back(rbf);
+        ff.commands.push_back({gx::Command::Type::Readback, 0});
+        fr.readbacks.push_back(rbr);
+        fr.commands.push_back({gx::Command::Type::Readback, 0});
+        fast.render(ff, nullptr, false);
+        ref.render(fr, nullptr, false);
+        REQUIRE(rbf->ready());
+        REQUIRE(rbr->ready());
+        CAPTURE(sframe);
+        CHECK(max_channel_delta(rbf->pixels, rbr->pixels) == 0);
       }
     }
   }
@@ -675,7 +1089,135 @@ TEST_CASE("full-screen LOADOP_CLEAR and partial clears preserve exact colour, al
         // Left half kept alpha 0x55, right half kept alpha 0xAA; RGB cleared to 0xEEDDCC; depth cleared to 0.125.
         CHECK(col->pixels[200 * kWidth + 100] == 0x55EEDDCCu);
         CHECK(col->pixels[200 * kWidth + 500] == 0xAAEEDDCCu);
-        CHECK(std::llabs(static_cast<long long>(dep->pixels[200 * kWidth + 100]) - static_cast<long long>(0.125f * 16777216.0f)) <= 2);
+        CHECK(dep->pixels[200 * kWidth + 100] == 0x200000u);
+      }
+
+      // 4. Depth readback exact 24-bit edge values (read_depth.frag): 0x000000, 0x800000, 0x123456, 0xFFFFFF.
+      for (const auto [z_float, want_u24] : std::initializer_list<std::pair<float, u32>>{
+               {0.0f, 0x000000u},
+               {0.5f, 0x800000u},
+               {static_cast<float>(0x123456u) / 16777216.0f, 0x123456u},
+               {static_cast<float>(0xFFFFFFu) / 16777216.0f, 0xFFFFFFu},
+               {1.0f, 0xFFFFFFu},
+           }) {
+        gx::Frame f;
+        f.clears.push_back({0, 0, kWidth, kHeight, true, true, true, 0xFF000000u, z_float});
+        f.commands.push_back({gx::Command::Type::Clear, 0});
+        auto dep = std::make_shared<gx::EfbReadback>(true, true);
+        f.readbacks = {dep};
+        f.commands.push_back({gx::Command::Type::Readback, 0});
+        r.render(f, nullptr, false);
+        REQUIRE(dep->ready());
+        CAPTURE(want_u24);
+        CHECK(dep->pixels[0] == want_u24);
+        CHECK(dep->pixels[200 * kWidth + 300] == want_u24);
+      }
+
+      // 5. RGB8_Z24 vs RGBA6_Z24 alpha_write tracking + mid-frame Copy & ResolvedState epoch invalidation
+      //    + scale change reset.
+      {
+        // Start with uniform alpha 0xBB.
+        gx::Frame f0;
+        f0.clears.push_back({0, 0, kWidth, kHeight, true, true, true, 0xBB102030u, 1.0f});
+        f0.commands.push_back({gx::Command::Type::Clear, 0});
+        r.render(f0, nullptr, false);
+
+        // Draw with alpha_write OFF (bit 16 == 0, RGB8_Z24 style): must NOT clobber uniform alpha 0xBB.
+        gx::Frame f1;
+        auto u = base_uniforms(1, 0);
+        u.orders[0][0] = 0u;
+        u.stages[0][0] = pack_cc(15, 15, 15, 10);
+        u.stages[0][1] = pack_ac(7, 7, 7, 5);
+        f1.uniforms.push_back(u);
+        gx::DrawState s_rgb_only{};
+        s_rgb_only.pipeline.bits = 1u << 15;  // RGB write only, alpha write OFF
+        s_rgb_only.scissor[2] = static_cast<s32>(kWidth);
+        s_rgb_only.scissor[3] = static_cast<s32>(kHeight);
+        f1.states.push_back(s_rgb_only);
+        add_gradient_quad(f1, 0, 0.5f, -1.0f, -1.0f, 0.0f, 1.0f, 0x22445566u);
+        // Copy EFB to texture handle 777 (closes pass), then full-screen RGB-only clear must still preserve 0xBB!
+        f1.copies.push_back({777u, 0, 0, kWidth, kHeight, kWidth, kHeight, gx::CopyFormat::RGBA8, false, false, true, false,
+                             false, 1.0f, {0, 64, 0}});
+        f1.commands.push_back({gx::Command::Type::Copy, 0});
+        f1.clears.push_back({0, 0, kWidth, kHeight, true, false, true, 0x00112233u, 0.5f});
+        f1.commands.push_back({gx::Command::Type::Clear, 0});
+        auto col1 = std::make_shared<gx::EfbReadback>(false, true);
+        f1.readbacks = {col1};
+        f1.commands.push_back({gx::Command::Type::Readback, 0});
+        r.render(f1, nullptr, false);
+        REQUIRE(col1->ready());
+        CHECK(col1->pixels[200 * kWidth + 100] == 0xBB112233u);
+        CHECK(col1->pixels[200 * kWidth + 500] == 0xBB112233u);
+
+        // Now draw left half with alpha_write ON (RGBA6_Z24 style, alpha=0x33) -> invalidates uniform alpha!
+        // Subsequent full-screen RGB-only clear must preserve 0x33 on left and 0xBB on right.
+        gx::Frame f2;
+        f2.uniforms.push_back(u);
+        gx::DrawState s_rgba{};
+        s_rgba.pipeline.bits = kWrite;  // RGB + A write ON
+        s_rgba.scissor[2] = static_cast<s32>(kWidth);
+        s_rgba.scissor[3] = static_cast<s32>(kHeight);
+        f2.states.push_back(s_rgba);
+        add_gradient_quad(f2, 0, 0.5f, -1.0f, -1.0f, 0.0f, 1.0f, 0x33445566u);
+        f2.copies.push_back({777u, 0, 0, kWidth, kHeight, kWidth / 2, kHeight / 2, gx::CopyFormat::RGBA8, false, false, true,
+                             false, false, 1.0f, {0, 64, 0}});  // resizes texture 777 mid-frame -> bumps epoch!
+        f2.commands.push_back({gx::Command::Type::Copy, 0});
+        f2.clears.push_back({0, 0, kWidth, kHeight, true, false, false, 0xFF778899u, 1.0f});
+        f2.commands.push_back({gx::Command::Type::Clear, 0});
+        auto col2 = std::make_shared<gx::EfbReadback>(false, true);
+        f2.readbacks = {col2};
+        f2.commands.push_back({gx::Command::Type::Readback, 0});
+        r.render(f2, nullptr, false);
+        REQUIRE(col2->ready());
+        CHECK(col2->pixels[200 * kWidth + 100] == 0x33778899u);
+        CHECK(col2->pixels[200 * kWidth + 500] == 0xBB778899u);
+
+        // Mid-frame Copy resizing texture 777 while a reused DrawState samples 777 must rebind cleanly.
+        gx::Frame f3;
+        auto ut = base_uniforms(1, 1);
+        ut.orders[0][0] = (1u << 6) | (7u << 7);
+        ut.stages[0][0] = pack_cc(15, 15, 15, 8);
+        ut.stages[0][1] = pack_ac(7, 7, 7, 4);
+        f3.uniforms.push_back(ut);
+        gx::DrawState s_sample{};
+        s_sample.pipeline.bits = kWrite;
+        s_sample.textures[0].texture = 777u;
+        s_sample.scissor[2] = static_cast<s32>(kWidth);
+        s_sample.scissor[3] = static_cast<s32>(kHeight);
+        f3.states.push_back(s_sample);
+        // Clear EFB green, copy into 777 at full res (resizes 777 from half res!), clear EFB black, draw state 0 sampling 777!
+        f3.clears.push_back({0, 0, kWidth, kHeight, true, true, true, 0xFF00CC44u, 1.0f});
+        f3.clears.push_back({0, 0, kWidth, kHeight, true, true, true, 0xFF000000u, 1.0f});
+        f3.copies.push_back({777u, 0, 0, kWidth, kHeight, kWidth, kHeight, gx::CopyFormat::RGBA8, false, false, true, false,
+                             false, 1.0f, {0, 64, 0}});
+        add_gradient_quad(f3, 0, 0.5f);  // resolves state 0 with old half-res 777
+        f3.commands.push_back({gx::Command::Type::Clear, 0});
+        f3.commands.push_back({gx::Command::Type::Copy, 0});  // recreates 777 at full res -> must invalidate ResolvedState!
+        f3.commands.push_back({gx::Command::Type::Clear, 1});
+        f3.commands.push_back({gx::Command::Type::Draw, 0});  // draw 0 AGAIN with resized green 777!
+        auto col3 = std::make_shared<gx::EfbReadback>(false, true);
+        f3.readbacks = {col3};
+        f3.commands.push_back({gx::Command::Type::Readback, 0});
+        r.render(f3, nullptr, false);
+        REQUIRE(col3->ready());
+        CHECK(col3->pixels[200 * kWidth + 300] == 0xFF00CC44u);
+
+        // Scale change (1x -> 2x -> 1x) resets EFB & deferred clear cleanly.
+        r.set_scale(2);
+        gx::Frame f4;
+        f4.clears.push_back({0, 0, kWidth, kHeight, true, true, true, 0xFF224466u, 0.25f});
+        f4.commands.push_back({gx::Command::Type::Clear, 0});
+        auto col4 = std::make_shared<gx::EfbReadback>(false, true);
+        auto dep4 = std::make_shared<gx::EfbReadback>(true, true);
+        f4.readbacks = {col4, dep4};
+        f4.commands.push_back({gx::Command::Type::Readback, 0});
+        f4.commands.push_back({gx::Command::Type::Readback, 1});
+        r.render(f4, nullptr, false);
+        REQUIRE(col4->ready());
+        REQUIRE(dep4->ready());
+        CHECK(col4->pixels[200 * kWidth + 300] == 0xFF224466u);
+        CHECK(dep4->pixels[200 * kWidth + 300] == 0x400000u);
+        r.set_scale(1);
       }
     }
   }

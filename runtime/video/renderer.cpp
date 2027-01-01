@@ -156,7 +156,7 @@ constexpr u32 tev_shader_uniforms(u8 idx) {
 }
 
 constexpr u64 texture_pool_key(u32 width, u32 height, u32 levels) {
-  return (u64{width} << 36) | (u64{height} << 12) | (levels & 0xFFFu);
+  return (u64{width & 0xFFFFFFu} << 36) | (u64{height & 0xFFFFFFu} << 12) | (levels & 0xFFFu);
 }
 
 // GX blend factors (see gx::PipelineKey) for the source and destination.
@@ -611,7 +611,7 @@ bool Renderer::resize_efb(u32 width) {
 // ---- Pipelines, samplers, and TEV fast-path classification -----------------------------------
 
 SDL_GPUGraphicsPipeline* Renderer::tev_pipeline(gx::PipelineKey key, u8 shader_idx, bool compact_vb) {
-  const u64 map_key = u64{key.bits} | (u64{shader_idx} << 24) | (u64{compact_vb ? 1u : 0u} << 32);
+  const u64 map_key = u64{key.bits} | (u64{shader_idx} << 32) | (u64{compact_vb ? 1u : 0u} << 40);
   if (auto it = tev_pipelines_.find(map_key); it != tev_pipelines_.end()) return it->second;
   const u32 k = key.bits;
 
@@ -959,7 +959,7 @@ void Renderer::prepare_uniforms(const gx::Frame& f, bool& compact_verts) {
 
     const u32 num_stages = field(u.misc[0], 10, 4) + 1u;
     if (num_stages > 3u) continue;
-    if ((u.misc2[3] & 16u) != 0u) continue;  // logic ops
+    if ((u.misc2[3] & 16u) != 0u || u.misc2[1] != 0u || u.misc2[2] != 0u) continue;  // logic ops / rgba6 / dither
 
     bool eligible = true;
     for (u32 s = 0; s < num_stages; ++s) {
@@ -1516,7 +1516,7 @@ void Renderer::draw(const gx::Frame& f, const gx::DrawCmd& d, bool compact_verts
   }
 
   const u32 num_samplers = rs.num_samplers;
-  bool samplers_changed = num_samplers > bound_samplers_count_;
+  bool samplers_changed = num_samplers != bound_samplers_count_;
   for (u32 i = 0; i < num_samplers && !samplers_changed; ++i)
     if (bound_textures_[i] != rs.textures[i] || bound_samplers_[i] != rs.samplers[i]) samplers_changed = true;
   if (samplers_changed) {
@@ -1550,7 +1550,7 @@ void Renderer::handle_clear(SDL_GPUCommandBuffer* cmd, const gx::ClearCmd& c) {
   const bool full_screen =
       c.x == 0 && c.y == 0 && c.width >= efb_logical_width_ && c.height >= gx::kEfbHeight;
   const bool can_loadop_color = full_screen && c.color && (c.alpha || !efb_initialised_ || efb_uniform_alpha_);
-  const bool can_loadop_depth = full_screen && c.depth;
+  const bool can_loadop_depth = full_screen && c.depth && std::isfinite(c.z) && c.z >= 0.0f && c.z <= 1.0f;
 
   // When no EFB render pass is open (frame start or right after a Copy/Readback),
   // fold full-screen clears into the next render pass's LOADOP_CLEAR instead of
@@ -1997,7 +1997,8 @@ SDL_GPUTexture* Renderer::pooled_texture(u32 width, u32 height, u32 levels) {
   auto bit = texture_pool_buckets_.find(key);
   if (bit == texture_pool_buckets_.end() || bit->second.empty()) return nullptr;
   auto it = bit->second.front();
-  if (it->released + 4 > frames_rendered_) return nullptr;
+  if (it->released + 4 > frames_rendered_ || it->width != width || it->height != height || it->levels != levels)
+    return nullptr;
   SDL_GPUTexture* t = it->texture;
   texture_pool_bytes_ -= it->bytes;
   bit->second.pop_front();
@@ -2022,7 +2023,8 @@ void Renderer::release_texture(const Texture& t) {
     auto oldest = texture_pool_lru_.begin();
     const u64 old_key = texture_pool_key(oldest->width, oldest->height, oldest->levels);
     if (auto bit = texture_pool_buckets_.find(old_key); bit != texture_pool_buckets_.end() && !bit->second.empty()) {
-      bit->second.pop_front();
+      if (bit->second.front() == oldest) bit->second.pop_front();
+      else std::erase(bit->second, oldest);
       if (bit->second.empty()) texture_pool_buckets_.erase(bit);
     }
     SDL_ReleaseGPUTexture(device_, oldest->texture);
