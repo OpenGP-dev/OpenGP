@@ -51,6 +51,7 @@
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_main.h>
 
+#include "app/main_loop_pacing.h"
 #include "app/menu.h"
 #include "app/profiler.h"
 #include "app/version.h"
@@ -445,13 +446,15 @@ std::string find_image(const Game& game, const fs::path& user_dir) {
 // The build runs only with the release of the game it was recompiled from: the
 // image must hold the same executable. (The recompiled code needs the game's
 // data and everything else from the image, which is not part of OpenGP.)
-bool check_image(const Game& game, const std::string& path) {
-  disc::Image img;
+// Opens the image on `machine` so boot_opened() reuses the same open handle
+// and CHD hunk cache without opening the file a second time.
+bool check_image(const Game& game, opengp::Machine& machine, const std::string& path) {
   std::string error;
-  if (!img.open(path, &error)) {
+  if (!machine.open_disc(path, &error)) {
     start_failed(error);
     return false;
   }
+  const disc::Image& img = machine.disc();
   const std::string actual = game.dol_sha1 ? disc::dol_sha1(img) : std::string();
   if (game.dol_sha1 && actual == game.dol_sha1) {
     if (img.game_id() != game.id)
@@ -679,7 +682,8 @@ int run(const Game& game, int argc, char** argv) {
                         "you moved it, add it again in OpenGP (or give it to opengp-cli) so the game knows "
                         "where it is.");
   }
-  if (!check_image(game, o.image)) return 1;
+  static opengp::Machine machine;
+  if (!check_image(game, machine, o.image)) return 1;
 
   // Settings: the file, then this run's options.
   std::string error;
@@ -716,7 +720,6 @@ int run(const Game& game, int argc, char** argv) {
     previous_boot = game.test_menu();
     os::g_previous_boot = &previous_boot;
   }
-  static opengp::Machine machine;
   machine.set_user_dir(os::utf8(user_dir));
   machine.set_script(std::move(o.script));
   machine.set_frame_offset(o.frame_offset);
@@ -736,7 +739,7 @@ int run(const Game& game, int argc, char** argv) {
 
   os::BootResult boot;
   machine.set_game_id(game.id);
-  if (!machine.boot(o.image, &boot, &error)) return start_failed("The game could not start: " + error);
+  if (!machine.boot_opened(&boot, &error)) return start_failed("The game could not start: " + error);
   machine.install(*game.module);
   machine.cards().hold(settings.card);
   if (game.set_free_play) game.set_free_play(machine.base(), settings.free_play);
@@ -982,6 +985,7 @@ int run(const Game& game, int argc, char** argv) {
     }).detach();
 
     auto save = [&settings_path, &use_input] {
+      settings.card = machine.cards().held();
       if (use_input) {
         std::string why;
         if (!host_input.save(&why)) os::notify_player("The controls could not be saved: " + why);
@@ -1078,8 +1082,31 @@ int run(const Game& game, int argc, char** argv) {
     model.input = use_input ? &host_input : nullptr;
     model.camera_info = camera_info;
     model.webcams = [] { return camera::Webcam::names(); };
+    model.online = online_client.get();
+    if (game.set_ghosts) {
+      model.ghost_dir = ghost_dir;
+      model.ghost_engine = game.ghost_engine;
+    }
     model.quit = [&quit] { quit("quit from the menu"); };
     Profiler profiler;
+    MainLoopPacing pacing;
+    pacing.reset(last_present);
+    auto sync_profile_ui = [&] {
+      model.profile = profiler.live();
+      model.profile.textures = renderer.live_textures();
+      model.profile.pipelines = renderer.live_pipelines();
+      model.profile.texture_mb = static_cast<double>(renderer.live_texture_bytes()) / (1024.0 * 1024.0);
+    };
+    auto notify_menu = [&](std::string message, NoticeKind kind = NoticeKind::Info) {
+      if (!use_menu) return;
+      constexpr auto kMin = std::chrono::milliseconds(2500);
+      constexpr auto kMax = std::chrono::seconds(15);
+      const auto reading =
+          std::chrono::milliseconds(60) * static_cast<int>(std::min<std::size_t>(message.size(), 1000));
+      const auto duration = std::clamp<std::chrono::milliseconds>(reading, kMin, kMax) + std::chrono::milliseconds(250);
+      menu.notify(std::move(message), kind);
+      pacing.on_notice(std::chrono::steady_clock::now(), duration);
+    };
     bool profiler_overlay = o.profile_overlay;
     if (use_menu) menu.set_profiler_overlay(profiler_overlay);
     model.overlay = profiler_overlay;
@@ -1087,6 +1114,8 @@ int run(const Game& game, int argc, char** argv) {
       profiler_overlay = !profiler_overlay;
       model.overlay = profiler_overlay;
       if (use_menu) menu.set_profiler_overlay(profiler_overlay);
+      if (profiler_overlay) sync_profile_ui();
+      pacing.on_ui_activity(std::chrono::steady_clock::now());
     };
     auto next_performance_status = std::chrono::steady_clock::now();
     GameStatus performance_status;
@@ -1104,7 +1133,10 @@ int run(const Game& game, int argc, char** argv) {
     // After the menu closes, the game gets no controls until they are all
     // released: the press that closed it (Enter, A, a click) is not for it.
     bool release_guard = false, menu_open_at_poll = false;
+    bool last_had_frame = true, force_housekeeping = true;
+    u32 video_info_width = 0, video_info_scale = 0;
     for (;;) {
+      const auto loop_now = std::chrono::steady_clock::now();
       if (g_reboot_requested) {
         save();
         std::lock_guard lock(g_reboot_mutex);
@@ -1112,51 +1144,73 @@ int run(const Game& game, int argc, char** argv) {
       }
       if (use_menu) {
         for (const os::PlayerNotice& notice : os::take_player_notices())
-          menu.notify(notice.text, notice.problem ? NoticeKind::Problem : NoticeKind::Info);
+          notify_menu(notice.text, notice.problem ? NoticeKind::Problem : NoticeKind::Info);
         // Once the game has started (about 10 s: its device checks), each time.
         if (beta_notice && machine.gpu().frames() >= 600 && !menu.is_open()) {
           beta_notice = false;
-          menu.notify("You're playing " + version_name(OPENGP_VERSION) + ", a test build: some things may not work.");
+          notify_menu("You're playing " + version_name(OPENGP_VERSION) + ", a test build: some things may not work.");
         }
         // The same, the first time only.
         if (settings.first_run_hint && machine.gpu().frames() >= 600 && !menu.is_open()) {
           settings.first_run_hint = applied.first_run_hint = false;
-          menu.notify(first_run_hint(use_input ? &host_input : nullptr, settings.free_play));
+          notify_menu(first_run_hint(use_input ? &host_input : nullptr, settings.free_play));
         }
         // The settings are saved when the menu closes, whatever closed it
         // (Esc, the Guide button, or its Resume button).
-        if (menu_was_open && !menu.is_open()) save();
+        if (menu_was_open && !menu.is_open()) {
+          save();
+          pacing.on_ui_activity(loop_now);
+        }
         menu_was_open = menu.is_open();
       }
-      os::g_main_activity.set("handling the window's events");
-      SDL_Event e;
-      while (SDL_PollEvent(&e)) {
-        switch (e.type) {
-          case SDL_EVENT_QUIT: quit("window closed"); break;
-          case SDL_EVENT_WINDOW_RESIZED:
-            // Remember the window's size (not the fullscreen or maximised one).
-            if (window && !(SDL_GetWindowFlags(window) & (SDL_WINDOW_FULLSCREEN | SDL_WINDOW_MAXIMIZED))) {
-              const float units = window_units(window);
-              settings.window_width = applied.window_width = static_cast<int>(std::lround(e.window.data1 / units));
-              settings.window_height = applied.window_height = static_cast<int>(std::lround(e.window.data2 / units));
-            }
-            break;
-          case SDL_EVENT_WINDOW_ENTER_FULLSCREEN: settings.fullscreen = applied.fullscreen = true; break;
-          case SDL_EVENT_WINDOW_LEAVE_FULLSCREEN: settings.fullscreen = applied.fullscreen = false; break;
-          case SDL_EVENT_KEY_DOWN:
-            if (e.key.repeat) break;
-            if (e.key.key == SDLK_F12) shot_requested = true;
-            if (e.key.key == SDLK_F11 || (e.key.key == SDLK_RETURN && (e.key.mod & SDL_KMOD_ALT))) {
-              settings.fullscreen = !settings.fullscreen;
-              continue;  // not for the game (Enter is its start button)
-            }
-            break;
-          default: break;
+      const bool menu_open_before_events = use_menu && menu.is_open();
+      bool had_events = false;
+      if (pacing.should_poll_events(window != nullptr, loop_now)) {
+        os::g_main_activity.set("handling the window's events");
+        SDL_Event e;
+        while (SDL_PollEvent(&e)) {
+          had_events = true;
+          switch (e.type) {
+            case SDL_EVENT_QUIT: quit("window closed"); break;
+            case SDL_EVENT_WINDOW_RESIZED:
+              // Remember the window's size (not the fullscreen or maximised one).
+              if (window && !(SDL_GetWindowFlags(window) & (SDL_WINDOW_FULLSCREEN | SDL_WINDOW_MAXIMIZED))) {
+                const float units = window_units(window);
+                settings.window_width = applied.window_width = static_cast<int>(std::lround(e.window.data1 / units));
+                settings.window_height = applied.window_height = static_cast<int>(std::lround(e.window.data2 / units));
+              }
+              break;
+            case SDL_EVENT_WINDOW_ENTER_FULLSCREEN: settings.fullscreen = applied.fullscreen = true; break;
+            case SDL_EVENT_WINDOW_LEAVE_FULLSCREEN: settings.fullscreen = applied.fullscreen = false; break;
+            case SDL_EVENT_KEY_DOWN:
+              if (e.key.repeat) break;
+              if (e.key.key == SDLK_F12) shot_requested = true;
+              if (e.key.key == SDLK_F11 || (e.key.key == SDLK_RETURN && (e.key.mod & SDL_KMOD_ALT))) {
+                settings.fullscreen = !settings.fullscreen;
+                continue;  // not for the game (Enter is its start button)
+              }
+              break;
+            default: break;
+          }
+          // Choosing an input for a control in the menu takes the next one.
+          if (use_input && host_input.capturing() && host_input.capture_event(e)) continue;
+          if (use_menu && menu.handle_event(e)) continue;
+          if (use_input) host_input.handle_event(e);
         }
-        // Choosing an input for a control in the menu takes the next one.
-        if (use_input && host_input.capturing() && host_input.capture_event(e)) continue;
-        if (use_menu && menu.handle_event(e)) continue;
-        if (use_input) host_input.handle_event(e);
+      } else {
+        // Headless console-close pushes SDL_EVENT_QUIT directly into SDL's queue
+        // without requiring a Cocoa/Win32 pump on every frame.
+        SDL_Event e;
+        while (SDL_PeepEvents(&e, 1, SDL_GETEVENT, SDL_EVENT_QUIT, SDL_EVENT_QUIT) > 0) {
+          had_events = true;
+          quit("window closed");
+        }
+      }
+      if (had_events) pacing.on_ui_activity(loop_now);
+      if (use_menu && !menu_open_before_events && menu.is_open()) {
+        sync_profile_ui();
+        pacing.on_ui_activity(loop_now);
+        force_housekeeping = true;
       }
       // Pausing: with the pause control, while the menu is open, or while the
       // window is in the background (as the player chose). Only when playing
@@ -1164,12 +1218,11 @@ int run(const Game& game, int argc, char** argv) {
       // to keep running.
       const bool linked = machine.network().linked();
       if (use_input && host_input.take_pause_press() && !menu.is_open()) {
-        if (linked) menu.notify("A linked game can't pause");
+        if (linked) notify_menu("A linked game can't pause");
         else pause_pressed = !pause_pressed;
       }
       if (linked) pause_pressed = false;
       model.linked = linked;
-      model.link = machine.network().link_status();
       model.restart_needed = settings.camera != start_settings.camera || settings.webcam != start_settings.webcam ||
                              settings.cabinet != start_settings.cabinet || settings.lan != start_settings.lan;
       model.video_restart_needed = settings.graphics_api != start_settings.graphics_api;
@@ -1180,6 +1233,8 @@ int run(const Game& game, int argc, char** argv) {
       if (paused != machine.hardware().paused()) {
         machine.hardware().set_paused(paused);
         if (g_audio_out) g_audio_out->set_paused(paused);
+        pacing.on_ui_activity(loop_now);
+        force_housekeeping = true;
       }
       menu.set_paused(paused);
       if (use_input) {
@@ -1199,21 +1254,27 @@ int run(const Game& game, int argc, char** argv) {
         const u32 actions = host_input.take_profiler_actions();
         if (!menu.is_open() && (actions & input::HostInput::kProfilerOverlay)) model.toggle_overlay();
       }
-      settings.card = applied.card = machine.cards().held();  // the game may have given the player a new card
-      apply_settings();
+      const bool run_housekeeping =
+          pacing.should_run_housekeeping(last_had_frame, had_events, force_housekeeping, loop_now);
+      force_housekeeping = false;
+      if (run_housekeeping) {
+        if (use_menu && menu.is_open()) model.link = machine.network().link_status();
+        settings.card = applied.card = machine.cards().held();  // the game may have given the player a new card
+        apply_settings();
+      } else if (settings != applied) {
+        apply_settings();
+      }
       match_display();
       if (!settings.rich_presence || !game.status || !(window || log_discord)) {
         rich_presence.reset();
-      } else if (const auto now = std::chrono::steady_clock::now(); now >= next_status) {
-        next_status = now + std::chrono::seconds(1);
+      } else if (loop_now >= next_status) {
+        next_status = loop_now + std::chrono::seconds(1);
         if (!rich_presence) rich_presence = std::make_unique<RichPresence>(game.title, log_discord);
         GameStatus status;
         game.status(machine.base(), &status);
         rich_presence->update(status);
       }
       model.discord = rich_presence && rich_presence->connected();
-      model.online = online_client.get();
-      if (game.set_ghosts) model.ghost_dir = ghost_dir, model.ghost_engine = game.ghost_engine;
 #ifdef OPENGP_VIDEO
       // Signing in: Discord's page, in the player's browser.
       if (online_client) {
@@ -1224,15 +1285,15 @@ int run(const Game& game, int argc, char** argv) {
       // A linked game that loses its link (another cabinet stopped) stops
       // with a link error until the cabinet is restarted, as an attendant
       // would: OpenGP restarts it.
-      if (const auto now = std::chrono::steady_clock::now(); linked && game.link_error && now >= next_link_check) {
-        next_link_check = now + std::chrono::milliseconds(500);
+      if (linked && game.link_error && loop_now >= next_link_check) {
+        next_link_check = loop_now + std::chrono::milliseconds(500);
         if (!game.link_error(machine.base())) {
           link_lost.reset();
         } else if (!link_lost) {
-          link_lost = now;
-          menu.notify("The link to the other cabinets was lost: restarting", NoticeKind::Problem);
+          link_lost = loop_now;
+          notify_menu("The link to the other cabinets was lost: restarting", NoticeKind::Problem);
           std::fprintf(stderr, "[opengp] the link to the other cabinets was lost: restarting\n");
-        } else if (now - *link_lost >= std::chrono::seconds(4)) {
+        } else if (loop_now - *link_lost >= std::chrono::seconds(4)) {
           save();
           os::Reboot fresh;
           fresh.restart = false;
@@ -1248,15 +1309,31 @@ int run(const Game& game, int argc, char** argv) {
         }
       }
 
+      bool link_discovering = false;
+      if (use_menu && menu.is_open() && model.link.on && model.link.cabinet != 0) {
+        for (int n = 1; n <= 4; ++n)
+          if (model.link.found[n] && !model.link.connected[n]) link_discovering = true;
+      }
+      const MainLoopPacing::State pace_state{
+          window != nullptr,
+          paused,
+          use_menu && menu.visible(),
+          use_input && host_input.capturing(),
+          model.overlay,
+          link_discovering,
+          had_events,
+      };
       const auto wait_start = std::chrono::steady_clock::now();
+      const int pop_timeout = pacing.pop_timeout_ms(pace_state, wait_start, last_present);
       os::g_main_activity.set("waiting for the game's next frame");
-      auto frame = queue.pop(8);
+      auto frame = queue.pop(pop_timeout);
       g_wait_ns.fetch_add(elapsed_ns(wait_start));
+      last_had_frame = frame != nullptr;
       if (!frame) {
         // The game has shown nothing new for a while (paused, loading, or
-        // stuck): keep the menu alive.
-        const auto redraw_after = std::chrono::milliseconds(paused ? 16 : 100);
-        if (use_menu && menu.visible() && std::chrono::steady_clock::now() - last_present > redraw_after) {
+        // stuck): keep the menu alive, backing off to 4 Hz once idle while paused.
+        const auto now = std::chrono::steady_clock::now();
+        if (pacing.should_redraw(pace_state, now, last_present)) {
           menu.update(model);
           renderer.redraw();
           last_present = std::chrono::steady_clock::now();
@@ -1269,8 +1346,12 @@ int run(const Game& game, int argc, char** argv) {
                                         (o.screenshot_every && number % o.screenshot_every == 0));
       if (use_menu && frame->xfb) {
         const u32 scale = renderer.scale();
-        model.video_info = std::string(renderer.driver()) + ", " + std::to_string(frame->efb_width * scale) + "x" +
-                           std::to_string(gx::kEfbHeight * scale) + " (" + std::to_string(scale) + "x)";
+        if (frame->efb_width != video_info_width || scale != video_info_scale) {
+          video_info_width = frame->efb_width;
+          video_info_scale = scale;
+          model.video_info = std::string(renderer.driver()) + ", " + std::to_string(frame->efb_width * scale) + "x" +
+                             std::to_string(gx::kEfbHeight * scale) + " (" + std::to_string(scale) + "x)";
+        }
         menu.update(model);
       }
       video::Image shot;
@@ -1302,6 +1383,7 @@ int run(const Game& game, int argc, char** argv) {
           if (game.status) game.status(machine.base(), &performance_status);
           profiler.sample_system_cpu();
         }
+        const bool profile_ui = use_menu && (model.overlay || menu.is_open());
         Profiler::FrameInfo info;
         info.finished_ns = frame->finished_ns;
         info.present_ns = static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -1320,12 +1402,12 @@ int run(const Game& game, int argc, char** argv) {
         }
         info.textures = renderer.live_textures();
         info.pipelines = renderer.live_pipelines();
-        info.texture_bytes = renderer.live_texture_bytes();
+        info.texture_bytes = profile_ui ? renderer.live_texture_bytes() : 0;
         info.scene = performance_status.activity;
         if (!performance_status.mode.empty()) info.scene += " · " + performance_status.mode;
         info.course = performance_status.course;
         profiler.on_frame(info);
-        model.profile = profiler.live();
+        if (profile_ui) model.profile = profiler.live();
       }
       queue.give_back(std::move(frame));
       if (shoot && shot.width) {
@@ -1334,7 +1416,7 @@ int run(const Game& game, int argc, char** argv) {
         const fs::path path = shot_dir / ("frame_" + std::to_string(number) + ".png");
         if (video::write_png(os::utf8(path), shot)) {
           std::fprintf(stderr, "[opengp] screenshot: %s\n", os::utf8(path).c_str());
-          if (shot_requested && use_menu) menu.notify("Screenshot saved: " + os::utf8(path.filename()));
+          if (shot_requested && use_menu) notify_menu("Screenshot saved: " + os::utf8(path.filename()));
         } else if (shot_requested) {
           os::notify_player("The screenshot could not be saved to " + os::utf8(shot_dir));
         }
