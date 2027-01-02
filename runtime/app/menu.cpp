@@ -19,6 +19,7 @@
 
 #include "app/menu_theme.h"
 #include "app/menu_widgets.h"
+#include "app/version.h"
 #include "os/utf8.h"
 
 namespace app {
@@ -391,6 +392,10 @@ void Menu::draw_card(MenuModel& m) {
   if (ImGui::Begin("##card", nullptr, kScreenFlags | ImGuiWindowFlags_AlwaysAutoResize)) {
     window_panel(theme::alpha(theme::kAsphaltDeep, 0.94f), px(16));
     w::text(m.title, 22, theme::kChalk, theme::Weight::Bold);
+    if (is_beta(OPENGP_VERSION)) {
+      w::text(version_name(OPENGP_VERSION).c_str(), theme::kBody, theme::kMarquee, theme::Weight::Bold);
+      w::text_wrapped("A test build: some things may not work.", theme::kSmall);
+    }
     w::text(m.linked ? "Running: a linked game can't pause" : paused_ ? "Paused" : "Running", theme::kBody, theme::kDim);
     w::gap(10);
     if (w::big_button("Resume", w::Kind::Primary)) set_open(false);
@@ -479,7 +484,8 @@ void Menu::draw_settings(MenuModel& m) {
     {
       ImGui::Indent(px(10));
       const char* note = "Settings are shared by both games.";
-      const char* version = "OpenGP " OPENGP_VERSION;
+      const std::string version_line = version_name(OPENGP_VERSION);
+      const char* version = version_line.c_str();
       float note_h;
       {
         theme::push_font(theme::Weight::Regular, theme::kSmall);
@@ -500,7 +506,7 @@ void Menu::draw_settings(MenuModel& m) {
       w::key_hint(pad ? "RB" : "PgDn", "Page");
       w::gap(4);
       w::text_wrapped(note, theme::kSmall, theme::kDim);
-      w::text(version, theme::kSmall, theme::kFaint);
+      w::text(version, theme::kSmall, is_beta(OPENGP_VERSION) ? theme::kMarquee : theme::kFaint);
       ImGui::Unindent(px(10));
     }
     ImGui::EndChild();
@@ -694,6 +700,7 @@ void Menu::page_video(MenuModel& m) {
 
   w::row_toggle({"VSync", "Lock the frame rate to your monitor. Stops screen tearing, but may add input delay."}, &s.vsync);
   w::row_toggle({"Frame pacing (experimental)", "Syncs frame times to those of the original cabinet: smoother with FreeSync or G-Sync, but introduces a slight delay."}, &s.even_pacing);
+  w::row_toggle({"Slow PC mode (experimental)", "Keeps the game at full speed on a slow PC by drawing fewer frames. Off while linked to other cabinets."}, &s.slow_pc_mode);
   w::row_text({"Renderer", ""}, m.video_info.c_str());
 
   // Only Windows builds have a choice (Vulkan and Direct3D 12).
