@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-#include <cstdio>
+#include <bit>
 #include <string>
 
 #include "gekko/isa.h"
@@ -9,19 +9,103 @@ namespace gekko {
 
 namespace {
 
-std::string hex(s64 v) {
-  char buf[32];
-  if (v < 0)
-    std::snprintf(buf, sizeof(buf), "-0x%llx", static_cast<unsigned long long>(-v));
-  else
-    std::snprintf(buf, sizeof(buf), "0x%llx", static_cast<unsigned long long>(v));
-  return buf;
+constexpr char kHexLo[] = "0123456789abcdef";
+constexpr char kHexUp[] = "0123456789ABCDEF";
+
+inline s64 fast_field_get(const FieldDesc& f, u32 raw) {
+  if (f.kind == FieldKind::Spr) return fields::spr::get(raw);
+  if (f.kind == FieldKind::BranchTarget)
+    return f.width == 24 ? fields::li::get(raw) : fields::bd::get(raw);
+  const u32 bits = (raw >> f.shift) & ((1u << f.width) - 1);
+  return f.is_signed ? fields::sign_extend(bits, f.width) : static_cast<s64>(bits);
 }
 
-std::string addr(u32 a) {
-  char buf[16];
-  std::snprintf(buf, sizeof(buf), "0x%08X", a);
-  return buf;
+inline char* put_str(char* p, const char* s) {
+  while (*s) *p++ = *s++;
+  return p;
+}
+
+struct DecEntry {
+  char c[2];
+  u8 len;
+};
+
+constexpr DecEntry kDec32[32] = {
+    {{'0', 0}, 1},   {{'1', 0}, 1},   {{'2', 0}, 1},   {{'3', 0}, 1},   {{'4', 0}, 1},
+    {{'5', 0}, 1},   {{'6', 0}, 1},   {{'7', 0}, 1},   {{'8', 0}, 1},   {{'9', 0}, 1},
+    {{'1', '0'}, 2}, {{'1', '1'}, 2}, {{'1', '2'}, 2}, {{'1', '3'}, 2}, {{'1', '4'}, 2},
+    {{'1', '5'}, 2}, {{'1', '6'}, 2}, {{'1', '7'}, 2}, {{'1', '8'}, 2}, {{'1', '9'}, 2},
+    {{'2', '0'}, 2}, {{'2', '1'}, 2}, {{'2', '2'}, 2}, {{'2', '3'}, 2}, {{'2', '4'}, 2},
+    {{'2', '5'}, 2}, {{'2', '6'}, 2}, {{'2', '7'}, 2}, {{'2', '8'}, 2}, {{'2', '9'}, 2},
+    {{'3', '0'}, 2}, {{'3', '1'}, 2},
+};
+
+inline char* put_reg_num(char* p, u32 v) {
+  const DecEntry& e = kDec32[v & 31u];
+  p[0] = e.c[0];
+  p[1] = e.c[1];
+  return p + e.len;
+}
+
+inline char* put_u32_dec(char* p, u32 v) {
+  if (v < 32u) return put_reg_num(p, v);
+  char tmp[10];
+  int n = 0;
+  do {
+    tmp[n++] = static_cast<char>('0' + (v % 10u));
+    v /= 10u;
+  } while (v != 0);
+  while (n > 0) *p++ = tmp[--n];
+  return p;
+}
+
+inline char* put_s64_dec(char* p, s64 v) {
+  if (static_cast<u64>(v) < 32ull) return put_reg_num(p, static_cast<u32>(v));
+  u64 u;
+  if (v < 0) {
+    *p++ = '-';
+    u = 0ull - static_cast<u64>(v);
+  } else {
+    u = static_cast<u64>(v);
+  }
+  if (u <= 0xFFFFFFFFull) return put_u32_dec(p, static_cast<u32>(u));
+  char tmp[20];
+  int n = 0;
+  do {
+    tmp[n++] = static_cast<char>('0' + (u % 10ull));
+    u /= 10ull;
+  } while (u != 0);
+  while (n > 0) *p++ = tmp[--n];
+  return p;
+}
+
+inline char* put_hex(char* p, s64 v) {
+  u64 u;
+  if (v < 0) {
+    *p++ = '-';
+    u = 0ull - static_cast<u64>(v);
+  } else {
+    u = static_cast<u64>(v);
+  }
+  *p++ = '0';
+  *p++ = 'x';
+  const int digits = (67 - std::countl_zero(u | 1ull)) >> 2;
+  for (int s = (digits - 1) * 4; s >= 0; s -= 4) *p++ = kHexLo[(u >> s) & 15u];
+  return p;
+}
+
+inline char* put_addr(char* p, u32 a) {
+  *p++ = '0';
+  *p++ = 'x';
+  *p++ = kHexUp[(a >> 28) & 15u];
+  *p++ = kHexUp[(a >> 24) & 15u];
+  *p++ = kHexUp[(a >> 20) & 15u];
+  *p++ = kHexUp[(a >> 16) & 15u];
+  *p++ = kHexUp[(a >> 12) & 15u];
+  *p++ = kHexUp[(a >> 8) & 15u];
+  *p++ = kHexUp[(a >> 4) & 15u];
+  *p++ = kHexUp[a & 15u];
+  return p;
 }
 
 const char* spr_name(u32 spr) {
@@ -64,195 +148,301 @@ const char* spr_name(u32 spr) {
   }
 }
 
-std::string operand(const FieldDesc& f, s64 v, u32 pc, bool absolute) {
+inline char* put_operand(char* p, const FieldDesc& f, s64 v, u32 pc, bool absolute) {
   switch (f.kind) {
-    case FieldKind::Gpr: return "r" + std::to_string(v);
-    case FieldKind::Fpr: return "f" + std::to_string(v);
-    case FieldKind::Crf: return "cr" + std::to_string(v);
-    case FieldKind::Crb: return std::to_string(v);
-    case FieldKind::Dec: return std::to_string(v);
+    case FieldKind::Gpr:
+      *p++ = 'r';
+      return put_u32_dec(p, static_cast<u32>(v));
+    case FieldKind::Fpr:
+      *p++ = 'f';
+      return put_u32_dec(p, static_cast<u32>(v));
+    case FieldKind::Crf:
+      *p++ = 'c';
+      *p++ = 'r';
+      return put_u32_dec(p, static_cast<u32>(v));
+    case FieldKind::Crb:
+    case FieldKind::Dec:
+      return put_s64_dec(p, v);
     case FieldKind::Hex:
     case FieldKind::UImm:
     case FieldKind::SImm:
-    case FieldKind::Disp: return hex(v);
+    case FieldKind::Disp:
+      return put_hex(p, v);
     case FieldKind::Spr: {
       const char* n = spr_name(static_cast<u32>(v));
-      return n ? n : std::to_string(v);
+      return n ? put_str(p, n) : put_s64_dec(p, v);
     }
     case FieldKind::BranchTarget:
-      return addr(absolute ? static_cast<u32>(v) : pc + static_cast<u32>(v));
-    case FieldKind::Flag: return {};
+      return put_addr(p, absolute ? static_cast<u32>(v) : pc + static_cast<u32>(v));
+    case FieldKind::Flag:
+      return p;
   }
-  return {};
+  return p;
 }
 
-const char* cond_name(u32 bit) {
-  static const char* const kNames[] = {"lt", "gt", "eq", "so"};
+inline const char* cond_name(u32 bit) {
+  static constexpr const char* kNames[] = {"lt", "gt", "eq", "so"};
   return kNames[bit & 3];
 }
 
 // Simplified mnemonics for conditional branches: "beq cr1, target", "bdnz target", ...
-bool simplify_bc(u32 raw, u32 pc, const OpInfo& info, std::string& out) {
+inline char* simplify_bc(u32 raw, u32 pc, const OpInfo& info, char* p) {
   const u32 bo = fields::bo::get(raw);
   const u32 bi = fields::bi::get(raw);
   const u32 lk = fields::lk::get(raw);
-  std::string suffix;
-  std::string target;
-  if (info.op == Op::bc) {
-    const u32 aa = fields::aa::get(raw);
-    const s32 bd = fields::bd::get(raw);
-    target = addr(aa ? static_cast<u32>(bd) : pc + static_cast<u32>(bd));
-    if (lk) suffix += "l";
-    if (aa) suffix += "a";
-  } else {
-    suffix = info.op == Op::bclr ? "lr" : "ctr";
-    if (lk) suffix += "l";
-  }
   // Ignore the branch-prediction hint bit (bo & 1).
   const u32 bo_nohint = bo & ~1u;
-  std::string cr = (bi >> 2) ? "cr" + std::to_string(bi >> 2) : "";
-  auto join = [&](const std::string& mn, const std::string& a, const std::string& b) {
-    out = mn;
-    std::string ops = a;
-    if (!b.empty()) ops += (ops.empty() ? "" : ", ") + b;
-    if (!ops.empty()) out += " " + ops;
-  };
+
+  bool use_cr = false;
   switch (bo_nohint) {
-    case 20: join("b" + suffix, "", target); return true;
-    case 12: join(std::string("b") + cond_name(bi) + suffix, cr, target); return true;
+    case 20:
+      *p++ = 'b';
+      break;
+    case 12:
+      *p++ = 'b';
+      p = put_str(p, cond_name(bi));
+      use_cr = true;
+      break;
     case 4: {
-      static const char* const kNeg[] = {"ge", "le", "ne", "ns"};
-      join(std::string("b") + kNeg[bi & 3] + suffix, cr, target);
-      return true;
+      static constexpr const char* kNeg[] = {"ge", "le", "ne", "ns"};
+      *p++ = 'b';
+      p = put_str(p, kNeg[bi & 3]);
+      use_cr = true;
+      break;
     }
-    case 16: join("bdnz" + suffix, "", target); return true;
-    case 18: join("bdz" + suffix, "", target); return true;
-    default: return false;
+    case 16:
+      p = put_str(p, "bdnz");
+      break;
+    case 18:
+      p = put_str(p, "bdz");
+      break;
+    default:
+      return nullptr;
   }
+
+  const bool is_bc = info.op == Op::bc;
+  u32 target = 0;
+  if (is_bc) {
+    const u32 aa = fields::aa::get(raw);
+    const s32 bd = fields::bd::get(raw);
+    target = aa ? static_cast<u32>(bd) : pc + static_cast<u32>(bd);
+    if (lk) *p++ = 'l';
+    if (aa) *p++ = 'a';
+  } else {
+    p = put_str(p, info.op == Op::bclr ? "lr" : "ctr");
+    if (lk) *p++ = 'l';
+  }
+
+  const u32 crf = bi >> 2;
+  const bool emit_cr = use_cr && crf != 0;
+  if (emit_cr || is_bc) *p++ = ' ';
+  if (emit_cr) {
+    *p++ = 'c';
+    *p++ = 'r';
+    *p++ = static_cast<char>('0' + crf);
+    if (is_bc) {
+      *p++ = ',';
+      *p++ = ' ';
+    }
+  }
+  if (is_bc) p = put_addr(p, target);
+  return p;
 }
 
-bool simplify(u32 raw, u32 pc, const OpInfo& info, std::string& out) {
+inline char* simplify(u32 raw, u32 pc, const OpInfo& info, char* p) {
   using namespace fields;
   const u32 d = rD::get(raw), a = rA::get(raw), b = rB::get(raw);
   switch (info.op) {
     case Op::addi:
-      if (a == 0) { out = "li r" + std::to_string(d) + ", " + hex(simm::get(raw)); return true; }
-      return false;
+      if (a == 0) {
+        p = put_str(p, "li r");
+        p = put_u32_dec(p, d);
+        *p++ = ',';
+        *p++ = ' ';
+        return put_hex(p, simm::get(raw));
+      }
+      return nullptr;
     case Op::addis:
-      if (a == 0) { out = "lis r" + std::to_string(d) + ", " + hex(uimm::get(raw)); return true; }
-      return false;
+      if (a == 0) {
+        p = put_str(p, "lis r");
+        p = put_u32_dec(p, d);
+        *p++ = ',';
+        *p++ = ' ';
+        return put_hex(p, uimm::get(raw));
+      }
+      return nullptr;
     case Op::or_:
       if (d == b && !rc::get(raw)) {
-        out = "mr r" + std::to_string(a) + ", r" + std::to_string(d);
-        return true;
+        p = put_str(p, "mr r");
+        p = put_u32_dec(p, a);
+        p = put_str(p, ", r");
+        return put_u32_dec(p, d);
       }
-      return false;
+      return nullptr;
     case Op::ori:
-      if (raw == 0x60000000) { out = "nop"; return true; }
-      return false;
+      if (raw == 0x60000000) return put_str(p, "nop");
+      return nullptr;
     case Op::nor:
       if (d == b) {
-        out = std::string(rc::get(raw) ? "not. r" : "not r") + std::to_string(a) + ", r" +
-              std::to_string(d);
-        return true;
+        p = put_str(p, rc::get(raw) ? "not. r" : "not r");
+        p = put_u32_dec(p, a);
+        p = put_str(p, ", r");
+        return put_u32_dec(p, d);
       }
-      return false;
+      return nullptr;
     case Op::mfspr:
     case Op::mtspr: {
       const u32 s = spr::get(raw);
       const char* n = s == 8 ? "lr" : s == 9 ? "ctr" : s == 1 ? "xer" : nullptr;
-      if (!n) return false;
-      out = std::string(info.op == Op::mfspr ? "mf" : "mt") + n + " r" + std::to_string(d);
-      return true;
+      if (!n) return nullptr;
+      p = put_str(p, info.op == Op::mfspr ? "mf" : "mt");
+      p = put_str(p, n);
+      *p++ = ' ';
+      *p++ = 'r';
+      return put_u32_dec(p, d);
     }
     case Op::cmpi:
     case Op::cmpli:
     case Op::cmp:
     case Op::cmpl: {
       const u32 crf = crfD::get(raw);
-      std::string mn = info.op == Op::cmpi ? "cmpwi" : info.op == Op::cmpli ? "cmplwi"
-                     : info.op == Op::cmp  ? "cmpw"  : "cmplw";
-      out = mn + " ";
-      if (crf) out += "cr" + std::to_string(crf) + ", ";
-      out += "r" + std::to_string(a) + ", ";
-      if (info.op == Op::cmpi) out += hex(simm::get(raw));
-      else if (info.op == Op::cmpli) out += hex(uimm::get(raw));
-      else out += "r" + std::to_string(b);
-      return true;
+      const char* mn = info.op == Op::cmpi ? "cmpwi " : info.op == Op::cmpli ? "cmplwi "
+                     : info.op == Op::cmp  ? "cmpw "  : "cmplw ";
+      p = put_str(p, mn);
+      if (crf) {
+        *p++ = 'c';
+        *p++ = 'r';
+        *p++ = static_cast<char>('0' + crf);
+        *p++ = ',';
+        *p++ = ' ';
+      }
+      *p++ = 'r';
+      p = put_u32_dec(p, a);
+      *p++ = ',';
+      *p++ = ' ';
+      if (info.op == Op::cmpi) return put_hex(p, simm::get(raw));
+      if (info.op == Op::cmpli) return put_hex(p, uimm::get(raw));
+      *p++ = 'r';
+      return put_u32_dec(p, b);
     }
     case Op::rlwinm: {
       const u32 sh = fields::sh::get(raw), mb = fields::mb::get(raw), me = fields::me::get(raw);
-      const std::string dot = rc::get(raw) ? "." : "";
-      const std::string regs = " r" + std::to_string(a) + ", r" + std::to_string(d) + ", ";
-      if (mb == 0 && me == 31 - sh) { out = "slwi" + dot + regs + std::to_string(sh); return true; }
-      if (me == 31 && sh != 0 && mb == 32 - sh) {
-        out = "srwi" + dot + regs + std::to_string(mb);
-        return true;
+      const char* mn = nullptr;
+      u32 imm = 0;
+      if (mb == 0 && me == 31 - sh) {
+        mn = "slwi";
+        imm = sh;
+      } else if (me == 31 && sh != 0 && mb == 32 - sh) {
+        mn = "srwi";
+        imm = mb;
+      } else if (sh == 0 && me == 31) {
+        mn = "clrlwi";
+        imm = mb;
+      } else {
+        return nullptr;
       }
-      if (sh == 0 && me == 31) { out = "clrlwi" + dot + regs + std::to_string(mb); return true; }
-      return false;
+      p = put_str(p, mn);
+      if (rc::get(raw)) *p++ = '.';
+      *p++ = ' ';
+      *p++ = 'r';
+      p = put_u32_dec(p, a);
+      p = put_str(p, ", r");
+      p = put_u32_dec(p, d);
+      *p++ = ',';
+      *p++ = ' ';
+      return put_u32_dec(p, imm);
     }
     case Op::bc:
     case Op::bclr:
     case Op::bcctr:
-      return simplify_bc(raw, pc, info, out);
+      return simplify_bc(raw, pc, info, p);
     default:
-      return false;
+      return nullptr;
   }
 }
 
-}  // namespace
-
-std::string disasm(u32 raw, u32 pc) {
+inline char* disasm_buf(u32 raw, u32 pc, char* buf) {
+  char* p = buf;
   const Op op = decode(raw);
   if (op == Op::Invalid) {
-    char buf[32];
-    std::snprintf(buf, sizeof(buf), ".long 0x%08X", raw);
-    return buf;
+    p = put_str(p, ".long ");
+    return put_addr(p, raw);
   }
   const OpInfo& info = op_info(op);
 
-  std::string out;
-  if (simplify(raw, pc, info, out)) return out;
+  if (char* end = simplify(raw, pc, info, p)) return end;
 
   const auto flds = sig_fields(info.sig);
 
-  // Mnemonic with suffixes from flag fields.
-  std::string mn = info.mnemonic;
+  // Mnemonic with suffixes from flag fields (always trailing in every signature).
+  p = put_str(p, info.mnemonic);
   bool absolute = false;
-  for (const FieldDesc& f : flds) {
-    if (f.kind != FieldKind::Flag || field_get(f, raw) == 0) continue;
-    const std::string n = f.name;
-    if (n == "oe") mn += "o";
-  }
-  for (const FieldDesc& f : flds) {
-    if (f.kind != FieldKind::Flag || field_get(f, raw) == 0) continue;
-    const std::string n = f.name;
-    if (n == "rc") mn += ".";
-    else if (n == "lk") mn += "l";
-    else if (n == "aa") { mn += "a"; absolute = true; }
+  if (!flds.empty() && flds.back().kind == FieldKind::Flag) {
+    for (const FieldDesc& f : flds) {
+      if (f.kind != FieldKind::Flag || fast_field_get(f, raw) == 0) continue;
+      if (f.name[0] == 'o' && f.name[1] == 'e' && f.name[2] == '\0') *p++ = 'o';
+    }
+    for (const FieldDesc& f : flds) {
+      if (f.kind != FieldKind::Flag || fast_field_get(f, raw) == 0) continue;
+      const char c0 = f.name[0], c1 = f.name[1];
+      if (c0 == 'r' && c1 == 'c' && f.name[2] == '\0') *p++ = '.';
+      else if (c0 == 'l' && c1 == 'k' && f.name[2] == '\0') *p++ = 'l';
+      else if (c0 == 'a' && c1 == 'a' && f.name[2] == '\0') {
+        *p++ = 'a';
+        absolute = true;
+      }
+    }
   }
 
   // Memory forms: rD, d(rA)[, W, I]
   const bool dform = info.sig == Sig::D_LOAD || info.sig == Sig::D_STORE ||
                      info.sig == Sig::D_FLOAD || info.sig == Sig::D_FSTORE ||
                      info.sig == Sig::PSQ_D;
-  std::string ops;
-  auto add = [&](const std::string& s) {
-    if (s.empty()) return;
-    if (!ops.empty()) ops += ", ";
-    ops += s;
-  };
   if (dform) {
-    add(operand(flds[0], field_get(flds[0], raw), pc, false));
-    add(operand(flds[2], field_get(flds[2], raw), pc, false) + "(r" +
-        std::to_string(field_get(flds[1], raw)) + ")");
-    for (std::size_t i = 3; i < flds.size(); ++i)
-      add(operand(flds[i], field_get(flds[i], raw), pc, false));
+    *p++ = ' ';
+    p = put_operand(p, flds[0], fast_field_get(flds[0], raw), pc, false);
+    *p++ = ',';
+    *p++ = ' ';
+    p = put_operand(p, flds[2], fast_field_get(flds[2], raw), pc, false);
+    *p++ = '(';
+    *p++ = 'r';
+    p = put_u32_dec(p, static_cast<u32>(fast_field_get(flds[1], raw)));
+    *p++ = ')';
+    for (std::size_t i = 3; i < flds.size(); ++i) {
+      if (flds[i].kind == FieldKind::Flag) continue;
+      *p++ = ',';
+      *p++ = ' ';
+      p = put_operand(p, flds[i], fast_field_get(flds[i], raw), pc, false);
+    }
   } else {
-    for (const FieldDesc& f : flds) add(operand(f, field_get(f, raw), pc, absolute));
+    bool first = true;
+    for (const FieldDesc& f : flds) {
+      if (f.kind == FieldKind::Flag) continue;
+      if (first) {
+        *p++ = ' ';
+        first = false;
+      } else {
+        *p++ = ',';
+        *p++ = ' ';
+      }
+      p = put_operand(p, f, fast_field_get(f, raw), pc, absolute);
+    }
   }
-  return ops.empty() ? mn : mn + " " + ops;
+  return p;
+}
+
+}  // namespace
+
+void disasm_to(u32 raw, u32 pc, std::string& out) {
+  char buf[128];
+  const char* end = disasm_buf(raw, pc, buf);
+  out.append(buf, static_cast<std::size_t>(end - buf));
+}
+
+std::string disasm(u32 raw, u32 pc) {
+  char buf[128];
+  const char* end = disasm_buf(raw, pc, buf);
+  return std::string(buf, static_cast<std::size_t>(end - buf));
 }
 
 }  // namespace gekko
