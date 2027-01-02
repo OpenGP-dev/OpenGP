@@ -8,6 +8,16 @@
 #include "ppc/ops.h"
 #include "ppc/trace.h"  // PPC_TRACE_ENTER (a no-op unless PPC_TRACE_CALLS is defined)
 
+// Keep recompiled guest functions internal to the linked executable on Mach-O
+// and ELF: weak-vs-strong overriding across translation units still resolves
+// at static link time, while avoiding thousands of dynamic symbol exports,
+// dyld weak-symbol coalescing at launch, and PLT/__stubs indirect calls.
+#if !defined(_WIN32) && (defined(__GNUC__) || defined(__clang__))
+#define PPC_HIDDEN __attribute__((visibility("hidden")))
+#else
+#define PPC_HIDDEN
+#endif
+
 // Every guest function is emitted twice: the recompiled body as
 // __imp__<name>, and a weak <name> that forwards to it. Defining a strong
 // <name> elsewhere (runtime HLE or a game patch) replaces the function; the
@@ -17,10 +27,10 @@
 // the host-side register context, which lets the compiler keep registers in
 // host registers across guest loads and stores.
 #define PPC_FUNC(name) \
-  void name([[maybe_unused]] ::ppc::Context& __restrict ctx, [[maybe_unused]] ::ppc::u8* base)
+  PPC_HIDDEN void name([[maybe_unused]] ::ppc::Context& __restrict ctx, [[maybe_unused]] ::ppc::u8* base)
 #define PPC_FUNC_IMPL(name) PPC_FUNC(name)
 #define PPC_WEAK_FUNC(name) __attribute__((weak, noinline)) PPC_FUNC(name)
 #define PPC_EXTERN_FUNC(name) extern PPC_FUNC(name)
 
 // Mid-function hook (see recomp.toml [[hook]]).
-#define PPC_HOOK(name) void name([[maybe_unused]] ::ppc::Context& ctx, [[maybe_unused]] ::ppc::u8* base)
+#define PPC_HOOK(name) PPC_HIDDEN void name([[maybe_unused]] ::ppc::Context& ctx, [[maybe_unused]] ::ppc::u8* base)

@@ -112,17 +112,17 @@ inline void finish_xo(Context& c, u32 rd, const AddResult& r, u32 oe, u32 rc, bo
   if (rc) update_cr0(c, r.value);
 }
 
-inline double d0(const Context& c, u32 r) { return c.fpr[r].d0(); }
-inline double d1(const Context& c, u32 r) { return c.fpr[r].d1(); }
+PPC_ALWAYS_INLINE double d0(const Context& c, u32 r) { return c.fpr[r].d0(); }
+PPC_ALWAYS_INLINE double d1(const Context& c, u32 r) { return c.fpr[r].d1(); }
 
 // Stores a single-precision result into both lanes (Gekko behaviour).
-inline void fill_single(Context& c, u32 rd, float v) { c.fpr[rd].fill(static_cast<double>(v)); }
+PPC_ALWAYS_INLINE void fill_single(Context& c, u32 rd, float v) { c.fpr[rd].fill(static_cast<double>(v)); }
 
-inline void set_ps(Context& c, u32 rd, float a, float b) {
+PPC_ALWAYS_INLINE void set_ps(Context& c, u32 rd, float a, float b) {
   c.fpr[rd].set_both(static_cast<double>(a), static_cast<double>(b));
 }
 
-inline void fp_compare(Context& c, u32 crfd, double a, double b) {
+PPC_ALWAYS_INLINE void fp_compare(Context& c, u32 crfd, double a, double b) {
   u32 cc;
   if (std::isnan(a) || std::isnan(b)) cc = 1;  // unordered
   else if (a < b) cc = 8;
@@ -152,17 +152,17 @@ inline T scale_and_clamp(double ps, u32 scale) {
 }
 
 template <Mem K>
-inline void quantized_load(Context& c, u8* base, u32 ea, u32 frd, u32 w, u32 i) {
-  const u32 gqr = c.spr[spr::GQR0 + i];
+PPC_COLD inline PairedSingle quantized_load_slow(u8* base, u32 ea, u32 w, u32 gqr) {
   const u32 type = (gqr >> 16) & 7;
   const u32 scale = (gqr >> 24) & 0x3F;
   double ps0 = 0.0, ps1 = 1.0;
   auto deq = [&](float v) { return static_cast<double>(v * fp::dequantize_table[scale]); };
   switch (type) {
-    case QUANT_FLOAT:
-      ps0 = std::bit_cast<double>(fp::convert_to_double(read<K, u32>(base, ea)));
-      if (!w) ps1 = std::bit_cast<double>(fp::convert_to_double(read<K, u32>(base, ea + 4)));
-      break;
+    case QUANT_FLOAT: {
+      const u64 b0 = fp::convert_to_double(read<K, u32>(base, ea));
+      const u64 b1 = w ? 0x3FF0000000000000ULL : fp::convert_to_double(read<K, u32>(base, ea + 4u));
+      return {b0, b1};
+    }
     case QUANT_U8:
       ps0 = deq(static_cast<float>(read<K, u8>(base, ea)));
       if (!w) ps1 = deq(static_cast<float>(read<K, u8>(base, ea + 1)));
@@ -184,19 +184,56 @@ inline void quantized_load(Context& c, u8* base, u32 ea, u32 frd, u32 w, u32 i) 
       ps1 = 0.0;
       break;
   }
-  c.fpr[frd].set_both(ps0, ps1);
+  return {std::bit_cast<u64>(ps0), std::bit_cast<u64>(ps1)};
+}
+
+// Pure variant for Mem::Ram so the compiler knows the cold path never modifies
+// guest Context or memory.
+PPC_COLD PPC_PURE inline PairedSingle quantized_load_slow_ram(const u8* base, u32 ea, u32 w, u32 gqr) noexcept {
+  return quantized_load_slow<Mem::Ram>(const_cast<u8*>(base), ea, w, gqr);
 }
 
 template <Mem K>
-inline void quantized_store(Context& c, u8* base, u32 ea, u32 frs, u32 w, u32 i) {
+PPC_ALWAYS_INLINE void quantized_load(Context& c, u8* base, u32 ea, u32 frd, u32 w, u32 i) {
   const u32 gqr = c.spr[spr::GQR0 + i];
+  if constexpr (K == Mem::Checked) {
+    // Fast path for float32 (GQR load type == 0) in RAM: neither ea nor ea+4
+    // can lie in I/O (0xCC00xxxx) or EFB (0xC8xxxxxx) when top byte is outside
+    // 0xC7..0xCC. All non-float GQRs and near-I/O addresses fall back to a
+    // single cold helper, keeping each call site compact.
+    if ((gqr & 0x00070000u) == 0 && ((ea >> 24) - 0xC7u) > 5u) [[likely]] {
+      const u64 ps0 = fp::convert_to_double(load_be<u32>(base + ea));
+      const u64 ps1 = w ? 0x3FF0000000000000ULL : fp::convert_to_double(load_be<u32>(base + (ea + 4u)));
+      c.fpr[frd].ps0 = ps0;
+      c.fpr[frd].ps1 = ps1;
+      return;
+    }
+    c.fpr[frd] = quantized_load_slow<K>(base, ea, w, gqr);
+  } else {
+    if ((gqr & 0x00070000u) == 0) [[likely]] {
+      const u64 ps0 = fp::convert_to_double(read<K, u32>(base, ea));
+      const u64 ps1 = w ? 0x3FF0000000000000ULL : fp::convert_to_double(read<K, u32>(base, ea + 4u));
+      c.fpr[frd].ps0 = ps0;
+      c.fpr[frd].ps1 = ps1;
+      return;
+    }
+    if constexpr (K == Mem::Ram) {
+      c.fpr[frd] = quantized_load_slow_ram(base, ea, w, gqr);
+    } else {
+      c.fpr[frd] = quantized_load_slow<K>(base, ea, w, gqr);
+    }
+  }
+}
+
+template <Mem K>
+PPC_COLD inline void quantized_store_slow(u8* base, u32 ea, PairedSingle val, u32 w, u32 gqr) {
   const u32 type = gqr & 7;
   const u32 scale = (gqr >> 8) & 0x3F;
-  const double ps0 = c.fpr[frs].d0(), ps1 = c.fpr[frs].d1();
+  const double ps0 = val.d0(), ps1 = val.d1();
   switch (type) {
     case QUANT_FLOAT:
-      write<K, u32>(base, ea, fp::convert_to_single_ftz(c.fpr[frs].ps0));
-      if (!w) write<K, u32>(base, ea + 4, fp::convert_to_single_ftz(c.fpr[frs].ps1));
+      write<K, u32>(base, ea, fp::convert_to_single_ftz(val.ps0));
+      if (!w) write<K, u32>(base, ea + 4u, fp::convert_to_single_ftz(val.ps1));
       break;
     case QUANT_U8:
       write<K, u8>(base, ea, scale_and_clamp<u8>(ps0, scale));
@@ -216,6 +253,26 @@ inline void quantized_store(Context& c, u8* base, u32 ea, u32 frs, u32 w, u32 i)
       break;
     default:
       break;
+  }
+}
+
+template <Mem K>
+PPC_ALWAYS_INLINE void quantized_store(Context& c, u8* base, u32 ea, u32 frs, u32 w, u32 i) {
+  const u32 gqr = c.spr[spr::GQR0 + i];
+  if constexpr (K == Mem::Checked) {
+    if ((gqr & 7u) == 0 && ((ea >> 24) - 0xC7u) > 5u) [[likely]] {
+      store_be<u32>(base + ea, fp::convert_to_single_ftz(c.fpr[frs].ps0));
+      if (!w) store_be<u32>(base + (ea + 4u), fp::convert_to_single_ftz(c.fpr[frs].ps1));
+      return;
+    }
+    quantized_store_slow<K>(base, ea, c.fpr[frs], w, gqr);
+  } else {
+    if ((gqr & 7u) == 0) [[likely]] {
+      write<K, u32>(base, ea, fp::convert_to_single_ftz(c.fpr[frs].ps0));
+      if (!w) write<K, u32>(base, ea + 4u, fp::convert_to_single_ftz(c.fpr[frs].ps1));
+      return;
+    }
+    quantized_store_slow<K>(base, ea, c.fpr[frs], w, gqr);
   }
 }
 
@@ -422,29 +479,29 @@ inline void rlwnm(Context& c, u32 ra, u32 rs, u32 rb, u32 mb, u32 me, u32 rc) {
 
 #define PPC_LOAD(NAME, T, CONV)                                                            \
   template <Mem K>                                                                         \
-  inline void NAME(Context& c, u8* base, u32 rd, u32 ra, s32 d) {                          \
+  PPC_ALWAYS_INLINE void NAME(Context& c, u8* base, u32 rd, u32 ra, s32 d) {               \
     c.gpr[rd] = CONV(read<K, T>(base, ra0(c, ra) + static_cast<u32>(d)));                  \
   }                                                                                        \
   template <Mem K>                                                                         \
-  inline void NAME##u(Context& c, u8* base, u32 rd, u32 ra, s32 d) {                       \
+  PPC_ALWAYS_INLINE void NAME##u(Context& c, u8* base, u32 rd, u32 ra, s32 d) {            \
     const u32 ea = c.gpr[ra] + static_cast<u32>(d);                                        \
     c.gpr[rd] = CONV(read<K, T>(base, ea));                                                \
     c.gpr[ra] = ea;                                                                        \
   }                                                                                        \
   template <Mem K>                                                                         \
-  inline void NAME##x(Context& c, u8* base, u32 rd, u32 ra, u32 rb) {                      \
+  PPC_ALWAYS_INLINE void NAME##x(Context& c, u8* base, u32 rd, u32 ra, u32 rb) {           \
     c.gpr[rd] = CONV(read<K, T>(base, ra0(c, ra) + c.gpr[rb]));                            \
   }                                                                                        \
   template <Mem K>                                                                         \
-  inline void NAME##ux(Context& c, u8* base, u32 rd, u32 ra, u32 rb) {                     \
+  PPC_ALWAYS_INLINE void NAME##ux(Context& c, u8* base, u32 rd, u32 ra, u32 rb) {          \
     const u32 ea = c.gpr[ra] + c.gpr[rb];                                                  \
     c.gpr[rd] = CONV(read<K, T>(base, ea));                                                \
     c.gpr[ra] = ea;                                                                        \
   }
 namespace detail {
 template <typename T>
-inline u32 zext(T v) { return static_cast<u32>(v); }
-inline u32 sext16(u16 v) { return static_cast<u32>(static_cast<s32>(static_cast<s16>(v))); }
+PPC_ALWAYS_INLINE u32 zext(T v) { return static_cast<u32>(v); }
+PPC_ALWAYS_INLINE u32 sext16(u16 v) { return static_cast<u32>(static_cast<s32>(static_cast<s16>(v))); }
 }  // namespace detail
 PPC_LOAD(lwz, u32, detail::zext)
 PPC_LOAD(lbz, u8, detail::zext)
@@ -454,21 +511,21 @@ PPC_LOAD(lha, u16, detail::sext16)
 
 #define PPC_STORE(NAME, T)                                                                 \
   template <Mem K>                                                                         \
-  inline void NAME(Context& c, u8* base, u32 rs, u32 ra, s32 d) {                          \
+  PPC_ALWAYS_INLINE void NAME(Context& c, u8* base, u32 rs, u32 ra, s32 d) {               \
     write<K, T>(base, ra0(c, ra) + static_cast<u32>(d), static_cast<T>(c.gpr[rs]));        \
   }                                                                                        \
   template <Mem K>                                                                         \
-  inline void NAME##u(Context& c, u8* base, u32 rs, u32 ra, s32 d) {                       \
+  PPC_ALWAYS_INLINE void NAME##u(Context& c, u8* base, u32 rs, u32 ra, s32 d) {            \
     const u32 ea = c.gpr[ra] + static_cast<u32>(d);                                        \
     write<K, T>(base, ea, static_cast<T>(c.gpr[rs]));                                      \
     c.gpr[ra] = ea;                                                                        \
   }                                                                                        \
   template <Mem K>                                                                         \
-  inline void NAME##x(Context& c, u8* base, u32 rs, u32 ra, u32 rb) {                      \
+  PPC_ALWAYS_INLINE void NAME##x(Context& c, u8* base, u32 rs, u32 ra, u32 rb) {           \
     write<K, T>(base, ra0(c, ra) + c.gpr[rb], static_cast<T>(c.gpr[rs]));                  \
   }                                                                                        \
   template <Mem K>                                                                         \
-  inline void NAME##ux(Context& c, u8* base, u32 rs, u32 ra, u32 rb) {                     \
+  PPC_ALWAYS_INLINE void NAME##ux(Context& c, u8* base, u32 rs, u32 ra, u32 rb) {          \
     const u32 ea = c.gpr[ra] + c.gpr[rb];                                                  \
     write<K, T>(base, ea, static_cast<T>(c.gpr[rs]));                                      \
     c.gpr[ra] = ea;                                                                        \
@@ -582,23 +639,23 @@ inline void stswx(Context& c, u8* base, u32 rs, u32 ra, u32 rb) {
 
 #define PPC_FLOAD(NAME, ...)                                                                \
   template <Mem K>                                                                          \
-  inline void NAME(Context& c, u8* base, u32 frd, u32 ra, s32 d) {                          \
+  PPC_ALWAYS_INLINE void NAME(Context& c, u8* base, u32 frd, u32 ra, s32 d) {               \
     const u32 ea = ra0(c, ra) + static_cast<u32>(d);                                        \
     __VA_ARGS__;                                                                            \
   }                                                                                         \
   template <Mem K>                                                                          \
-  inline void NAME##u(Context& c, u8* base, u32 frd, u32 ra, s32 d) {                       \
+  PPC_ALWAYS_INLINE void NAME##u(Context& c, u8* base, u32 frd, u32 ra, s32 d) {            \
     const u32 ea = c.gpr[ra] + static_cast<u32>(d);                                         \
     __VA_ARGS__;                                                                            \
     c.gpr[ra] = ea;                                                                         \
   }                                                                                         \
   template <Mem K>                                                                          \
-  inline void NAME##x(Context& c, u8* base, u32 frd, u32 ra, u32 rb) {                      \
+  PPC_ALWAYS_INLINE void NAME##x(Context& c, u8* base, u32 frd, u32 ra, u32 rb) {           \
     const u32 ea = ra0(c, ra) + c.gpr[rb];                                                  \
     __VA_ARGS__;                                                                            \
   }                                                                                         \
   template <Mem K>                                                                          \
-  inline void NAME##ux(Context& c, u8* base, u32 frd, u32 ra, u32 rb) {                     \
+  PPC_ALWAYS_INLINE void NAME##ux(Context& c, u8* base, u32 frd, u32 ra, u32 rb) {          \
     const u32 ea = c.gpr[ra] + c.gpr[rb];                                                   \
     __VA_ARGS__;                                                                            \
     c.gpr[ra] = ea;                                                                         \
@@ -611,48 +668,48 @@ PPC_FLOAD(stfd, write<K, u64>(base, ea, c.fpr[frd].ps0))
 #undef PPC_FLOAD
 
 template <Mem K>
-inline void stfiwx(Context& c, u8* base, u32 frs, u32 ra, u32 rb) {
+PPC_ALWAYS_INLINE void stfiwx(Context& c, u8* base, u32 frs, u32 ra, u32 rb) {
   write<K, u32>(base, ra0(c, ra) + c.gpr[rb], static_cast<u32>(c.fpr[frs].ps0));
 }
 
 // ---- Quantized loads and stores -------------------------------------------------------------
 
 template <Mem K>
-inline void psq_l(Context& c, u8* base, u32 frd, u32 ra, s32 d, u32 w, u32 i) {
+PPC_ALWAYS_INLINE void psq_l(Context& c, u8* base, u32 frd, u32 ra, s32 d, u32 w, u32 i) {
   detail::quantized_load<K>(c, base, ra0(c, ra) + static_cast<u32>(d), frd, w, i);
 }
 template <Mem K>
-inline void psq_lu(Context& c, u8* base, u32 frd, u32 ra, s32 d, u32 w, u32 i) {
+PPC_ALWAYS_INLINE void psq_lu(Context& c, u8* base, u32 frd, u32 ra, s32 d, u32 w, u32 i) {
   const u32 ea = c.gpr[ra] + static_cast<u32>(d);
   detail::quantized_load<K>(c, base, ea, frd, w, i);
   c.gpr[ra] = ea;
 }
 template <Mem K>
-inline void psq_lx(Context& c, u8* base, u32 frd, u32 ra, u32 rb, u32 w, u32 i) {
+PPC_ALWAYS_INLINE void psq_lx(Context& c, u8* base, u32 frd, u32 ra, u32 rb, u32 w, u32 i) {
   detail::quantized_load<K>(c, base, ra0(c, ra) + c.gpr[rb], frd, w, i);
 }
 template <Mem K>
-inline void psq_lux(Context& c, u8* base, u32 frd, u32 ra, u32 rb, u32 w, u32 i) {
+PPC_ALWAYS_INLINE void psq_lux(Context& c, u8* base, u32 frd, u32 ra, u32 rb, u32 w, u32 i) {
   const u32 ea = c.gpr[ra] + c.gpr[rb];
   detail::quantized_load<K>(c, base, ea, frd, w, i);
   c.gpr[ra] = ea;
 }
 template <Mem K>
-inline void psq_st(Context& c, u8* base, u32 frs, u32 ra, s32 d, u32 w, u32 i) {
+PPC_ALWAYS_INLINE void psq_st(Context& c, u8* base, u32 frs, u32 ra, s32 d, u32 w, u32 i) {
   detail::quantized_store<K>(c, base, ra0(c, ra) + static_cast<u32>(d), frs, w, i);
 }
 template <Mem K>
-inline void psq_stu(Context& c, u8* base, u32 frs, u32 ra, s32 d, u32 w, u32 i) {
+PPC_ALWAYS_INLINE void psq_stu(Context& c, u8* base, u32 frs, u32 ra, s32 d, u32 w, u32 i) {
   const u32 ea = c.gpr[ra] + static_cast<u32>(d);
   detail::quantized_store<K>(c, base, ea, frs, w, i);
   c.gpr[ra] = ea;
 }
 template <Mem K>
-inline void psq_stx(Context& c, u8* base, u32 frs, u32 ra, u32 rb, u32 w, u32 i) {
+PPC_ALWAYS_INLINE void psq_stx(Context& c, u8* base, u32 frs, u32 ra, u32 rb, u32 w, u32 i) {
   detail::quantized_store<K>(c, base, ra0(c, ra) + c.gpr[rb], frs, w, i);
 }
 template <Mem K>
-inline void psq_stux(Context& c, u8* base, u32 frs, u32 ra, u32 rb, u32 w, u32 i) {
+PPC_ALWAYS_INLINE void psq_stux(Context& c, u8* base, u32 frs, u32 ra, u32 rb, u32 w, u32 i) {
   const u32 ea = c.gpr[ra] + c.gpr[rb];
   detail::quantized_store<K>(c, base, ea, frs, w, i);
   c.gpr[ra] = ea;
@@ -783,46 +840,46 @@ inline void mtsrin(Context& c, u32 rs, u32 rb) { c.sr[c.gpr[rb] >> 28] = c.gpr[r
 #define PPC_FRC(c, rc) \
   if (rc) update_cr1(c)
 
-inline void fmr(Context& c, u32 frd, u32 frb, u32 rc) {
+PPC_ALWAYS_INLINE void fmr(Context& c, u32 frd, u32 frb, u32 rc) {
   c.fpr[frd].ps0 = c.fpr[frb].ps0;
   PPC_FRC(c, rc);
 }
-inline void fneg(Context& c, u32 frd, u32 frb, u32 rc) {
+PPC_ALWAYS_INLINE void fneg(Context& c, u32 frd, u32 frb, u32 rc) {
   c.fpr[frd].ps0 = c.fpr[frb].ps0 ^ fp::DOUBLE_SIGN;
   PPC_FRC(c, rc);
 }
-inline void fabs_(Context& c, u32 frd, u32 frb, u32 rc) {
+PPC_ALWAYS_INLINE void fabs_(Context& c, u32 frd, u32 frb, u32 rc) {
   c.fpr[frd].ps0 = c.fpr[frb].ps0 & ~fp::DOUBLE_SIGN;
   PPC_FRC(c, rc);
 }
-inline void fnabs(Context& c, u32 frd, u32 frb, u32 rc) {
+PPC_ALWAYS_INLINE void fnabs(Context& c, u32 frd, u32 frb, u32 rc) {
   c.fpr[frd].ps0 = c.fpr[frb].ps0 | fp::DOUBLE_SIGN;
   PPC_FRC(c, rc);
 }
-inline void ps_mr(Context& c, u32 frd, u32 frb, u32 rc) {
+PPC_ALWAYS_INLINE void ps_mr(Context& c, u32 frd, u32 frb, u32 rc) {
   c.fpr[frd] = c.fpr[frb];
   PPC_FRC(c, rc);
 }
-inline void ps_neg(Context& c, u32 frd, u32 frb, u32 rc) {
+PPC_ALWAYS_INLINE void ps_neg(Context& c, u32 frd, u32 frb, u32 rc) {
   const PairedSingle b = c.fpr[frb];
   c.fpr[frd].ps0 = b.ps0 ^ fp::DOUBLE_SIGN;
   c.fpr[frd].ps1 = b.ps1 ^ fp::DOUBLE_SIGN;
   PPC_FRC(c, rc);
 }
-inline void ps_abs(Context& c, u32 frd, u32 frb, u32 rc) {
+PPC_ALWAYS_INLINE void ps_abs(Context& c, u32 frd, u32 frb, u32 rc) {
   const PairedSingle b = c.fpr[frb];
   c.fpr[frd].ps0 = b.ps0 & ~fp::DOUBLE_SIGN;
   c.fpr[frd].ps1 = b.ps1 & ~fp::DOUBLE_SIGN;
   PPC_FRC(c, rc);
 }
-inline void ps_nabs(Context& c, u32 frd, u32 frb, u32 rc) {
+PPC_ALWAYS_INLINE void ps_nabs(Context& c, u32 frd, u32 frb, u32 rc) {
   const PairedSingle b = c.fpr[frb];
   c.fpr[frd].ps0 = b.ps0 | fp::DOUBLE_SIGN;
   c.fpr[frd].ps1 = b.ps1 | fp::DOUBLE_SIGN;
   PPC_FRC(c, rc);
 }
 
-inline void frsp(Context& c, u32 frd, u32 frb, u32 rc) {
+PPC_ALWAYS_INLINE void frsp(Context& c, u32 frd, u32 frb, u32 rc) {
   detail::fill_single(c, frd, fp::force_single(c.fpscr, detail::d0(c, frb)));
   PPC_FRC(c, rc);
 }
@@ -865,11 +922,11 @@ inline void fctiwz(Context& c, u32 frd, u32 frb, u32 rc) {
 // ---- Floating point arithmetic (double: ps0 only; single: both lanes) -------------------
 
 #define PPC_FARITH2(NAME, FN)                                                        \
-  inline void NAME(Context& c, u32 frd, u32 fra, u32 frb, u32 rc) {                  \
+  PPC_ALWAYS_INLINE void NAME(Context& c, u32 frd, u32 fra, u32 frb, u32 rc) {       \
     c.fpr[frd].set0(fp::force_double(c.fpscr, fp::FN(detail::d0(c, fra), detail::d0(c, frb)))); \
     PPC_FRC(c, rc);                                                                  \
   }                                                                                  \
-  inline void NAME##s(Context& c, u32 frd, u32 fra, u32 frb, u32 rc) {               \
+  PPC_ALWAYS_INLINE void NAME##s(Context& c, u32 frd, u32 fra, u32 frb, u32 rc) {    \
     detail::fill_single(c, frd,                                                      \
                         fp::force_single(c.fpscr, fp::FN(detail::d0(c, fra), detail::d0(c, frb)))); \
     PPC_FRC(c, rc);                                                                  \
@@ -879,28 +936,33 @@ PPC_FARITH2(fsub, ni_sub)
 PPC_FARITH2(fdiv, ni_div)
 #undef PPC_FARITH2
 
-inline void fmul(Context& c, u32 frd, u32 fra, u32 frc, u32 rc) {
+PPC_ALWAYS_INLINE void fmul(Context& c, u32 frd, u32 fra, u32 frc, u32 rc) {
   c.fpr[frd].set0(fp::force_double(c.fpscr, fp::ni_mul(detail::d0(c, fra), detail::d0(c, frc))));
   PPC_FRC(c, rc);
 }
-inline void fmuls(Context& c, u32 frd, u32 fra, u32 frc, u32 rc) {
+PPC_ALWAYS_INLINE void fmuls(Context& c, u32 frd, u32 fra, u32 frc, u32 rc) {
   const double cv = fp::force_25bit(detail::d0(c, frc));
   detail::fill_single(c, frd, fp::force_single(c.fpscr, fp::ni_mul(detail::d0(c, fra), cv)));
   PPC_FRC(c, rc);
 }
 
 #define PPC_FMADD(NAME, SUB, NEG)                                                               \
-  inline void NAME(Context& c, u32 frd, u32 fra, u32 frc, u32 frb, u32 rc) {                    \
+  PPC_ALWAYS_INLINE void NAME(Context& c, u32 frd, u32 fra, u32 frc, u32 frb, u32 rc) {         \
     double r = fp::force_double(                                                                \
         c.fpscr, fp::ni_madd_msub<SUB, false>(detail::d0(c, fra), detail::d0(c, frc), detail::d0(c, frb))); \
-    if (NEG && !std::isnan(r)) r = -r;                                                          \
+    if constexpr (NEG) {                                                                        \
+      if (!std::isnan(r)) r = -r;                                                               \
+    }                                                                                           \
     c.fpr[frd].set0(r);                                                                         \
     PPC_FRC(c, rc);                                                                             \
   }                                                                                             \
-  inline void NAME##s(Context& c, u32 frd, u32 fra, u32 frc, u32 frb, u32 rc) {                 \
-    float r = fp::force_single(                                                                 \
-        c.fpscr, fp::ni_madd_msub<SUB, true>(detail::d0(c, fra), detail::d0(c, frc), detail::d0(c, frb))); \
-    if (NEG && !std::isnan(r)) r = -r;                                                          \
+  PPC_ALWAYS_INLINE void NAME##s(Context& c, u32 frd, u32 fra, u32 frc, u32 frb, u32 rc) {      \
+    const double cv = detail::d0(c, frc);                                                       \
+    float r = fp::ni_madd_msub_single_rounded<SUB>(c.fpscr, detail::d0(c, fra), cv,             \
+                                                   fp::force_25bit(cv), detail::d0(c, frb));    \
+    if constexpr (NEG) {                                                                        \
+      if (!std::isnan(r)) r = -r;                                                               \
+    }                                                                                           \
     detail::fill_single(c, frd, r);                                                             \
     PPC_FRC(c, rc);                                                                             \
   }
@@ -910,7 +972,7 @@ PPC_FMADD(fnmadd, false, true)
 PPC_FMADD(fnmsub, true, true)
 #undef PPC_FMADD
 
-inline void fsel(Context& c, u32 frd, u32 fra, u32 frc, u32 frb, u32 rc) {
+PPC_ALWAYS_INLINE void fsel(Context& c, u32 frd, u32 fra, u32 frc, u32 frb, u32 rc) {
   c.fpr[frd].ps0 = detail::d0(c, fra) >= -0.0 ? c.fpr[frc].ps0 : c.fpr[frb].ps0;
   PPC_FRC(c, rc);
 }
@@ -923,10 +985,10 @@ inline void frsqrte(Context& c, u32 frd, u32 frb, u32 rc) {
   PPC_FRC(c, rc);
 }
 
-inline void fcmpu(Context& c, u32 crfd, u32 fra, u32 frb) {
+PPC_ALWAYS_INLINE void fcmpu(Context& c, u32 crfd, u32 fra, u32 frb) {
   detail::fp_compare(c, crfd, detail::d0(c, fra), detail::d0(c, frb));
 }
-inline void fcmpo(Context& c, u32 crfd, u32 fra, u32 frb) {
+PPC_ALWAYS_INLINE void fcmpo(Context& c, u32 crfd, u32 fra, u32 frb) {
   detail::fp_compare(c, crfd, detail::d0(c, fra), detail::d0(c, frb));
 }
 
@@ -968,7 +1030,7 @@ inline void mcrfs(Context& c, u32 crfd, u32 crfs) {
 // ---- Paired singles --------------------------------------------------------------------------
 
 #define PPC_PS2(NAME, FN)                                                                      \
-  inline void NAME(Context& c, u32 frd, u32 fra, u32 frb, u32 rc) {                           \
+  PPC_ALWAYS_INLINE void NAME(Context& c, u32 frd, u32 fra, u32 frb, u32 rc) {                 \
     const float r0 = fp::force_single(c.fpscr, fp::FN(detail::d0(c, fra), detail::d0(c, frb))); \
     const float r1 = fp::force_single(c.fpscr, fp::FN(detail::d1(c, fra), detail::d1(c, frb))); \
     detail::set_ps(c, frd, r0, r1);                                                            \
@@ -979,7 +1041,7 @@ PPC_PS2(ps_sub, ni_sub)
 PPC_PS2(ps_div, ni_div)
 #undef PPC_PS2
 
-inline void ps_mul(Context& c, u32 frd, u32 fra, u32 frc, u32 rc) {
+PPC_ALWAYS_INLINE void ps_mul(Context& c, u32 frd, u32 fra, u32 frc, u32 rc) {
   const double c0 = fp::force_25bit(detail::d0(c, frc));
   const double c1 = fp::force_25bit(detail::d1(c, frc));
   const float r0 = fp::force_single(c.fpscr, fp::ni_mul(detail::d0(c, fra), c0));
@@ -987,14 +1049,14 @@ inline void ps_mul(Context& c, u32 frd, u32 fra, u32 frc, u32 rc) {
   detail::set_ps(c, frd, r0, r1);
   PPC_FRC(c, rc);
 }
-inline void ps_muls0(Context& c, u32 frd, u32 fra, u32 frc, u32 rc) {
+PPC_ALWAYS_INLINE void ps_muls0(Context& c, u32 frd, u32 fra, u32 frc, u32 rc) {
   const double c0 = fp::force_25bit(detail::d0(c, frc));
   const float r0 = fp::force_single(c.fpscr, fp::ni_mul(detail::d0(c, fra), c0));
   const float r1 = fp::force_single(c.fpscr, fp::ni_mul(detail::d1(c, fra), c0));
   detail::set_ps(c, frd, r0, r1);
   PPC_FRC(c, rc);
 }
-inline void ps_muls1(Context& c, u32 frd, u32 fra, u32 frc, u32 rc) {
+PPC_ALWAYS_INLINE void ps_muls1(Context& c, u32 frd, u32 fra, u32 frc, u32 rc) {
   const double c1 = fp::force_25bit(detail::d1(c, frc));
   const float r0 = fp::force_single(c.fpscr, fp::ni_mul(detail::d0(c, fra), c1));
   const float r1 = fp::force_single(c.fpscr, fp::ni_mul(detail::d1(c, fra), c1));
@@ -1004,15 +1066,25 @@ inline void ps_muls1(Context& c, u32 frd, u32 fra, u32 frc, u32 rc) {
 
 namespace detail {
 template <bool sub, bool neg>
-inline float ps_fma_lane(u32 fpscr, double a, double cv, double b) {
-  float r = fp::force_single(fpscr, fp::ni_madd_msub<sub, true>(a, cv, b));
-  if (neg && !std::isnan(r)) r = -r;
+PPC_ALWAYS_INLINE float ps_fma_lane(u32 fpscr, double a, double cv, double b) {
+  float r = fp::ni_madd_msub_single_rounded<sub>(fpscr, a, cv, fp::force_25bit(cv), b);
+  if constexpr (neg) {
+    if (!std::isnan(r)) r = -r;
+  }
+  return r;
+}
+template <bool sub, bool neg>
+PPC_ALWAYS_INLINE float ps_fma_lane_pre(u32 fpscr, double a, double c_orig, double c_round, double b) {
+  float r = fp::ni_madd_msub_single_rounded<sub>(fpscr, a, c_orig, c_round, b);
+  if constexpr (neg) {
+    if (!std::isnan(r)) r = -r;
+  }
   return r;
 }
 }  // namespace detail
 
 #define PPC_PSMADD(NAME, SUB, NEG)                                                             \
-  inline void NAME(Context& c, u32 frd, u32 fra, u32 frc, u32 frb, u32 rc) {                   \
+  PPC_ALWAYS_INLINE void NAME(Context& c, u32 frd, u32 fra, u32 frc, u32 frb, u32 rc) {        \
     const float r0 = detail::ps_fma_lane<SUB, NEG>(c.fpscr, detail::d0(c, fra), detail::d0(c, frc), detail::d0(c, frb)); \
     const float r1 = detail::ps_fma_lane<SUB, NEG>(c.fpscr, detail::d1(c, fra), detail::d1(c, frc), detail::d1(c, frb)); \
     detail::set_ps(c, frd, r0, r1);                                                            \
@@ -1024,33 +1096,35 @@ PPC_PSMADD(ps_nmadd, false, true)
 PPC_PSMADD(ps_nmsub, true, true)
 #undef PPC_PSMADD
 
-inline void ps_madds0(Context& c, u32 frd, u32 fra, u32 frc, u32 frb, u32 rc) {
+PPC_ALWAYS_INLINE void ps_madds0(Context& c, u32 frd, u32 fra, u32 frc, u32 frb, u32 rc) {
   const double c0 = detail::d0(c, frc);
-  const float r0 = detail::ps_fma_lane<false, false>(c.fpscr, detail::d0(c, fra), c0, detail::d0(c, frb));
-  const float r1 = detail::ps_fma_lane<false, false>(c.fpscr, detail::d1(c, fra), c0, detail::d1(c, frb));
+  const double c0_25 = fp::force_25bit(c0);
+  const float r0 = detail::ps_fma_lane_pre<false, false>(c.fpscr, detail::d0(c, fra), c0, c0_25, detail::d0(c, frb));
+  const float r1 = detail::ps_fma_lane_pre<false, false>(c.fpscr, detail::d1(c, fra), c0, c0_25, detail::d1(c, frb));
   detail::set_ps(c, frd, r0, r1);
   PPC_FRC(c, rc);
 }
-inline void ps_madds1(Context& c, u32 frd, u32 fra, u32 frc, u32 frb, u32 rc) {
+PPC_ALWAYS_INLINE void ps_madds1(Context& c, u32 frd, u32 fra, u32 frc, u32 frb, u32 rc) {
   const double c1 = detail::d1(c, frc);
-  const float r0 = detail::ps_fma_lane<false, false>(c.fpscr, detail::d0(c, fra), c1, detail::d0(c, frb));
-  const float r1 = detail::ps_fma_lane<false, false>(c.fpscr, detail::d1(c, fra), c1, detail::d1(c, frb));
+  const double c1_25 = fp::force_25bit(c1);
+  const float r0 = detail::ps_fma_lane_pre<false, false>(c.fpscr, detail::d0(c, fra), c1, c1_25, detail::d0(c, frb));
+  const float r1 = detail::ps_fma_lane_pre<false, false>(c.fpscr, detail::d1(c, fra), c1, c1_25, detail::d1(c, frb));
   detail::set_ps(c, frd, r0, r1);
   PPC_FRC(c, rc);
 }
-inline void ps_sum0(Context& c, u32 frd, u32 fra, u32 frc, u32 frb, u32 rc) {
+PPC_ALWAYS_INLINE void ps_sum0(Context& c, u32 frd, u32 fra, u32 frc, u32 frb, u32 rc) {
   const float r0 = fp::force_single(c.fpscr, fp::ni_add(detail::d0(c, fra), detail::d1(c, frb)));
   const float r1 = fp::force_single(c.fpscr, detail::d1(c, frc));
   detail::set_ps(c, frd, r0, r1);
   PPC_FRC(c, rc);
 }
-inline void ps_sum1(Context& c, u32 frd, u32 fra, u32 frc, u32 frb, u32 rc) {
+PPC_ALWAYS_INLINE void ps_sum1(Context& c, u32 frd, u32 fra, u32 frc, u32 frb, u32 rc) {
   const float r0 = fp::force_single(c.fpscr, detail::d0(c, frc));
   const float r1 = fp::force_single(c.fpscr, fp::ni_add(detail::d0(c, fra), detail::d1(c, frb)));
   detail::set_ps(c, frd, r0, r1);
   PPC_FRC(c, rc);
 }
-inline void ps_sel(Context& c, u32 frd, u32 fra, u32 frc, u32 frb, u32 rc) {
+PPC_ALWAYS_INLINE void ps_sel(Context& c, u32 frd, u32 fra, u32 frc, u32 frb, u32 rc) {
   const PairedSingle a = c.fpr[fra], b = c.fpr[frb], cc = c.fpr[frc];
   c.fpr[frd].ps0 = a.d0() >= -0.0 ? cc.ps0 : b.ps0;
   c.fpr[frd].ps1 = a.d1() >= -0.0 ? cc.ps1 : b.ps1;
@@ -1070,7 +1144,7 @@ inline void ps_rsqrte(Context& c, u32 frd, u32 frb, u32 rc) {
 }
 
 #define PPC_MERGE(NAME, A, B)                                               \
-  inline void NAME(Context& c, u32 frd, u32 fra, u32 frb, u32 rc) {         \
+  PPC_ALWAYS_INLINE void NAME(Context& c, u32 frd, u32 fra, u32 frb, u32 rc) { \
     const u64 x = c.fpr[fra].A, y = c.fpr[frb].B;                           \
     c.fpr[frd].ps0 = x;                                                     \
     c.fpr[frd].ps1 = y;                                                     \
@@ -1082,16 +1156,16 @@ PPC_MERGE(ps_merge10, ps1, ps0)
 PPC_MERGE(ps_merge11, ps1, ps1)
 #undef PPC_MERGE
 
-inline void ps_cmpu0(Context& c, u32 crfd, u32 fra, u32 frb) {
+PPC_ALWAYS_INLINE void ps_cmpu0(Context& c, u32 crfd, u32 fra, u32 frb) {
   detail::fp_compare(c, crfd, detail::d0(c, fra), detail::d0(c, frb));
 }
-inline void ps_cmpo0(Context& c, u32 crfd, u32 fra, u32 frb) {
+PPC_ALWAYS_INLINE void ps_cmpo0(Context& c, u32 crfd, u32 fra, u32 frb) {
   detail::fp_compare(c, crfd, detail::d0(c, fra), detail::d0(c, frb));
 }
-inline void ps_cmpu1(Context& c, u32 crfd, u32 fra, u32 frb) {
+PPC_ALWAYS_INLINE void ps_cmpu1(Context& c, u32 crfd, u32 fra, u32 frb) {
   detail::fp_compare(c, crfd, detail::d1(c, fra), detail::d1(c, frb));
 }
-inline void ps_cmpo1(Context& c, u32 crfd, u32 fra, u32 frb) {
+PPC_ALWAYS_INLINE void ps_cmpo1(Context& c, u32 crfd, u32 fra, u32 frb) {
   detail::fp_compare(c, crfd, detail::d1(c, fra), detail::d1(c, frb));
 }
 
