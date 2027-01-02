@@ -47,11 +47,13 @@ void close_socket(decltype(::socket(0, 0, 0)) s) {
 #endif
 }
 
-// The tests' first host port: a base from 47600 to 49079 whose 40 ports
+// The tests' first host port: a base from 28000 to 29479 whose 40 ports
 // (four cabinets, ten each) are free on this computer, so another program
-// holding 47600 doesn't fail the tests. The search starts at a place picked
+// holding 28000 doesn't fail the tests. The search starts at a place picked
 // by the process ID, so two test runs started together (two builds' ctest)
-// choose different bases.
+// choose different bases. No system gives these ports to outgoing connections
+// (Linux does from 32768, Windows and macOS from 49152): one that another test
+// opened could take a port after the search, and keep it for a minute.
 u16 pick_port() {
 #ifdef _WIN32
   WSADATA data;
@@ -60,9 +62,9 @@ u16 pick_port() {
 #else
   const u32 pid = static_cast<u32>(::getpid());
 #endif
-  constexpr u32 kBases = 37;  // 47600 + 37 * 40 = 49080, below the ephemeral ports
+  constexpr u32 kBases = 37;  // 28000 + 37 * 40 = 29480
   for (u32 i = 0; i < kBases; ++i) {
-    const u32 base = 47600 + (pid + i) % kBases * 40;
+    const u32 base = 28000 + (pid + i) % kBases * 40;
     bool free = true;
     for (u32 port = base; port < base + 40 && free; ++port) {
       for (const int type : {SOCK_STREAM, SOCK_DGRAM}) {
@@ -77,7 +79,7 @@ u16 pick_port() {
     }
     if (free) return static_cast<u16>(base);
   }
-  return 47600;
+  return 28000;
 }
 
 const u16 kPort = pick_port();
