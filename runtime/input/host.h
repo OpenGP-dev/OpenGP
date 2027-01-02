@@ -94,6 +94,8 @@ class HostInput {
 
   float force_feedback() const;  // 0 (off) to 2
   void set_force_feedback(float strength);
+  // Connected joysticks that receive force feedback under the current bindings.
+  std::vector<std::string> force_feedback_devices() const;
   float steer_speed() const;     // full turns per second for keys and buttons
   void set_steer_speed(float speed);
   float deadzone(DeviceKind kind) const;
