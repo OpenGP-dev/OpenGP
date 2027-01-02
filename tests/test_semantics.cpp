@@ -1015,4 +1015,191 @@ TEST_CASE_FIXTURE(Fixture, "paired-single NaN order, 25-bit rounding, FMA tiebre
   op::ps_muls0(c, 3, 3, 3, 0);  // frd == fra == frc: (18*18, 26*18) = (324, 468)
   CHECK(c.fpr[3].d0() == 324.0);
   CHECK(c.fpr[3].d1() == 468.0);
+
+  // Critical frC unrounded NaN check: bit 28 AND bit 27 set (0x7FF0000078000001ULL).
+  // force_25bit carries out into bit 29 (0x7FF0000080000000ULL), so passing the
+  // rounded frC to NaN propagation would produce 0x7FF8000080000000ULL instead of
+  // 0x7FF8000060000000ULL even after single-precision truncation.
+  const u64 snan_c_carry = 0x7FF0000078000001ULL;
+  const u64 neg_snan_c_carry = 0xFFF0000078000001ULL;
+  const u64 expected_qnan_c = 0x7FF8000060000000ULL;
+  const u64 expected_neg_qnan_c = 0xFFF8000060000000ULL;
+  c.fpr[1].set_both(1.0, 2.0);
+  c.fpr[2].set_both(3.0, 4.0);
+  c.fpr[3].ps0 = snan_c_carry;
+  c.fpr[3].ps1 = neg_snan_c_carry;
+  op::ps_madds0(c, 4, 1, 3, 2, 0);
+  CHECK(c.fpr[4].ps0 == expected_qnan_c);
+  CHECK(c.fpr[4].ps1 == expected_qnan_c);
+  op::ps_madds1(c, 4, 1, 3, 2, 0);
+  CHECK(c.fpr[4].ps0 == expected_neg_qnan_c);
+  CHECK(c.fpr[4].ps1 == expected_neg_qnan_c);
+  // ps_nmadd / ps_nmsub / fnmadds / fnmsubs must NOT flip the sign of NaN payloads.
+  op::ps_nmadd(c, 4, 1, 3, 2, 0);
+  CHECK(c.fpr[4].ps0 == expected_qnan_c);
+  CHECK(c.fpr[4].ps1 == expected_neg_qnan_c);
+  op::ps_nmsub(c, 4, 1, 3, 2, 0);
+  CHECK(c.fpr[4].ps0 == expected_qnan_c);
+  CHECK(c.fpr[4].ps1 == expected_neg_qnan_c);
+  op::fmadds(c, 4, 1, 3, 2, 0);
+  CHECK(c.fpr[4].ps0 == expected_qnan_c);
+  CHECK(c.fpr[4].ps1 == expected_qnan_c);
+  op::fnmsubs(c, 4, 1, 3, 2, 0);
+  CHECK(c.fpr[4].ps0 == expected_qnan_c);
+
+  // All 4 FPSCR[RN] rounding modes x both FPSCR[NI] = 0 and 1 match reference.
+  const u64 mode_inputs[] = {
+      0x0000000000000000ULL, 0x8000000000000000ULL,
+      0x0000000000000001ULL, 0x8000000000000001ULL,
+      0x36A0000000000000ULL, 0xB6A0000000000000ULL,
+      0x380FFFFFFFFFFFFFULL, 0xB80FFFFFFFFFFFFFULL,
+      0x3810000000000000ULL, 0xB810000000000000ULL,
+      0x3FF0000010000000ULL, 0xBFF0000030000000ULL,
+      0x7FF0000000000000ULL, 0xFFF0000000000000ULL,
+      0x7FF8000012345678ULL, 0xFFF0000000000001ULL,
+  };
+  for (u32 ni : {0u, fp::FPSCR_NI}) {
+    for (u32 rn = 0; rn < 4; ++rn) {
+      const u32 fpscr = ni | rn;
+      for (u64 x : mode_inputs) {
+        CHECK(std::bit_cast<u32>(fp::force_single(fpscr, std::bit_cast<double>(x))) ==
+              ref_force_single_bits(fpscr, x));
+        CHECK(std::bit_cast<u32>(fp::force_single_bits(fpscr, std::bit_cast<double>(x), x)) ==
+              ref_force_single_bits(fpscr, x));
+      }
+    }
+  }
+}
+
+TEST_CASE_FIXTURE(Fixture, "psq_l/psq_st boundary and wraparound audit vs interpreter") {
+  // 1. Exhaustive verification of the Mem::Checked fast-path guard
+  //    `((ea >> 24) - 0xC7u) > 5u`: whenever it holds, neither ea nor ea+4 (nor
+  //    any byte in [ea, ea+7] with 32-bit wraparound) can lie in I/O or EFB.
+  const u32 boundary_addrs[] = {
+      0x00000000u, 0x7FFFFFFCu, 0x80000000u, 0x817FFFF8u,
+      0xC0000000u, 0xC17FFFF8u, 0xC6FFFFFCu, 0xC7000000u,
+      0xC7FFFFF8u, 0xC7FFFFFCu, 0xC7FFFFFDu, 0xC7FFFFFEu, 0xC7FFFFFFu,
+      0xC8000000u, 0xC8FFFFF8u, 0xC8FFFFFCu, 0xC8FFFFFFu,
+      0xC9000000u, 0xCBFFFFF8u, 0xCBFFFFFCu, 0xCBFFFFFFu,
+      0xCC000000u, 0xCC008000u, 0xCC00FFF8u, 0xCC00FFFCu,
+      0xCC010000u, 0xCCFFFFFFu, 0xCD000000u, 0xE0000000u,
+      0xE0003FF8u, 0xFFFFFFF8u, 0xFFFFFFFCu, 0xFFFFFFFFu,
+  };
+  for (u32 ea : boundary_addrs) {
+    const bool takes_fast = ((ea >> 24) - 0xC7u) > 5u;
+    if (takes_fast) {
+      CHECK_FALSE(is_io(ea));
+      CHECK_FALSE(is_io(ea + 4u));
+      CHECK_FALSE(is_io(ea + 7u));
+    }
+  }
+  // Confirm every address near/inside EFB or I/O is routed to the slow path.
+  for (u32 ea : {0xC7FFFFF8u, 0xC7FFFFFCu, 0xC8000000u, 0xC8FFFFFCu, 0xCBFFFFFCu,
+                 0xCC000000u, 0xCC00FFF8u, 0xCC00FFFCu, 0xCC010000u, 0xCCFFFFFFu}) {
+    CHECK_FALSE(((ea >> 24) - 0xC7u) > 5u);
+  }
+  // Sweep all 256 top bytes at offsets 0, 0xFFFFF8, 0xFFFFFC, 0xFFFFFF.
+  for (u32 hi = 0; hi < 256; ++hi) {
+    for (u32 lo : {0x000000u, 0x00FFF8u, 0x00FFFCu, 0xFFFFF8u, 0xFFFFFCu, 0xFFFFFFu}) {
+      const u32 ea = (hi << 24) | lo;
+      if (((ea >> 24) - 0xC7u) > 5u) {
+        REQUIRE_FALSE(is_io(ea));
+        REQUIRE_FALSE(is_io(ea + 4u));
+        REQUIRE_FALSE(is_io(ea + 7u));
+      }
+    }
+  }
+
+  // 2. Live differential verification of psq_l / psq_st (W=0 and W=1) against
+  //    the interpreter across RAM mirrors, locked cache, EFB, MMIO, and GatherPipe.
+  struct MmioEvent {
+    bool is_write;
+    u32 addr, val, size;
+    bool operator==(const MmioEvent&) const = default;
+  };
+  auto run_psq_pair = [&](bool is_store, u32 ea, u32 w, u32 gqr_val) {
+    std::vector<MmioEvent> ev_direct, ev_interp;
+    std::vector<u8> gp_direct, gp_interp;
+    Context c_direct{}, c_interp{};
+    reset_context(c_direct);
+    reset_context(c_interp);
+    c_direct.spr[spr::GQR0] = c_interp.spr[spr::GQR0] = gqr_val;
+    c_direct.gpr[3] = c_interp.gpr[3] = ea;
+    c_direct.fpr[2].ps0 = c_interp.fpr[2].ps0 = 0x3FF8000000000000ULL;  // 1.5
+    c_direct.fpr[2].ps1 = c_interp.fpr[2].ps1 = 0xC004000000000000ULL;  // -2.5
+
+    // Encode: psq_l/psq_st f2, 0(r3), w, 0 ; blr
+    const u32 fn = 0x80005800;
+    const u32 insn = encode(is_store ? Op::psq_st : Op::psq_l, {2, 3, 0, static_cast<s64>(w), 0});
+    store_be<u32>(base + fn, insn);
+    store_be<u32>(base + fn + 4, encode(Op::bclr, {20, 0, 0}));
+
+    auto install_io = [&](std::vector<MmioEvent>& log) {
+      reset_hooks();
+      g_default_gather_pipe.clear();
+      static std::vector<MmioEvent>* active_log = nullptr;
+      active_log = &log;
+      g_hooks.mmio_read = [](u32 addr, u32 size) -> u32 {
+        const u32 v = (addr & 4) ? 0xC0200000u : 0x3F800000u;
+        active_log->push_back({false, addr, v, size});
+        return v;
+      };
+      g_hooks.mmio_write = [](u32 addr, u32 val, u32 size) {
+        active_log->push_back({true, addr, val, size});
+      };
+    };
+
+    // Direct op::<Mem::Checked>
+    install_io(ev_direct);
+    if (is_store) op::psq_st<Mem::Checked>(c_direct, base, 2, 3, 0, w, 0);
+    else op::psq_l<Mem::Checked>(c_direct, base, 2, 3, 0, w, 0);
+    gp_direct = g_default_gather_pipe;
+
+    // Interpreter
+    install_io(ev_interp);
+    c_interp.lr = 0x80000100;
+    c_interp.gpr[1] = 0x80100000;
+    interpret(c_interp, base, fn);
+    gp_interp = g_default_gather_pipe;
+
+    CHECK(c_direct.fpr[2].ps0 == c_interp.fpr[2].ps0);
+    CHECK(c_direct.fpr[2].ps1 == c_interp.fpr[2].ps1);
+    CHECK(ev_direct == ev_interp);
+    CHECK(gp_direct == gp_interp);
+    reset_hooks();
+  };
+
+  // Seed mapped RAM boundary addresses (cached MEM1, uncached MEM1, locked cache).
+  for (u32 addr : {0x80003800u, 0x817FFFF8u, 0xC0003800u, 0xC17FFFF8u, 0xE0000000u, 0xE0003FF8u}) {
+    store_be<u32>(base + addr, 0x3FC00000u);      // 1.5f
+    store_be<u32>(base + addr + 4, 0xC0200000u);  // -2.5f
+  }
+  // Test all mapped RAM + EFB + MMIO + GatherPipe boundaries (W=0 and W=1).
+  for (u32 ea : {0x80003800u, 0x817FFFF8u, 0xC0003800u, 0xC17FFFF8u, 0xE0000000u, 0xE0003FF8u,
+                 0xC8000000u, 0xC8FFFFF8u, 0xCC000000u, 0xCC008000u, 0xCC00FFF8u}) {
+    for (u32 w : {0u, 1u}) {
+      run_psq_pair(false, ea, w, 0u);  // GQR == 0 load
+      run_psq_pair(true, ea, w, 0u);   // GQR == 0 store
+    }
+  }
+  // Single-element (W=1) at the exact last word of EFB and MMIO must NOT touch ea+4.
+  for (u32 ea : {0xC8FFFFFCu, 0xCC00FFFCu}) {
+    run_psq_pair(false, ea, 1u, 0u);
+    run_psq_pair(true, ea, 1u, 0u);
+  }
+  // Mem::Ram at ea == 0x00000000 on a standalone buffer matches Mem::Checked.
+  alignas(8) u8 local_buf[16]{};
+  store_be<u32>(local_buf + 0, 0x7F800001u);  // sNaN
+  store_be<u32>(local_buf + 4, 0x80000000u);  // -0.0
+  c.spr[spr::GQR0] = 0;
+  c.gpr[3] = 0x00000000u;
+  op::psq_l<Mem::Checked>(c, local_buf, 1, 3, 0, 0, 0);
+  op::psq_l<Mem::Ram>(c, local_buf, 2, 3, 0, 0, 0);
+  CHECK(c.fpr[1].ps0 == c.fpr[2].ps0);
+  CHECK(c.fpr[1].ps1 == c.fpr[2].ps1);
+  CHECK(c.fpr[1].ps0 == 0x7FF0000020000000ULL);
+  CHECK(c.fpr[1].ps1 == 0x8000000000000000ULL);
+  op::psq_st<Mem::Checked>(c, local_buf, 1, 3, 8, 0, 0);
+  CHECK(load_be<u32>(local_buf + 8) == 0x7F800001u);
+  CHECK(load_be<u32>(local_buf + 12) == 0x80000000u);
 }
