@@ -245,11 +245,22 @@ std::string listing(const Case& k) {
 
 }  // namespace
 
-// Mid-function hook used by fn_hooked (see fixture.toml).
+// Mid-function hook used by fn_hooked (see fixture.toml), plus a strong
+// PPC_FUNC override of fn_hooked across translation units (verifying that
+// hidden-visibility PPC_FUNC still overrides PPC_WEAK_FUNC and can chain to
+// __imp__fn_hooked).
+namespace {
+int g_fn_hooked_override_calls = 0;
+}  // namespace
+
 namespace guest {
 PPC_HOOK(TestHook) {
   (void)base;
   ctx.gpr[6] = 0x1234;
+}
+PPC_FUNC(fn_hooked) {
+  ++g_fn_hooked_override_calls;
+  __imp__fn_hooked(ctx, base);
 }
 }  // namespace guest
 
@@ -346,4 +357,35 @@ TEST_CASE("generated code uses the expected access kinds and jump tables") {
   CHECK(count("<::ppc::Mem::Mmio>") >= 4);        // fn_mmio + fn_gather's psq_st
   CHECK(count("TestHook(ctx, base);") == 1);
   CHECK(count("::ppc::jump(ctx, base,") >= 2);   // fn_jump_middle, fn_ptr_tail
+}
+
+TEST_CASE("strong PPC_FUNC overrides PPC_WEAK_FUNC across translation units") {
+  Env& e = env();
+  const Case* hooked = nullptr;
+  for (const Case& k : kCases)
+    if (std::strcmp(k.name, "fn_hooked") == 0) hooked = &k;
+  REQUIRE(hooked);
+
+  Context c;
+  init_state(c, e.base, *hooked, 7);
+  reset_io();
+
+  g_fn_hooked_override_calls = 0;
+  // Dispatch table (in ppc_func_mapping.cpp) must resolve to the strong override.
+  g_functions.find(hooked->address)(c, e.base);
+  CHECK(g_fn_hooked_override_calls == 1);
+  CHECK(c.gpr[5] == 0u);
+  CHECK(c.gpr[6] == 0x1234u);
+
+  // Direct call to guest::fn_hooked must also invoke the strong override.
+  c.gpr[6] = 0;
+  guest::fn_hooked(c, e.base);
+  CHECK(g_fn_hooked_override_calls == 2);
+  CHECK(c.gpr[6] == 0x1234u);
+
+  // Calling __imp__fn_hooked directly must bypass the strong override.
+  c.gpr[6] = 0;
+  guest::__imp__fn_hooked(c, e.base);
+  CHECK(g_fn_hooked_override_calls == 2);
+  CHECK(c.gpr[6] == 0x1234u);
 }

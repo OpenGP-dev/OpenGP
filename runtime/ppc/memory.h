@@ -82,12 +82,26 @@ enum class Mem {
   Checked,     // unknown: test for the I/O page and the EFB at runtime
 };
 
+#ifndef PPC_ALWAYS_INLINE
+#if defined(__GNUC__) || defined(__clang__)
+#define PPC_ALWAYS_INLINE __attribute__((always_inline)) inline
+#elif defined(_MSC_VER)
+#define PPC_ALWAYS_INLINE __forceinline
+#else
+#define PPC_ALWAYS_INLINE inline
+#endif
+#endif
+
 // Hardware registers, or the CPU's window onto the EFB (0xC8000000-0xC8FFFFFF).
-inline bool is_io(u32 addr) { return (addr >> 16) == (IO_BASE >> 16) || (addr >> 24) == 0xC8; }
-inline bool is_gather_pipe(u32 addr) { return (addr & 0xFFFFF000) == GATHER_PIPE_BASE; }
+PPC_ALWAYS_INLINE bool is_io(u32 addr) {
+  const u32 hi = addr >> 24;
+  if ((hi & ~4u) != 0xC8u) [[likely]] return false;
+  return hi == 0xC8u || (addr >> 16) == (IO_BASE >> 16);
+}
+PPC_ALWAYS_INLINE bool is_gather_pipe(u32 addr) { return (addr & 0xFFFFF000) == GATHER_PIPE_BASE; }
 
 template <typename T>
-inline T byteswap_value(T v) {
+PPC_ALWAYS_INLINE T byteswap_value(T v) {
   if constexpr (sizeof(T) == 1) {
     return v;
   } else if constexpr (sizeof(T) == 2) {
@@ -100,14 +114,14 @@ inline T byteswap_value(T v) {
 }
 
 template <typename T>
-inline T load_be(const u8* p) {
+PPC_ALWAYS_INLINE T load_be(const u8* p) {
   T v;
   std::memcpy(&v, p, sizeof(T));
   return byteswap_value(v);
 }
 
 template <typename T>
-inline void store_be(u8* p, T v) {
+PPC_ALWAYS_INLINE void store_be(u8* p, T v) {
   v = byteswap_value(v);
   std::memcpy(p, &v, sizeof(T));
 }
@@ -117,7 +131,7 @@ u64 io_read(u32 addr, u32 size);
 void io_write(u32 addr, u64 value, u32 size);
 
 template <Mem K, typename T>
-inline T read(u8* base, u32 addr) {
+PPC_ALWAYS_INLINE T read(u8* base, u32 addr) {
   if constexpr (K == Mem::Ram) {
     return load_be<T>(base + addr);
   } else if constexpr (K == Mem::Mmio || K == Mem::GatherPipe) {
@@ -130,7 +144,7 @@ inline T read(u8* base, u32 addr) {
 }
 
 template <Mem K, typename T>
-inline void write(u8* base, u32 addr, T value) {
+PPC_ALWAYS_INLINE void write(u8* base, u32 addr, T value) {
   if constexpr (K == Mem::Ram) {
     store_be<T>(base + addr, value);
   } else if constexpr (K == Mem::Mmio || K == Mem::GatherPipe) {
