@@ -59,6 +59,9 @@ struct Settings {
   bool even_pacing = false;  // show each frame at the game's next retrace (even, for FreeSync/G-Sync)
   bool slow_pc_mode = false;  // full speed on a slow PC, with fewer pictures (games/common/catch_up.h)
   GraphicsApi graphics_api = GraphicsApi::Auto;  // read at start-up: changes take effect when the game restarts
+  int brightness = 100;  // percent, 50 to 150
+  int contrast = 100;    // percent, 50 to 150
+  int vibrance = 100;    // percent, 0 to 200
 
   // [audio]
   int volume = 100;  // percent

@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <fstream>
 #include <sstream>
 #include <utility>
@@ -163,6 +164,18 @@ bool load_settings(const std::string& path, Settings* settings, std::string* err
   s.slow_pc_mode = video["slow_pc_mode"].value_or(s.slow_pc_mode);
   if (const auto api = video["graphics_api"].value<std::string>(); api && !parse_graphics_api(*api, &s.graphics_api))
     warn("unknown graphics_api \"" + *api + "\" (kept " + graphics_api_name(s.graphics_api) + ")");
+  auto load_percent = [&](const char* key, int& dst, int lo, int hi) {
+    const auto node = video[key];
+    if (!node) return;
+    if (const auto* v = node.as_integer()) {
+      dst = static_cast<int>(std::clamp<std::int64_t>(v->get(), lo, hi));
+    } else {
+      warn(std::string("invalid ") + key + " (kept " + std::to_string(dst) + ")");
+    }
+  };
+  load_percent("brightness", s.brightness, 50, 150);
+  load_percent("contrast", s.contrast, 50, 150);
+  load_percent("vibrance", s.vibrance, 0, 200);
   s.volume = std::clamp(root["audio"]["volume"].value_or(s.volume), 0, 100);
   const auto game = root["game"];
   s.free_play = game["free_play"].value_or(s.free_play);
@@ -225,6 +238,16 @@ bool save_settings(const std::string& path, const Settings& s, std::string* erro
          "graphics_api = \""
       << graphics_api_name(s.graphics_api)
       << "\"\n"
+         "# Picture adjustments, in percent (100 is unchanged).\n"
+         "brightness = "
+      << s.brightness
+      << "  # 50 to 150\n"
+         "contrast = "
+      << s.contrast
+      << "  # 50 to 150\n"
+         "vibrance = "
+      << s.vibrance
+      << "  # 0 to 200\n"
          "\n"
          "[audio]\n"
          "volume = "

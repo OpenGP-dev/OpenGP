@@ -49,6 +49,15 @@ struct Image {
   std::vector<u8> rgba;
 };
 
+// Picture adjustments applied when presenting and capturing the XFB (the
+// overlay is unaffected).
+struct Picture {
+  float brightness = 1.0f;  // 0.5..1.5
+  float contrast = 1.0f;    // 0.5..1.5
+  float vibrance = 1.0f;    // 0.0..2.0
+  bool operator==(const Picture&) const = default;
+};
+
 // Hands frames from the GX thread (gx::Gpu) to the render thread. wait_for_room()
 // blocks while the renderer is `max_pending` frames behind, which paces the
 // game.
@@ -127,6 +136,9 @@ class Renderer {
   // Waits for the display's refresh to present (else presents at once,
   // tearing if need be).
   void set_vsync(bool vsync);
+  // Picture adjustments applied when presenting and capturing the XFB.
+  void set_picture(Picture picture);
+  Picture picture() const { return picture_; }
   // Drawn over every presented frame (nullptr: nothing).
   void set_overlay(Overlay* overlay) { overlay_ = overlay; }
 
@@ -188,6 +200,7 @@ class Renderer {
   SDL_GPUDevice* device_ = nullptr;
   u32 shader_format_ = 0;  // the SDL_GPUShaderFormat the shaders are given in (SPIR-V, MSL or DXBC)
   Overlay* overlay_ = nullptr;
+  Picture picture_;
   u32 last_xfb_ = 0;  // texture handle of the last frame presented
   float last_aspect_ = 4.0f / 3.0f;
   u32 scale_ = 1, requested_scale_ = 1;

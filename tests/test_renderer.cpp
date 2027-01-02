@@ -14,8 +14,11 @@
 
 #include <SDL3/SDL.h>
 
+#include <array>
+#include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <string>
 
@@ -237,6 +240,153 @@ TEST_CASE("the preferred GPU API is tried first, and the others after it") {
     std::string error;
     REQUIRE_MESSAGE(renderer.init(nullptr, 1, &error, "opengl"), error);
     CHECK(std::string(renderer.driver()) == default_driver);
+  }
+  SDL_Quit();
+}
+
+TEST_CASE("picture adjustments transform the captured XFB") {
+  if (!SDL_Init(SDL_INIT_VIDEO)) {
+    MESSAGE("skipped: no video (" << SDL_GetError() << ")");
+    g_skipped = true;
+    return;
+  }
+  {
+    video::Renderer renderer;
+    std::string error;
+    if (!renderer.init(nullptr, 1, &error)) {
+      const bool no_device = error.starts_with("could not create a GPU device");
+      if (no_device) {
+        MESSAGE("skipped: " << error);
+        g_skipped = true;
+      } else {
+        FAIL(error);
+      }
+    } else {
+      // Clamping finite values and ignoring NaN / infinities.
+      renderer.set_picture({10.0f, -5.0f, 99.0f});
+      CHECK(renderer.picture() == video::Picture{1.5f, 0.5f, 2.0f});
+      renderer.set_picture({std::numeric_limits<float>::quiet_NaN(), 1.0f, std::numeric_limits<float>::infinity()});
+      CHECK(renderer.picture() == video::Picture{1.5f, 1.0f, 2.0f});
+      renderer.set_picture({});
+      CHECK(renderer.picture() == video::Picture{1.0f, 1.0f, 1.0f});
+
+      // 2x2 test texture: pure black, muted warm (180, 120, 100), dark grey (64), light grey (192).
+      constexpr u32 kPictureTexels[4] = {0xFF000000u, 0xFF6478B4u, 0xFF404040u, 0xFFC0C0C0u};
+      auto make_picture_frame = [&](bool upload) {
+        auto f = std::make_unique<gx::Frame>();
+        if (upload) {
+          f->texels.resize(sizeof(kPictureTexels));
+          std::memcpy(f->texels.data(), kPictureTexels, sizeof(kPictureTexels));
+          f->uploads.push_back({kTexture, 2, 2, 1, 0});
+        }
+        f->uniforms.push_back(texture_stage());
+        f->states = {draw_state(kWrite)};
+        quad(*f, 0, 0, 0, static_cast<float>(kWidth), static_cast<float>(kHeight), 0.5f);
+        gx::CopyCmd copy{};
+        copy.dest = kXfb;
+        copy.src_width = copy.width = kWidth;
+        copy.src_height = copy.height = kHeight;
+        copy.format = gx::CopyFormat::XFB;
+        copy.gamma = 1.0f;
+        copy.filter[1] = 64;
+        f->copies.push_back(copy);
+        f->commands.push_back({gx::Command::Type::Copy, 0});
+        f->xfb = kXfb;
+        f->xfb_width = kWidth;
+        f->xfb_height = kHeight;
+        return f;
+      };
+      auto render_with = [&](video::Picture p, bool upload) {
+        renderer.set_picture(p);
+        const auto frame = make_picture_frame(upload);
+        video::Image image;
+        renderer.render(*frame, &image, false);
+        REQUIRE(image.width == kWidth);
+        REQUIRE(image.height == kHeight);
+        return image;
+      };
+      auto pixel = [](const video::Image& image, u32 x, u32 y) {
+        const u8* p = &image.rgba[(std::size_t{y} * image.width + x) * 4];
+        return std::array<int, 4>{p[0], p[1], p[2], p[3]};
+      };
+      auto rgba_u32 = [](const video::Image& image, u32 x, u32 y) {
+        const u8* p = &image.rgba[(std::size_t{y} * image.width + x) * 4];
+        u32 v;
+        std::memcpy(&v, p, 4);
+        return v;
+      };
+
+      // Quadrant centres for the 2x2 texture stretched over the EFB.
+      constexpr u32 kBlackX = 160, kBlackY = 132;
+      constexpr u32 kMutedX = 480, kMutedY = 132;
+      constexpr u32 kDarkX = 160, kDarkY = 396;
+      constexpr u32 kLightX = 480, kLightY = 396;
+
+      // 1. Default Picture{1, 1, 1}: bit-exact match with EFB colours.
+      {
+        const video::Image img = render_with({1.0f, 1.0f, 1.0f}, true);
+        CHECK(rgba_u32(img, kBlackX, kBlackY) == kPictureTexels[0]);
+        CHECK(rgba_u32(img, kMutedX, kMutedY) == kPictureTexels[1]);
+        CHECK(rgba_u32(img, kDarkX, kDarkY) == kPictureTexels[2]);
+        CHECK(rgba_u32(img, kLightX, kLightY) == kPictureTexels[3]);
+      }
+
+      // 2. Brightness 0.5: pixels darken cleanly while pure black stays (0, 0, 0).
+      {
+        const video::Image img = render_with({0.5f, 1.0f, 1.0f}, false);
+        CHECK(pixel(img, kBlackX, kBlackY) == std::array<int, 4>{0, 0, 0, 255});
+        const auto muted = pixel(img, kMutedX, kMutedY);
+        CHECK(std::abs(muted[0] - 90) <= 1);
+        CHECK(std::abs(muted[1] - 60) <= 1);
+        CHECK(std::abs(muted[2] - 50) <= 1);
+        CHECK(muted[3] == 255);
+        const auto light = pixel(img, kLightX, kLightY);
+        CHECK(std::abs(light[0] - 96) <= 1);
+        CHECK(light[0] == light[1]);
+        CHECK(light[1] == light[2]);
+      }
+
+      // 3. Contrast 1.5: light pixels brighten and dark pixels darken around 0.5.
+      {
+        const video::Image img = render_with({1.0f, 1.5f, 1.0f}, false);
+        const auto dark = pixel(img, kDarkX, kDarkY);
+        const auto light = pixel(img, kLightX, kLightY);
+        CHECK(dark[0] < 64);
+        CHECK(std::abs(dark[0] - 32) <= 1);
+        CHECK(light[0] > 192);
+        CHECK(std::abs(light[0] - 224) <= 1);
+        CHECK(pixel(img, kBlackX, kBlackY) == std::array<int, 4>{0, 0, 0, 255});
+      }
+
+      // 4. Vibrance 0.0: coloured pixel becomes exact Rec.709 grayscale.
+      {
+        const video::Image img = render_with({1.0f, 1.0f, 0.0f}, false);
+        const auto gray = pixel(img, kMutedX, kMutedY);
+        CHECK(gray[0] == gray[1]);
+        CHECK(gray[1] == gray[2]);
+        const int want_luma = static_cast<int>(std::lround(0.2126 * 180.0 + 0.7152 * 120.0 + 0.0722 * 100.0));
+        CHECK(std::abs(gray[0] - want_luma) <= 1);
+        CHECK(gray[3] == 255);
+      }
+
+      // 5. Vibrance 1.5: muted colour gains saturation while grayscale stays grayscale.
+      {
+        const video::Image img = render_with({1.0f, 1.0f, 1.5f}, false);
+        const auto boosted = pixel(img, kMutedX, kMutedY);
+        CHECK(boosted[0] - boosted[2] > 180 - 100);
+        CHECK(std::abs(boosted[0] - 197) <= 1);
+        CHECK(std::abs(boosted[1] - 116) <= 1);
+        CHECK(std::abs(boosted[2] - 89) <= 1);
+        const auto dark = pixel(img, kDarkX, kDarkY);
+        const auto light = pixel(img, kLightX, kLightY);
+        CHECK(dark[0] == dark[1]);
+        CHECK(dark[1] == dark[2]);
+        CHECK(std::abs(dark[0] - 64) <= 1);
+        CHECK(light[0] == light[1]);
+        CHECK(light[1] == light[2]);
+        CHECK(std::abs(light[0] - 192) <= 1);
+      }
+    }
   }
   SDL_Quit();
 }

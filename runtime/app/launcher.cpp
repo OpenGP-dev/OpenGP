@@ -293,6 +293,9 @@ Settings settings_to_save(const Settings& file, const Settings& start, const Set
   OPENGP_KEEP_CHANGE(even_pacing);
   OPENGP_KEEP_CHANGE(slow_pc_mode);
   OPENGP_KEEP_CHANGE(graphics_api);
+  OPENGP_KEEP_CHANGE(brightness);
+  OPENGP_KEEP_CHANGE(contrast);
+  OPENGP_KEEP_CHANGE(vibrance);
   OPENGP_KEEP_CHANGE(volume);
   OPENGP_KEEP_CHANGE(free_play);
   OPENGP_KEEP_CHANGE(pause_in_menu);
@@ -863,6 +866,11 @@ int run(const Game& game, int argc, char** argv) {
       return start_failed("The game cannot draw: " + error + "\n\nOpenGP needs a graphics card and driver with " +
                           needed + ". Updating the graphics driver often helps.");
     }
+    auto picture_from = [](const Settings& s) {
+      return video::Picture{static_cast<float>(s.brightness) / 100.0f, static_cast<float>(s.contrast) / 100.0f,
+                            static_cast<float>(s.vibrance) / 100.0f};
+    };
+    renderer.set_picture(picture_from(settings));
     std::printf("  video:  %s%s\n", renderer.driver(), o.headless ? ", headless" : "");
     std::fflush(stdout);
 
@@ -949,6 +957,9 @@ int run(const Game& game, int argc, char** argv) {
         size_window(window, settings.window_width, settings.window_height);
       }
       if (settings.vsync != applied.vsync || applied_width < 0) renderer.set_vsync(settings.vsync);
+      if (settings.brightness != applied.brightness || settings.contrast != applied.contrast ||
+          settings.vibrance != applied.vibrance || applied_width < 0)
+        renderer.set_picture(picture_from(settings));
       if (g_audio_out && settings.volume != applied.volume) g_audio_out->set_volume(static_cast<float>(settings.volume) / 100.0f);
       if (game.set_free_play && settings.free_play != applied.free_play) game.set_free_play(machine.base(), settings.free_play);
       if (settings.card != applied.card) machine.cards().hold(settings.card);
