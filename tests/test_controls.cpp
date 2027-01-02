@@ -7,11 +7,13 @@
 
 #include <SDL3/SDL.h>
 
-#include <filesystem>
+#include <clocale>
 #include <cstdlib>
+#include <filesystem>
 #include <fstream>
 #include <iterator>
 #include <limits>
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -230,6 +232,130 @@ TEST_CASE("a bad entry costs only itself, and a broken file is kept aside") {
   CHECK_FALSE(again.load(broken.string(), &error));
   CHECK(fs::exists(fs::path(broken.string() + ".bad")));
   CHECK(again.bindings(Kind::Keyboard, control("gas")) == Names{"Up", "W"});
+}
+
+namespace {
+
+// Switches LC_NUMERIC to a comma-decimal locale for the scope and restores it on exit.
+struct CommaLocaleGuard {
+  std::string previous;
+  std::string active;
+
+  CommaLocaleGuard() {
+    if (const char* current = std::setlocale(LC_NUMERIC, nullptr)) previous = current;
+    static constexpr const char* kCandidates[] = {
+        "pt_BR.UTF-8", "de_DE.UTF-8", "fr_FR.UTF-8", "es_ES.UTF-8", "it_IT.UTF-8", "nl_NL.UTF-8",
+        "de_DE",       "fr_FR",       "pt-BR",       "de-DE",       "fr-FR",
+    };
+    for (const char* name : kCandidates) {
+      if (std::setlocale(LC_NUMERIC, name) != nullptr) {
+        const std::lconv* conv = std::localeconv();
+        if (conv && conv->decimal_point && std::string(conv->decimal_point) == ",") {
+          active = name;
+          return;
+        }
+      }
+    }
+    if (!previous.empty()) std::setlocale(LC_NUMERIC, previous.c_str());
+  }
+
+  ~CommaLocaleGuard() {
+    if (!previous.empty()) std::setlocale(LC_NUMERIC, previous.c_str());
+  }
+
+  CommaLocaleGuard(const CommaLocaleGuard&) = delete;
+  CommaLocaleGuard& operator=(const CommaLocaleGuard&) = delete;
+};
+
+}  // namespace
+
+TEST_CASE("saved numeric settings avoid negative zero and match fixed-point rounding") {
+  const fs::path path = temp_file("numbers.toml");
+  HostInput in;
+  std::string error;
+  REQUIRE_MESSAGE(in.load(path.string(), &error), error);
+
+  in.set_deadzone(Kind::Gamepad, -0.0f);
+  in.set_deadzone(Kind::Joystick, 0.126f);
+  in.set_steer_speed(3.554f);
+  in.set_force_feedback(-0.0f);
+  in.set_wheel_rotation(540.4f);
+  in.set_wheel_range(270.6f);
+  REQUIRE_MESSAGE(in.save(&error), error);
+
+  std::ifstream f(path);
+  const std::string text((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+  CHECK(text.find("-0.00") == std::string::npos);
+  CHECK(text.find("-0\n") == std::string::npos);
+  CHECK(text.find("\ndeadzone = 0.00\n") != std::string::npos);
+  CHECK(text.find("\ndeadzone = 0.13\n") != std::string::npos);
+  CHECK(text.find("\nspeed = 3.55\n") != std::string::npos);
+  CHECK(text.find("\nrotation = 540\n") != std::string::npos);
+  CHECK(text.find("\nrange = 271\n") != std::string::npos);
+  CHECK(text.find("\nstrength = 0.00\n") != std::string::npos);
+
+  HostInput again;
+  error.clear();
+  REQUIRE_MESSAGE(again.load(path.string(), &error), error);
+  CHECK(error.empty());
+  CHECK(again.deadzone(Kind::Gamepad) == doctest::Approx(0.0f));
+  CHECK(again.deadzone(Kind::Joystick) == doctest::Approx(0.13f));
+  CHECK(again.steer_speed() == doctest::Approx(3.55f));
+  CHECK(again.force_feedback() == doctest::Approx(0.0f));
+  CHECK(again.wheel_rotation() == doctest::Approx(540.0f));
+  CHECK(again.wheel_range() == doctest::Approx(271.0f));
+}
+
+TEST_CASE("saving and loading controls stays valid under a decimal-comma locale (issue #89)") {
+  CommaLocaleGuard locale;
+  if (locale.active.empty()) {
+    MESSAGE("no comma-decimal locale installed on this host; skipping");
+    return;
+  }
+  CHECK(std::string(std::localeconv()->decimal_point) == ",");
+
+  const fs::path path = temp_file("comma-locale.toml");
+  fs::remove(fs::path(path.string() + ".bad"));
+  HostInput in;
+  std::string error;
+  REQUIRE_MESSAGE(in.load(path.string(), &error), error);
+
+  in.set_deadzone(Kind::Gamepad, 0.34f);
+  in.set_deadzone(Kind::Joystick, 0.05f);
+  in.set_steer_speed(3.75f);
+  in.set_force_feedback(1.25f);
+  in.set_wheel_rotation(1080.0f);
+  in.set_wheel_range(270.0f);
+  REQUIRE_MESSAGE(in.save(&error), error);
+
+  std::ifstream f(path);
+  const std::string text((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+  CHECK(text.find("\ndeadzone = 0.34\n") != std::string::npos);
+  CHECK(text.find("\ndeadzone = 0.05\n") != std::string::npos);
+  CHECK(text.find("\nspeed = 3.75\n") != std::string::npos);
+  CHECK(text.find("\nrotation = 1080\n") != std::string::npos);
+  CHECK(text.find("\nrange = 270\n") != std::string::npos);
+  CHECK(text.find("\nstrength = 1.25\n") != std::string::npos);
+
+  std::istringstream lines(text);
+  for (std::string line; std::getline(lines, line);) {
+    if (line.rfind("deadzone =", 0) == 0 || line.rfind("speed =", 0) == 0 || line.rfind("rotation =", 0) == 0 ||
+        line.rfind("range =", 0) == 0 || line.rfind("strength =", 0) == 0) {
+      CHECK_MESSAGE(line.find(',') == std::string::npos, line);
+    }
+  }
+
+  HostInput again;
+  error.clear();
+  REQUIRE_MESSAGE(again.load(path.string(), &error), error);
+  CHECK(error.empty());
+  CHECK_FALSE(fs::exists(fs::path(path.string() + ".bad")));
+  CHECK(again.deadzone(Kind::Gamepad) == doctest::Approx(0.34f));
+  CHECK(again.deadzone(Kind::Joystick) == doctest::Approx(0.05f));
+  CHECK(again.steer_speed() == doctest::Approx(3.75f));
+  CHECK(again.force_feedback() == doctest::Approx(1.25f));
+  CHECK(again.wheel_rotation() == doctest::Approx(1080.0f));
+  CHECK(again.wheel_range() == doctest::Approx(270.0f));
 }
 
 // ---- Pedals (an SDL virtual joystick) ----
