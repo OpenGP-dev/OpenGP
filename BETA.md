@@ -1,39 +1,44 @@
 # OpenGP beta
 
-A test build of OpenGP 1.1.3 with four fixes for slower and older PCs. If OpenGP already runs well on your PC, you don't need it. Fixes may not work, or may break something else.
-
-New in 1.1.3.2: **Faster drawing**, and the launcher and the games now say when you're on a beta.
-
-Report in the fix's issue whether it worked, your PC (processor, graphics card and operating system) and the version the launcher shows.
+A test build on top of OpenGP 1.1.4 bundling major performance and responsiveness improvements across the whole runtime, renderer, audio engine, disc loader, networking, and installer. Because so many parts changed at once, we are testing it on beta first before bringing it to the main release.
 
 If you download it from this page instead of through the launcher, unpack it into a new folder so your own OpenGP and saves stay untouched.
 
+## What's new in 1.1.4.1
+
+- **Faster GPU rendering & macOS startup:** Specialized fast TEV shaders and compact vertex uploads for common draw states, plus precompiled Metal shaders (`.metallib`) on macOS so cold launches skip runtime shader compilation.
+- **Faster graphics pipeline ([#14](https://github.com/OpenGP-dev/OpenGP/issues/14), [#16](https://github.com/OpenGP-dev/OpenGP/issues/16)):** Lock-free GX FIFO ring buffer, 4-wide SIMD vertex transforms and culling, and faster texture decoding.
+- **Faster loading screens ([#17](https://github.com/OpenGP-dev/OpenGP/issues/17)):** Native zlib `.tpl` decompression and O(1) disc filesystem (FST) path lookup.
+- **Faster game CPU, hardware & boot:** Inlined PowerPC hot ops, faster exception/threading/timer/MMIO paths, and faster native disc boot.
+- **Faster disc loading:** Zero-copy memory-mapped ISO reading, parallel CHD preloading, an LRU CHD hunk cache, and hardware-accelerated SHA-1.
+- **Faster audio mixing:** Bit-exact fast AX DSP mixing, bulk ARAM DMA, cached audio device handling, and buffered WAV recording.
+- **Lower CPU use & snappier background work:** Adaptive main-loop pacing when idle, faster input polling, faster webcam/JPEG/PNG/Shift-JIS/ghost handling, non-blocking online request batching, event-driven Link cabinet discovery, cached Mario Card folders, and buffered EXI backup RAM.
+- **Faster game installs & updates:** Faster recompiler code generation/disassembly and hardware-accelerated SHA-256 in the installer.
+
 ## To test
 
-### Faster drawing ([#85](https://github.com/OpenGP-dev/OpenGP/issues/85))
+- **Graphics parity (GP 1 & GP 2):** Race several courses (including foggy, night, and busy tracks), take a camera photo, and watch attract demos.
+  - **Check for:** Wrong colours, missing or flickering karts, shadows, fog, transparency, UI elements, or photo screens.
+- **macOS cold startup & Metal shaders:** Launch GP 1 and GP 2 from cold start on Apple Silicon.
+  - **Check for:** Faster startup, no shader errors in the console, and identical visuals to 1.1.4.
+- **Loading screens & ISO/CHD startup:** Boot both ISO and CHD images and load into cups, courses, and Time Attack.
+  - **Check for:** Faster boot and course transitions, with no corrupt textures, missing assets, or hangs.
+- **Audio quality & sync:** Play races, menus, music, and sound effects (and test WAV dumping if you use it).
+  - **Check for:** Crackles, pitch/volume differences, dropouts, or desync.
+- **Slow PC mode:** If you use **Slow PC mode** (Escape > **Video**), race with it on and off on GP 1 and GP 2.
+  - **Check for:** Proper pacing without broken frames, wrong shadows/photos, or hangs.
+- **Linked cabinets & online Time Attack:** Link two or more cabinets (local or LAN) and play Time Attack with online ranking & ghosts enabled.
+  - **Check for:** Reliable cabinet discovery, smooth linked races without disconnects or desyncs, and Time Attack times/ghosts saving and submitting cleanly.
+- **Mario Cards & in-game menu:** Create, switch, and save Mario Cards, and open/close the Escape menu during races.
+  - **Check for:** Card list updates cleanly, card saves and cabinet settings persist after closing the game, and no menu stutter or clipping issues.
 
-For PCs where busy races drop to half speed. OpenGP now prepares the picture on a second processor core while the game runs, and does it in fewer steps. Thank you to iuridiniz, who wrote it.
+## Reporting issues
 
-- **Test:** Nothing to turn on, and it runs on every PC. With **Slow PC mode** off, race a busy course on GP 1 and GP 2 (if you have both) and compare the speed with 1.1.3.
-- **Check for:** Wrong or flickering pictures (karts, items, shadows, photo screens), stutter, and freezes. If the game stops responding, attach `user/hang-report.txt`.
+When reporting a bug or confirming how this build runs, please include:
 
-### Slow PC mode ([#80](https://github.com/OpenGP-dev/OpenGP/issues/80))
-
-For PCs that run races in slow motion. It keeps the game at full speed, or closer to it, by drawing fewer pictures per second, so a less smooth picture is normal and not a fault. It does nothing while cabinets are linked.
-
-- **Turn on:** Off by default. In the game, open the menu with Escape, go to the **Video** tab and turn on **Slow PC mode**, or set `slow_pc_mode = true` under `[video]` in `user/settings.toml`. The launcher's Settings don't have it yet.
-- **Test:** Race the same course with it on and off (on GP 1 and GP 2 if you have both). Time a lap with a stopwatch and compare with the game's lap time: with the mode on, both should match or be much closer.
-- **Check for:** Wrong pictures (shadows, photo screens, the picture while a race loads) and races that run too fast.
-
-### Faster on CPUs without FMA3 ([#80](https://github.com/OpenGP-dev/OpenGP/issues/80))
-
-For processors without FMA3 (a processor feature): Intel before Haswell (3rd generation Core and older), Pentiums and Celerons before Alder Lake, and older AMD processors.
-
-- **Test:** Nothing to turn on. With **Slow PC mode** off, compare race speed with 1.1.3. Everything else should work the same, including linked races with other PCs.
-
-### First-generation GCN Radeon cards on Linux ([#81](https://github.com/OpenGP-dev/OpenGP/issues/81))
-
-For AMD cards such as the Radeon HD 7700 to 7900, R7 240, R7 250 and R9 270 to 280, on Linux with Mesa's driver (RADV), where OpenGP said it found no graphics card or drew slowly on the processor.
-
-- **Test:** Nothing to turn on. Start a game without any workaround. It should start and print a line in the console with the card's name saying it is untested. Report how the menus and a race look.
-- **Other cards and Windows:** Nothing should change on other cards; report it if the game picks another card or prints that line. On Windows, a PC whose only Vulkan driver draws with the processor now uses Direct3D 12 instead.
+- Your PC specs (processor, graphics card, and operating system) and the version shown in the launcher (`1.1.4.1 beta`).
+- `user/hang-report.txt` or `user/crash-report.txt` if the game stops responding or crashes.
+- If you spot a visual or loading regression, try reproducing it with these diagnostic environment variables and mention whether any of them makes the issue go away:
+  - `OPENGP_TEV_UBERSHADER=1` — forces the general 16-stage TEV shader instead of the specialized fast shaders.
+  - `OPENGP_METAL_MSL=1` — compiles Metal shaders from MSL at runtime instead of using the precompiled `.metallib` (macOS).
+  - `OPENGP_NO_ZLIB_HLE=1` — disables native zlib decompression and runs the game's original PowerPC decompressor.
