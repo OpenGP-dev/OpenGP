@@ -7,8 +7,12 @@
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <doctest.h>
 
+#include <array>
+#include <atomic>
 #include <chrono>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <functional>
 #include <initializer_list>
 #include <string>
@@ -24,13 +28,20 @@
 #endif
 #include <process.h>
 #include <winsock2.h>
+#include <ws2tcpip.h>
 #else
 #include <arpa/inet.h>
 #include <netinet/in.h>
+#include <poll.h>
 #include <sys/socket.h>
 #include <unistd.h>
 #endif
 
+#include "disc/disc.h"
+#include "hw/hardware.h"
+#include "ppc/memory.h"
+#include "test_temp.h"
+#include "triforce/mediaboard.h"
 #include "triforce/network.h"
 
 using namespace gekko;
@@ -380,4 +391,175 @@ TEST_CASE("the link takes beacons and connections from local networks only") {
   // A network wider than a /8 (an odd netmask) never lets the internet in.
   const std::vector<triforce::Subnet> wide = {{ipv4("26.10.20.30"), 0}, {ipv4("26.10.20.30"), 0xFE000000}};
   for (const char* a : {"8.8.8.8", "27.1.2.3"}) CHECK_MESSAGE(!link_allows(ipv4(a), true, wide), a);
+}
+
+TEST_CASE("MediaBoard 128-byte NETWORK_BUFFER writes do not touch trinetcfg.bin, while NETWORK_COMMAND does") {
+  ppc::GuestMemory mem;
+  std::string err;
+  REQUIRE(mem.init(24 * 1024 * 1024, &err));
+  hw::Hardware hw(mem.base(), mem.mem1_size());
+  disc::Image disc;
+  disc.set_game_id("GGPE02");
+  const auto dir = opengp_test::temp_dir("mediaboard_netcfg");
+  triforce::MediaBoard mb(hw, disc, dir.string());
+
+  std::memset(hw.ram(0x80000000, 12), 0, 12);
+  u8* src = hw.ram(0x80001000, 0x100);
+  u8* dst = hw.ram(0x80002000, 0x100);
+
+  // 128-byte payload writes to ALL FIVE NETWORK_BUFFER ranges and ALLNET ranges
+  // must NOT touch trinetcfg.bin, while reading NETWORK_BUFFER returns the payload.
+  for (u32 i = 0; i < 0x80; ++i) src[i] = static_cast<u8>(0x50 + (i & 0x3F));
+  for (const u32 buf_addr : {0x1FA00000u, 0x1FD00000u, 0x89100000u, 0x89180000u, 0x1FB00000u, 0x1EFF8000u, 0x89010000u}) {
+    std::array<u32, 3> cmd = {0x000000AAu, buf_addr >> 2, 0x80u};  // DI_WRITE
+    u32 imm = 0;
+    CHECK(mb.execute(cmd, imm, 0x80001000u, 0x80u));
+  }
+  const auto cfg_path = dir / "trinetcfg.bin";
+  CHECK(std::filesystem::file_size(cfg_path) == 0);
+  {
+    std::memset(dst, 0, 0x80);
+    std::array<u32, 3> cmd = {0x000000A8u, 0x89100000u >> 2, 0x80u};  // DI_READ
+    u32 imm = 0;
+    CHECK(mb.execute(cmd, imm, 0x80002000u, 0x80u));
+    CHECK(std::memcmp(dst, src, 0x80) == 0);
+  }
+
+  // Legitimate 128-byte netcfg writes (offset 0, NETWORK_COMMAND_ADDRESS1, and
+  // NETWORK_COMMAND_ADDRESS2) MUST all persist to trinetcfg.bin.
+  u8 tag = 1;
+  for (const u32 cfg_addr : {0x00000000u, 0x1F800200u, 0x89040200u}) {
+    for (u32 i = 0; i < 0x80; ++i) src[i] = static_cast<u8>(tag + (i & 0x1F));
+    std::array<u32, 3> cmd = {0x000000AAu, cfg_addr >> 2, 0x80u};  // DI_WRITE
+    u32 imm = 0;
+    CHECK(mb.execute(cmd, imm, 0x80001000u, 0x80u));
+    CHECK(std::filesystem::file_size(cfg_path) == 0x80);
+    std::ifstream f(cfg_path, std::ios::binary);
+    u8 on_disk[0x80]{};
+    f.read(reinterpret_cast<char*>(on_disk), sizeof(on_disk));
+    CHECK(std::memcmp(on_disk, src, 0x80) == 0);
+    ++tag;
+  }
+}
+
+TEST_CASE("slow-peer stream backpressure preserves exact byte order across Socket::queued") {
+  std::vector<u8> memory(0x40000, 0);
+  triforce::Network net([&](u32 a) {
+    return a >= 0x1000 && a < 0x1000 + memory.size() ? std::span<u8>(memory).subspan(a - 0x1000) : std::span<u8>();
+  });
+  auto at = [&](u32 a) -> u8* { return &memory[a - 0x1000]; };
+  auto run = [&](u16 cmd, std::initializer_list<u32> params) {
+    const std::vector<u32> p(params);
+    return net.execute(cmd, p);
+  };
+  auto put_addr = [&](u32 a, u32 ip, u16 port) {
+    u8* p = at(a);
+    std::memset(p, 0, 16);
+    p[0] = 16, p[1] = 2, p[2] = static_cast<u8>(port >> 8), p[3] = static_cast<u8>(port);
+    p[4] = static_cast<u8>(ip >> 24), p[5] = static_cast<u8>(ip >> 16), p[6] = static_cast<u8>(ip >> 8),
+        p[7] = static_cast<u8>(ip);
+  };
+
+  const auto lfd = ::socket(AF_INET, SOCK_STREAM, 0);
+  sockaddr_in sa{};
+  sa.sin_family = AF_INET;
+  sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  socklen_t ssz = sizeof(sa);
+  REQUIRE(::bind(lfd, reinterpret_cast<const sockaddr*>(&sa), sizeof(sa)) == 0);
+  REQUIRE(::getsockname(lfd, reinterpret_cast<sockaddr*>(&sa), &ssz) == 0);
+  REQUIRE(::listen(lfd, 4) == 0);
+  const u16 port = ntohs(sa.sin_port);
+
+  net.add_route({0xC0A81D97, 5000}, {0x7F000001, port});
+  const u32 cfd = run(triforce::NET_SOCKET, {2, 1, 0});
+  REQUIRE(cfd != kError);
+  put_addr(0x1000, 0xC0A81D97, 5000);
+  REQUIRE(run(triforce::NET_CONNECT, {cfd, 0x1000, 16}) == 0);
+
+  const auto pfd = ::accept(lfd, nullptr, nullptr);
+  int small = 4096;
+  ::setsockopt(pfd, SOL_SOCKET, SO_RCVBUF, reinterpret_cast<const char*>(&small), sizeof(small));
+  // Disable Nagle so small slow-peer drains don't hit Linux's 40 ms delayed-ACK stall.
+  std::memset(at(0x1300), 0, 4);
+  at(0x1300)[0] = 1;
+  REQUIRE(run(triforce::NET_SET_SOCK_OPT, {cfd, 6, 1, 0x1300, 4}) == 0);
+
+  // Stream 512 KiB of deterministic bytes while draining in 2 KiB chunks
+  // so Socket::queued buffers, advances queued_offset, and compacts repeatedly.
+  constexpr std::size_t kTotal = 512 * 1024;
+  constexpr u32 kChunk = 16384;
+  std::vector<u8> expected(kTotal);
+  for (std::size_t i = 0; i < kTotal; ++i) expected[i] = static_cast<u8>((i * 31 + 7) & 0xFF);
+
+  std::vector<u8> received;
+  received.reserve(kTotal);
+  std::size_t sent = 0;
+  std::memset(at(0x1200), 0, 8);  // 0ms timeout
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(15);
+  while (received.size() < kTotal && std::chrono::steady_clock::now() < deadline) {
+    if (sent < kTotal && sent - received.size() < 256 * 1024) {
+      const u32 n = static_cast<u32>(std::min<std::size_t>(kChunk, kTotal - sent));
+      std::memcpy(at(0x2000), expected.data() + sent, n);
+      REQUIRE(run(triforce::NET_SEND, {cfd, 0x2000, n}) == n);
+      sent += n;
+    }
+    std::memset(at(0x1100), 0, 32);
+    at(0x1100)[cfd / 8] = static_cast<u8>(1 << (cfd % 8));
+    (void)run(triforce::NET_SELECT, {64, 0x1100, 0, 0, 0x1200});
+
+    char rbuf[2048];
+#ifdef _WIN32
+    WSAPOLLFD rp{pfd, POLLRDNORM, 0};
+    if (WSAPoll(&rp, 1, 5) > 0) {
+#else
+    pollfd rp{pfd, POLLIN, 0};
+    if (::poll(&rp, 1, 5) > 0) {
+#endif
+      const auto r = ::recv(pfd, rbuf, static_cast<int>(sizeof(rbuf)), 0);
+      REQUIRE(r > 0);
+      received.insert(received.end(), reinterpret_cast<const u8*>(rbuf), reinterpret_cast<const u8*>(rbuf) + r);
+    }
+  }
+  REQUIRE(received.size() == kTotal);
+  CHECK(received == expected);
+
+  CHECK(run(triforce::NET_CLOSESOCKET, {cfd}) == 0);
+  close_socket(pfd);
+  close_socket(lfd);
+}
+
+TEST_CASE("Network::stop_link cancels a blocking select() promptly") {
+  std::vector<u8> memory(0x4000, 0);
+  triforce::Network net([&](u32 a) {
+    return a >= 0x1000 && a < 0x1000 + memory.size() ? std::span<u8>(memory).subspan(a - 0x1000) : std::span<u8>();
+  });
+  auto at = [&](u32 a) -> u8* { return &memory[a - 0x1000]; };
+  auto run = [&](u16 cmd, std::initializer_list<u32> params) {
+    const std::vector<u32> p(params);
+    return net.execute(cmd, p);
+  };
+
+  const u32 fd = run(triforce::NET_SOCKET, {2, 1, 0});
+  REQUIRE(fd != kError);
+  u8* addr = at(0x1000);
+  std::memset(addr, 0, 16);
+  addr[0] = 16, addr[1] = 2;  // AF_INET, port 0 (ephemeral)
+  REQUIRE(run(triforce::NET_BIND, {fd, 0x1000, 16}) == 0);
+  REQUIRE(run(triforce::NET_LISTEN, {fd, 1}) == 0);
+  std::memset(at(0x1100), 0, 32);
+  at(0x1100)[fd / 8] = static_cast<u8>(1 << (fd % 8));
+  // 2-second timeout (little-endian seconds = 2, usec = 0)
+  std::memset(at(0x1200), 0, 8);
+  at(0x1200)[0] = 2;
+
+  std::chrono::steady_clock::time_point stopped_at;
+  std::thread stopper([&] {
+    std::this_thread::sleep_for(std::chrono::milliseconds(30));
+    stopped_at = std::chrono::steady_clock::now();
+    net.stop_link();
+  });
+  CHECK(run(triforce::NET_SELECT, {64, 0x1100, 0, 0, 0x1200}) == 0);
+  const auto elapsed = std::chrono::steady_clock::now() - stopped_at;
+  stopper.join();
+  CHECK(elapsed < std::chrono::milliseconds(300));
 }

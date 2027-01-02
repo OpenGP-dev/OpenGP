@@ -174,21 +174,21 @@ MediaBoard::MediaBoard(hw::Hardware& hw, const disc::Image& disc, const std::str
   dimm_.open(user_dir + "/tridimm_" + id + ".bin");
   backup_.open(user_dir + "/backup_" + id + ".bin");
 
-  auto add = [this](u32 start, u32 size, std::span<u8> buffer) {
-    ranges_.push_back({start, std::min<u32>(size, static_cast<u32>(buffer.size())), buffer.data(), buffer.size()});
+  auto add = [this](u32 start, u32 size, std::span<u8> buffer, RangeKind kind) {
+    ranges_.push_back({start, std::min<u32>(size, static_cast<u32>(buffer.size())), buffer.data(), buffer.size(), kind});
   };
-  add(DIMM_COMMAND_VERSION1, 0x40, media_buffer_);
-  add(DIMM_COMMAND_VERSION2, 0x60, media_buffer_);
-  add(DIMM_COMMAND_VERSION2_2, 0x220, media_buffer_);
-  add(NETWORK_COMMAND_ADDRESS1, 0x1040, network_command_buffer_);
-  add(NETWORK_COMMAND_ADDRESS2, 0x40000, network_command_buffer_);
-  add(NETWORK_BUFFER_ADDRESS1, 0x10000, network_buffer_);
-  add(NETWORK_BUFFER_ADDRESS2, 0x10000, network_buffer_);
-  add(NETWORK_BUFFER_ADDRESS3, 0x50000, network_buffer_);
-  add(NETWORK_BUFFER_ADDRESS4, 0xC0000, network_buffer_);
-  add(NETWORK_BUFFER_ADDRESS5, 0x10000, network_buffer_);
-  add(ALLNET_SETTINGS, 0x8000, allnet_settings_);
-  add(ALLNET_BUFFER, 0x1000, allnet_buffer_);
+  add(DIMM_COMMAND_VERSION1, 0x40, media_buffer_, RangeKind::Media);
+  add(DIMM_COMMAND_VERSION2, 0x60, media_buffer_, RangeKind::Media);
+  add(DIMM_COMMAND_VERSION2_2, 0x220, media_buffer_, RangeKind::Media);
+  add(NETWORK_COMMAND_ADDRESS1, 0x1040, network_command_buffer_, RangeKind::NetworkCommand);
+  add(NETWORK_COMMAND_ADDRESS2, 0x40000, network_command_buffer_, RangeKind::NetworkCommand);
+  add(NETWORK_BUFFER_ADDRESS1, 0x10000, network_buffer_, RangeKind::NetworkBuffer);
+  add(NETWORK_BUFFER_ADDRESS2, 0x10000, network_buffer_, RangeKind::NetworkBuffer);
+  add(NETWORK_BUFFER_ADDRESS3, 0x50000, network_buffer_, RangeKind::NetworkBuffer);
+  add(NETWORK_BUFFER_ADDRESS4, 0xC0000, network_buffer_, RangeKind::NetworkBuffer);
+  add(NETWORK_BUFFER_ADDRESS5, 0x10000, network_buffer_, RangeKind::NetworkBuffer);
+  add(ALLNET_SETTINGS, 0x8000, allnet_settings_, RangeKind::AllNet);
+  add(ALLNET_BUFFER, 0x1000, allnet_buffer_, RangeKind::AllNet);
 }
 
 MediaBoard::~MediaBoard() {
@@ -206,10 +206,15 @@ u16 MediaBoard::mb16_at(u32 byte_offset) const {
   return static_cast<u16>(media_buffer_[byte_offset] | (media_buffer_[byte_offset + 1] << 8));
 }
 
-std::span<u8> MediaBoard::span_for(u32 offset) {
+const MediaBoard::Range* MediaBoard::find_range(u32 offset) const {
   for (const Range& r : ranges_) {
-    if (offset >= r.start && offset < r.start + r.size) return std::span{r.buffer, r.buffer_size}.subspan(offset - r.start);
+    if (offset >= r.start && offset - r.start < r.size) return &r;
   }
+  return nullptr;
+}
+
+std::span<u8> MediaBoard::span_for(u32 offset) {
+  if (const Range* r = find_range(offset)) return std::span{r->buffer, r->buffer_size}.subspan(offset - r->start);
   return {};
 }
 
@@ -301,16 +306,6 @@ bool MediaBoard::read(u32 offset, u32 address, u32 length) {
     return true;
   }
 
-  // The 128-byte read after GetNetworkConfig returns the network configuration.
-  if (netconfig_read_pending_ && length == 0x80 && !span_for(offset).empty()) {
-    netconfig_read_pending_ = false;
-    u8 config[0x80];
-    netcfg_.read(0, config, sizeof(config));
-    if (config[0] == 0) config[0] = 2;  // a menu table index; entry 0 is invalid
-    if (u8* dst = guest(address, sizeof(config))) std::memcpy(dst, config, sizeof(config));
-    return true;
-  }
-
   // Both Execute paths answer through the media buffer; each keeps its own copy.
   if (offset == DIMM_COMMAND_VERSION2 && length == 0x20) {
     if (u8* dst = guest(address, 0x20)) std::memcpy(dst, exec1_response_.data(), 0x20);
@@ -321,8 +316,20 @@ bool MediaBoard::read(u32 offset, u32 address, u32 length) {
     return true;
   }
 
-  if (const auto span = span_for(offset); !span.empty()) {
-    if (u8* dst = guest(address, length); dst && length <= span.size()) std::memcpy(dst, span.data(), length);
+  if (const Range* r = find_range(offset)) {
+    // The 128-byte read after GetNetworkConfig returns the network configuration.
+    if (netconfig_read_pending_ && (r->kind == RangeKind::NetworkCommand || r->kind == RangeKind::Media) &&
+        length == 0x80) {
+      netconfig_read_pending_ = false;
+      u8 config[0x80];
+      netcfg_.read(0, config, sizeof(config));
+      if (config[0] == 0) config[0] = 2;  // a menu table index; entry 0 is invalid
+      if (u8* dst = guest(address, sizeof(config))) std::memcpy(dst, config, sizeof(config));
+      return true;
+    }
+    const u32 rel = offset - r->start;
+    const std::size_t avail = r->buffer_size - rel;
+    if (u8* dst = guest(address, length); dst && length <= avail) std::memcpy(dst, r->buffer + rel, length);
     return true;
   }
 
@@ -371,10 +378,16 @@ void MediaBoard::write(u32 offset, u32 address, u32 length) {
 
   if (offset == DIMM_COMMAND_EXECUTE1 && length == 0x20 && src[0] == 1) return execute1();
 
-  if (const auto span = span_for(offset); !span.empty()) {
-    // SET IP ADDRESS: the configuration arrives before its command.
-    if (length == 0x80 && src[0] != 0) netcfg_.write(0, src, length);
-    if (length <= span.size()) std::memcpy(span.data(), src, length);
+  if (const Range* r = find_range(offset)) {
+    const u32 rel = offset - r->start;
+    const std::size_t avail = r->buffer_size - rel;
+    // SET IP ADDRESS: the 128-byte network configuration arrives in the command
+    // buffer before its command. Socket payload buffers (NETWORK_BUFFER*) and
+    // ALL.Net ranges carry arbitrary data and must never flush to trinetcfg.bin.
+    if ((r->kind == RangeKind::NetworkCommand || r->kind == RangeKind::Media) && length == 0x80 && length <= avail &&
+        src[0] != 0)
+      netcfg_.write(0, src, length);
+    if (length <= avail) std::memcpy(r->buffer + rel, src, length);
     return;
   }
 

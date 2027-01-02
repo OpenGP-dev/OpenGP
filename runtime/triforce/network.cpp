@@ -6,6 +6,7 @@
 #include "triforce/network.h"
 
 #include <algorithm>
+#include <bit>
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
@@ -226,6 +227,8 @@ u32 le32(const u8* p) { return u32{p[0]} | (u32{p[1]} << 8) | (u32{p[2]} << 16) 
 void put_le32(u8* p, u32 v) {
   p[0] = static_cast<u8>(v), p[1] = static_cast<u8>(v >> 8), p[2] = static_cast<u8>(v >> 16), p[3] = static_cast<u8>(v >> 24);
 }
+u64 le64(const u8* p) { return u64{le32(p)} | (u64{le32(p + 4)} << 32); }
+void put_le64(u8* p, u64 v) { put_le32(p, static_cast<u32>(v)), put_le32(p + 4, static_cast<u32>(v >> 32)); }
 
 // Socket types and options: BSD's values.
 constexpr u32 kGuestStream = 1, kGuestDatagram = 2;
@@ -434,6 +437,7 @@ struct Network::Socket {
   bool accepted = false;       // ... which it made
   std::vector<Incoming> incoming;
   std::string queued;          // bytes the game sent that the host could not take yet (stream sockets)
+  std::size_t queued_offset = 0;
   u64 sent = 0, received = 0;  // bytes, for the log
 
   ~Socket() {
@@ -442,6 +446,28 @@ struct Network::Socket {
   }
   // Bytes the service has for the game.
   std::size_t pending() const { return service ? service->out_.size() - service->out_pos_ : 0; }
+  std::size_t queued_size() const { return queued.size() - queued_offset; }
+  const char* queued_data() const { return queued.data() + queued_offset; }
+  void clear_queued() {
+    queued.clear();
+    queued_offset = 0;
+  }
+  void consume_queued(std::size_t n) {
+    queued_offset += n;
+    if (queued_offset >= queued.size()) {
+      clear_queued();
+    } else if (queued_offset >= 4096 && queued_offset * 2 >= queued.size()) {
+      queued.erase(0, queued_offset);
+      queued_offset = 0;
+    }
+  }
+  void append_queued(const char* src, std::size_t n) {
+    if (queued_offset > 0 && queued.size() + n > kMaxQueued) {
+      queued.erase(0, queued_offset);
+      queued_offset = 0;
+    }
+    queued.append(src, n);
+  }
 };
 
 // Finding the other cabinets: the beacons. They run on a thread of their own
@@ -742,6 +768,7 @@ Network::Network(std::function<std::span<u8>(u32)> memory) : memory_(std::move(m
 }
 
 Network::~Network() {
+  stopping_.store(true, std::memory_order_release);
   for (auto& s : sockets_) s.reset();
   link_.reset();
 #ifdef _WIN32
@@ -761,6 +788,7 @@ void Network::enable_link(const LinkOptions& options) {
 LinkStatus Network::link_status() const { return link_ ? link_->status() : LinkStatus{}; }
 
 void Network::stop_link() {
+  stopping_.store(true, std::memory_order_release);
   if (link_) link_->stop();
 }
 
@@ -1014,8 +1042,22 @@ u32 Network::host_connect(Socket& s, u32 fd, Endpoint to, Endpoint host, u32 max
     PollFd pfd{};
     pfd.fd = s.host;
     pfd.events = POLLOUT;
-    // The game's thread waits (holding the hardware), so never for long.
-    const int ready = host_poll(&pfd, 1, static_cast<int>(std::min<u32>({s.connect_timeout_ms, static_cast<u32>(kMaxWaitMs), max_wait_ms})));
+    // The game's thread waits (holding the hardware), so never for long, and
+    // poll in short slices so shutdown (stop_link) aborts a blackholed SYN promptly.
+    const u32 limit_ms = std::min<u32>({s.connect_timeout_ms, static_cast<u32>(kMaxWaitMs), max_wait_ms});
+    const auto deadline = Clock::now() + std::chrono::milliseconds(limit_ms);
+    int ready = 0;
+    for (;;) {
+      if (stopping_.load(std::memory_order_acquire)) {
+        net_log("connect(%u, %s:%u): cancelled", fd, ipv4_string(to.ip).c_str(), to.port);
+        return SSC_ETIMEDOUT;
+      }
+      const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - Clock::now()).count();
+      const int step = limit_ms == 0 ? 0 : static_cast<int>(std::clamp<long long>(left, 0, 20));
+      pfd.revents = 0;
+      ready = host_poll(&pfd, 1, step);
+      if (ready != 0 || left <= 0) break;
+    }
     if (ready <= 0) {
       net_log("connect(%u, %s:%u): timed out", fd, ipv4_string(to.ip).c_str(), to.port);
       return SSC_ETIMEDOUT;
@@ -1146,21 +1188,21 @@ u32 Network::send(u32 fd, u32 data, u32 length) {
   // waits here, in order, and goes with the next send, receive or select.
   if (const u32 error = flush(*s); error != SSC_SUCCESS) return fail(error);
   std::size_t done = 0;
-  if (s->queued.empty()) {
+  if (s->queued_size() == 0) {
     const auto r = ::send(s->host, reinterpret_cast<const char*>(d.data()), static_cast<int>(length), kSendFlags);
     if (r < 0 && !would_block(host_error())) return fail(status_for(host_error()));
     done = r > 0 ? static_cast<std::size_t>(r) : 0;
   }
   if (done < length) {
-    if (s->queued.size() + (length - done) > kMaxQueued) {
+    if (s->queued_size() + (length - done) > kMaxQueued) {
       net_log("send(%u): the other end has not read for too long; closed", fd);
       close_host(s->host);
       s->host = kNoSocket;
-      s->queued.clear();
+      s->clear_queued();
       update_link();
       return fail(SSC_ENOTCONN);
     }
-    s->queued.append(reinterpret_cast<const char*>(d.data()) + done, length - done);
+    s->append_queued(reinterpret_cast<const char*>(d.data()) + done, length - done);
   }
   if (log_enabled() && s->sent == 0 && length > 0) net_log("send(%u): the first %u bytes", fd, length);
   s->sent += length;
@@ -1170,11 +1212,12 @@ u32 Network::send(u32 fd, u32 data, u32 length) {
 
 // Sends what a stream connection still holds, as much as the host takes.
 u32 Network::flush(Socket& s) {
-  while (!s.queued.empty() && s.host != kNoSocket) {
-    const auto r = ::send(s.host, s.queued.data(), static_cast<int>(std::min<std::size_t>(s.queued.size(), 1 << 20)),
+  while (s.queued_size() > 0 && s.host != kNoSocket) {
+    const auto r = ::send(s.host, s.queued_data(), static_cast<int>(std::min<std::size_t>(s.queued_size(), 1 << 20)),
                           kSendFlags);
     if (r < 0) return would_block(host_error()) ? SSC_SUCCESS : status_for(host_error());
-    s.queued.erase(0, static_cast<std::size_t>(r));
+    if (r == 0) return SSC_SUCCESS;
+    s.consume_queued(static_cast<std::size_t>(r));
   }
   return SSC_SUCCESS;
 }
@@ -1207,64 +1250,97 @@ u32 Network::recv(u32 fd, u32 data, u32 length) {
 u32 Network::select(u32 count, u32 read_set, u32 write_set, u32 except_set, u32 timeout) {
   count = std::min<u32>(count, kSockets);  // games may pass 256, the size of an fd_set
   const u32 sets[3] = {read_set, write_set, except_set};
-  std::array<u8, kFdSetSize> in[3]{}, out[3]{};
+  std::span<u8> set_mem[3]{};
+  u64 in_mask[3]{};
+  u64 out_mask[3]{};
   for (int k = 0; k < 3; ++k) {
+    if (!sets[k]) continue;
     const std::span<u8> m = memory_(sets[k]);
-    if (sets[k] && m.size() >= kFdSetSize) std::memcpy(in[k].data(), m.data(), kFdSetSize);
+    if (m.size() >= kFdSetSize) {
+      set_mem[k] = m;
+      in_mask[k] = le64(m.data());
+    }
   }
-  auto is_set = [](const std::array<u8, kFdSetSize>& set, u32 fd) { return (set[fd / 8] >> (fd % 8)) & 1; };
-  auto mark = [](std::array<u8, kFdSetSize>& set, u32 fd) { set[fd / 8] |= static_cast<u8>(1 << (fd % 8)); };
+  const u64 valid_bits = count <= 1 ? 0 : (count >= 64 ? ~u64{1} : (((u64{1} << count) - 1) & ~u64{1}));
+  u64 active = (in_mask[0] | in_mask[1] | in_mask[2]) & valid_bits;
 
-  // Services are ready at once; host sockets are polled.
+  // Services are ready at once; host sockets are polled using stack buffers (zero heap allocs).
   u32 ready = 0;
-  std::vector<PollFd> polled;
-  std::vector<u32> polled_fd;
-  for (u32 fd = 1; fd < count; ++fd) {
-    const bool r = is_set(in[0], fd), w = is_set(in[1], fd), e = is_set(in[2], fd);
-    if (!r && !w && !e) continue;
+  std::array<PollFd, kSockets> polled;
+  std::array<u32, kSockets> polled_fd;
+  std::size_t polled_count = 0;
+  while (active != 0) {
+    const u32 fd = static_cast<u32>(std::countr_zero(active));
+    active &= active - 1;
+    const u64 bit = u64{1} << fd;
+    const bool r = (in_mask[0] & bit) != 0;
+    const bool w = (in_mask[1] & bit) != 0;
+    const bool e = (in_mask[2] & bit) != 0;
     Socket* s = find(fd);
     if (!s) continue;
     if (s->service) {
-      if (r && (s->pending() || s->service->closed_)) mark(out[0], fd), ++ready;
-      if (w && !s->service->closed_) mark(out[1], fd), ++ready;
+      if (r && (s->pending() || s->service->closed_)) out_mask[0] |= bit, ++ready;
+      if (w && !s->service->closed_) out_mask[1] |= bit, ++ready;
       continue;
     }
     if (s->link_listener && s->listening) {
       // Ready once a cabinet's hello has come.
       take_incoming(*s);
       if (r && std::any_of(s->incoming.begin(), s->incoming.end(), [](const auto& i) { return i.ready; }))
-        mark(out[0], fd), ++ready;
+        out_mask[0] |= bit, ++ready;
       continue;
     }
     if (s->host == kNoSocket) continue;
-    flush(*s);
+    if (s->queued_size() > 0) flush(*s);
     PollFd p{};
     p.fd = s->host;
     p.events = static_cast<short>((r ? POLLIN : 0) | (w ? POLLOUT : 0) | (e ? kPollPri : 0));
-    polled.push_back(p);
-    polled_fd.push_back(fd);
+    polled[polled_count] = p;
+    polled_fd[polled_count] = fd;
+    ++polled_count;
   }
 
   int wait_ms = kMaxWaitMs;  // no timeout: wait (but not for ever)
-  if (const std::span<u8> t = memory_(timeout); timeout && t.size() >= 8) {
-    const u64 ms = u64{le32(t.data())} * 1000 + le32(t.data() + 4) / 1000;
-    wait_ms = static_cast<int>(std::min<u64>(ms, kMaxWaitMs));
+  if (timeout) {
+    if (const std::span<u8> t = memory_(timeout); t.size() >= 8) {
+      const u64 ms = u64{le32(t.data())} * 1000 + le32(t.data() + 4) / 1000;
+      wait_ms = static_cast<int>(std::min<u64>(ms, kMaxWaitMs));
+    }
   }
   if (ready) wait_ms = 0;
-  if (!polled.empty()) {
-    if (host_poll(polled.data(), polled.size(), wait_ms) < 0) return fail(status_for(host_error()));
-    for (std::size_t i = 0; i < polled.size(); ++i) {
-      const short ev = polled[i].revents;
-      const u32 fd = polled_fd[i];
-      if (is_set(in[0], fd) && (ev & (POLLIN | POLLHUP | POLLERR))) mark(out[0], fd), ++ready;
-      if (is_set(in[1], fd) && (ev & (POLLOUT | POLLERR))) mark(out[1], fd), ++ready;
-      if (is_set(in[2], fd) && (ev & kPollPri) != 0) mark(out[2], fd), ++ready;
+  if (polled_count > 0) {
+    int poll_res = 0;
+    if (wait_ms <= 20) {
+      poll_res = host_poll(polled.data(), polled_count, wait_ms);
+    } else {
+      const auto deadline = Clock::now() + std::chrono::milliseconds(wait_ms);
+      for (;;) {
+        if (stopping_.load(std::memory_order_acquire)) break;
+        const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - Clock::now()).count();
+        const int step = static_cast<int>(std::clamp<long long>(left, 0, 20));
+        for (std::size_t i = 0; i < polled_count; ++i) polled[i].revents = 0;
+        poll_res = host_poll(polled.data(), polled_count, step);
+        if (poll_res != 0 || left <= 0) break;
+      }
+    }
+    if (poll_res < 0) return fail(status_for(host_error()));
+    if (poll_res > 0) {
+      for (std::size_t i = 0; i < polled_count; ++i) {
+        const short ev = polled[i].revents;
+        const u32 fd = polled_fd[i];
+        const u64 bit = u64{1} << fd;
+        if ((in_mask[0] & bit) && (ev & (POLLIN | POLLHUP | POLLERR))) out_mask[0] |= bit, ++ready;
+        if ((in_mask[1] & bit) && (ev & (POLLOUT | POLLERR))) out_mask[1] |= bit, ++ready;
+        if ((in_mask[2] & bit) && (ev & kPollPri) != 0) out_mask[2] |= bit, ++ready;
+      }
     }
   }
 
   for (int k = 0; k < 3; ++k) {
-    const std::span<u8> m = memory_(sets[k]);
-    if (sets[k] && m.size() >= kFdSetSize) std::memcpy(m.data(), out[k].data(), kFdSetSize);
+    if (set_mem[k].size() >= kFdSetSize) {
+      put_le64(set_mem[k].data(), out_mask[k]);
+      std::memset(set_mem[k].data() + 8, 0, kFdSetSize - 8);
+    }
   }
   last_error_ = SSC_SUCCESS;
   return ready;

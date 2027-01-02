@@ -72,7 +72,9 @@ class Presence {
   std::mutex mutex_;
   std::condition_variable wake_;
   std::optional<Activity> wanted_;
-  bool stop_ = false;
+  std::atomic<bool> stop_{false};
+  std::mutex transport_mutex_;
+  Transport* active_transport_ = nullptr;
   std::atomic<bool> connected_{false};
   std::thread thread_;
 };
