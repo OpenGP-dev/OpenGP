@@ -199,6 +199,7 @@ void Menu::set_open(bool open) {
     screen_ = Screen::Card;
     confirm_ = Confirm::None;
     open_t_ = 0.0f;
+    card_cache_valid_ = false;
     // Information (the first-run hint) would cover the menu: the player has
     // found it. Problems stay up.
     std::erase_if(notices_, [](const Notice& n) { return n.kind == NoticeKind::Info; });
@@ -316,6 +317,7 @@ void Menu::set_page(Page page, MenuModel& m, bool show_focus) {
   if (page == page_) return;
   if (page_ == Page::Controls && m.input && m.input->capturing()) m.input->cancel_capture();
   page_ = page;
+  if (page_ == Page::Game) card_cache_valid_ = false;
   focus_item_ = scroll_top_ = true;
   show_focus_ = show_focus;
 }
@@ -402,6 +404,7 @@ void Menu::draw_card(MenuModel& m) {
     take_focus();
     if (w::big_button("Settings")) {
       screen_ = Screen::Settings;
+      card_cache_valid_ = false;
       focus_window_ = focus_item_ = scroll_top_ = true;
       show_focus_ = GImGui->NavCursorVisible;
     }
@@ -565,34 +568,77 @@ void Menu::draw_page(MenuModel& m) {
 
 // ---- The pages --------------------------------------------------------------------------------
 
+void Menu::refresh_cards(const triforce::CardFolder& cards, bool force) {
+  const triforce::CardFolder::DirStamp stamp = cards.dir_stamp();
+  const bool dir_changed = force || !card_cache_valid_ || card_dir_ != cards.dir() ||
+                           !stamp.reliable || stamp != card_dir_stamp_;
+
+  if (dir_changed) {
+    const std::vector<std::string> listed = cards.list();
+    card_dir_ = cards.dir();
+    card_dir_stamp_ = stamp;
+    card_cache_valid_ = true;
+    card_listed_count_ = listed.size();
+    card_names_.clear();
+    card_labels_.clear();
+    card_names_.reserve(listed.size() + 2);
+    card_labels_.reserve(listed.size() + 2);
+    card_names_.emplace_back();
+    card_labels_.emplace_back("No card");
+    for (const std::string& name : listed) {
+      card_names_.push_back(name);
+      card_labels_.push_back(name);
+    }
+    card_hold_version_ = ~std::uint64_t{0};
+  }
+
+  const std::uint64_t hold_ver = cards.hold_version();
+  if (hold_ver != card_hold_version_) {
+    card_hold_version_ = cards.held_snapshot(&card_held_);
+    if (card_names_.size() > 1 + card_listed_count_) {
+      card_names_.resize(1 + card_listed_count_);
+      card_labels_.resize(1 + card_listed_count_);
+    }
+    card_held_exists_ = false;
+    card_index_ = 0;
+    if (!card_held_.empty()) {
+      const auto begin = card_names_.begin() + 1;
+      const auto end = begin + static_cast<std::ptrdiff_t>(card_listed_count_);
+      const auto it = std::lower_bound(begin, end, card_held_);
+      if (it != end && *it == card_held_) {
+        card_held_exists_ = true;
+        card_index_ = static_cast<int>(it - card_names_.begin());
+      } else {
+        card_held_exists_ = cards.exists(card_held_);
+        if (!card_held_exists_) {
+          card_names_.push_back(card_held_);
+          card_labels_.push_back(card_held_ + " (blank)");
+          card_index_ = static_cast<int>(card_names_.size()) - 1;
+        }
+      }
+    }
+  }
+}
+
 void Menu::page_game(MenuModel& m) {
   Settings& s = *m.settings;
   triforce::CardFolder& cards = *m.cards;
 
   w::section("Mario Card");
-  const std::string held = cards.held();
-  const bool held_exists = cards.exists(held);
-  auto label = [&](const std::string& name) {
-    if (name.empty()) return std::string("No card");
-    return cards.exists(name) ? name : name + " (blank)";
-  };
-  std::vector<std::string> names, labels;
-  names.push_back("");
-  for (const std::string& name : cards.list()) names.push_back(name);
-  if (!held.empty() && !held_exists) names.push_back(held);
-  int index = 0;
-  for (std::size_t i = 0; i < names.size(); ++i) {
-    labels.push_back(label(names[i]));
-    if (names[i] == held) index = static_cast<int>(i);
-  }
-  std::string status;
+  refresh_cards(cards);
+  const char* status;
   if (cards.inserted()) status = "In the card reader.";
-  else if (held_exists) status = "Currently selected card that gets read by the game.";
-  else if (!held.empty()) status = "A blank card: answer No when the game asks \"Do you have Mario Card?\" to create one.";
+  else if (card_held_exists_) status = "Currently selected card that gets read by the game.";
+  else if (!card_held_.empty()) status = "A blank card: answer No when the game asks \"Do you have Mario Card?\" to create one.";
   else status = "Playing without a card.";
-  if (w::row_choice({"Card", status.c_str()}, &index, labels)) {
-    cards.hold(names[static_cast<std::size_t>(index)]);
-    s.card = names[static_cast<std::size_t>(index)];
+  int index = card_index_;
+  if (w::row_choice({"Card", status}, &index, card_labels_, [&] {
+        refresh_cards(cards, true);
+        index = card_index_;
+      })) {
+    const std::string& chosen = card_names_[static_cast<std::size_t>(index)];
+    cards.hold(chosen);
+    s.card = chosen;
   }
   take_focus();
   if (w::row_button({"New card", "A blank card."}, "New card")) {

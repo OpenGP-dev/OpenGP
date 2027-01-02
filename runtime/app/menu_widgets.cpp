@@ -197,19 +197,20 @@ void row_end(const Row& row) {
 bool popup_row(const char* label, bool current) {
   const float h = px(30);
   Item it = begin_item(label, ImVec2(ImGui::GetContentRegionAvail().x, h));
+  // The list opens on its current value (ImGui's SetItemDefaultFocus()
+  // comes too late: the popup measures itself, clipped, on its first frame).
+  // Handle this before the clip check so off-screen selections scroll into view.
+  if (current && g_list_focus_pending && it.id != 0 && !ImGui::GetCurrentWindow()->Hidden) {
+    focus(g_last_item, GImGui->NavCursorVisible);
+    ImGui::SetScrollHereY();
+    g_list_focus_pending = false;
+  }
   if (!it.ok) return false;
   ImDrawList* dl = ImGui::GetWindowDrawList();
   if (it.hovered || it.held || focused(it.id)) dl->AddRectFilled(it.bb.Min, it.bb.Max, col(theme::kPanelHover), px(6));
   const ImVec2 ts = measure(label);
   draw_text(dl, ImVec2(it.bb.Min.x + px(10), std::round(it.bb.Min.y + (h - ts.y) * 0.5f)),
             current ? theme::kMarquee : theme::kChalk, label);
-  // The list opens on its current value (ImGui's SetItemDefaultFocus()
-  // comes too late: the popup measures itself, clipped, on its first frame).
-  if (current && g_list_focus_pending) {
-    focus(g_last_item, GImGui->NavCursorVisible);
-    ImGui::SetScrollHereY();
-    g_list_focus_pending = false;
-  }
   return it.pressed;
 }
 
@@ -485,7 +486,7 @@ bool row_slider(const Row& row, float* value, float min, float max, float step, 
 }
 
 bool row_choice(const Row& row, int* index, const std::vector<std::string>& items, const std::function<void()>& on_open) {
-  const int count = static_cast<int>(items.size());
+  int count = static_cast<int>(items.size());
   if (count > 0) *index = std::clamp(*index, 0, count - 1);
   const ImVec2 box(px(220), px(34));
   RowFrame f = row_begin(row, box);
@@ -494,7 +495,11 @@ bool row_choice(const Row& row, int* index, const std::vector<std::string>& item
     ImGui::PushID(f.id);
     const bool open = ImGui::IsPopupOpen("list");
     if (f.pressed && !open) {
-      if (on_open) on_open();
+      if (on_open) {
+        on_open();
+        count = static_cast<int>(items.size());
+        if (count > 0) *index = std::clamp(*index, 0, count - 1);
+      }
       ImGui::OpenPopup("list");
       g_list_focus_pending = true;
     }
@@ -510,14 +515,23 @@ bool row_choice(const Row& row, int* index, const std::vector<std::string>& item
     ImGui::SetNextWindowSizeConstraints(ImVec2(box.x, 0), ImVec2(box.x, px(320)));
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(px(4), px(4)));
     if (ImGui::BeginPopup("list", ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings)) {
-      for (int i = 0; i < count; ++i) {
-        ImGui::PushID(i);
-        if (popup_row(items[static_cast<std::size_t>(i)].c_str(), i == *index)) {
-          if (i != *index) changed = true;
-          *index = i;
-          ImGui::CloseCurrentPopup();
+      if (count == 0) {
+        g_list_focus_pending = false;
+      } else {
+        ImGuiListClipper clipper;
+        clipper.Begin(count);
+        if (g_list_focus_pending && *index >= 0 && *index < count) clipper.IncludeItemByIndex(*index);
+        while (clipper.Step()) {
+          for (int i = clipper.DisplayStart; i < clipper.DisplayEnd; ++i) {
+            ImGui::PushID(i);
+            if (popup_row(items[static_cast<std::size_t>(i)].c_str(), i == *index)) {
+              if (i != *index) changed = true;
+              *index = i;
+              ImGui::CloseCurrentPopup();
+            }
+            ImGui::PopID();
+          }
         }
-        ImGui::PopID();
       }
       ImGui::EndPopup();
     }
