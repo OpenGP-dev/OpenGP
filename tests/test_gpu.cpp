@@ -167,3 +167,229 @@ TEST_CASE("a frame is left out in its place among the commands") {
   CHECK(m.gpu->frames() == 3);
   CHECK(output.frames == std::vector<u64>{0, 2});
 }
+
+TEST_CASE("SPSC ring wraparound past capacity preserves pointer accounting and drains cleanly") {
+  Machine m;
+  constexpr int kTotalBursts = 100000;  // exceeds kMaxQueued (65536) to force wraparound + backpressure
+  constexpr int kCheckEvery = 4096;
+  u32 at = kFifo;
+  auto advance = [&](int n) {
+    for (int i = 0; i < n; ++i) at = at == kFifoEnd ? kFifo : at + 32;
+  };
+  const u8 nop[32] = {};
+  u16 last_tok = 0;
+  for (int i = 1; i <= kTotalBursts; ++i) {
+    if (i % kCheckEvery == 0) {
+      last_tok = static_cast<u16>(i / kCheckEvery);
+      m.token(last_tok);
+      advance(1);
+      REQUIRE(m.cp32(0x34) == at);
+      REQUIRE(m.cp32(0x38) == at);
+      REQUIRE(m.cp32(0x30) == 0);
+      REQUIRE((m.read(kCpStatus) & 0xC) == 0xC);
+      REQUIRE(m.wait(hw::INT_PE_TOKEN));
+      REQUIRE(m.read(kPeToken) == last_tok);
+      m.write(kPeCtrl, m.read(kPeCtrl) | kClearToken);
+    } else {
+      m.gpu->on_gather_burst(nop);
+      advance(1);
+    }
+  }
+  REQUIRE(m.cp32(0x34) == at);
+  REQUIRE(m.cp32(0x38) == at);
+  REQUIRE(m.cp32(0x30) == 0);
+  CHECK((m.read(kCpStatus) & 0xC) == 0xC);
+}
+
+TEST_CASE("single-burst wake-from-sleep never loses a wakeup") {
+  Machine m;
+  for (int i = 1; i <= 400; ++i) {
+    // Let the worker settle into its sleep wait between single bursts.
+    if (i % 4 == 0) std::this_thread::sleep_for(std::chrono::microseconds(50));
+    else std::this_thread::yield();
+    const u16 tok = static_cast<u16>(i);
+    m.token(tok);
+    REQUIRE(m.wait(hw::INT_PE_TOKEN));
+    REQUIRE(m.read(kPeToken) == tok);
+    m.write(kPeCtrl, m.read(kPeCtrl) | kClearToken);
+  }
+}
+
+TEST_CASE("large inline primitives straddling burst and batch boundaries decode cleanly") {
+  Machine m;
+  // Configure a minimal CP/VAT layout: 12-byte DIRECT float3 positions (VCD lo = 1<<9, VAT A = 1 | (4<<1)).
+  auto send_stream = [&](const std::vector<u8>& bytes) {
+    for (std::size_t off = 0; off < bytes.size(); off += 32) {
+      u8 burst[32] = {};
+      const std::size_t n = std::min<std::size_t>(32, bytes.size() - off);
+      std::copy_n(bytes.data() + off, n, burst);
+      m.gpu->on_gather_burst(burst);
+    }
+  };
+  auto push_cp = [](std::vector<u8>& out, u8 reg, u32 val) {
+    out.push_back(0x08);
+    out.push_back(reg);
+    out.push_back(static_cast<u8>(val >> 24));
+    out.push_back(static_cast<u8>(val >> 16));
+    out.push_back(static_cast<u8>(val >> 8));
+    out.push_back(static_cast<u8>(val));
+  };
+  auto push_bp = [](std::vector<u8>& out, u8 reg, u32 val) {
+    out.push_back(0x61);
+    out.push_back(reg);
+    out.push_back(static_cast<u8>(val >> 16));
+    out.push_back(static_cast<u8>(val >> 8));
+    out.push_back(static_cast<u8>(val));
+  };
+
+  std::vector<u8> init;
+  push_cp(init, 0x50, 1u << 9);          // DIRECT position
+  push_cp(init, 0x60, 0);                // no texcoords
+  push_cp(init, 0x70, 1u | (4u << 1));   // xyz float32
+  send_stream(init);
+
+  // Send 16 large inline primitives (192..768 vertices = 2.3 KB..9.2 KB each, straddling
+  // 32-byte burst and 64-burst batch boundaries), interleaved with nullptr zero-fill bursts.
+  for (int r = 1; r <= 16; ++r) {
+    const u16 count = static_cast<u16>(192 + (r % 4) * 192);
+    std::vector<u8> cmd;
+    cmd.push_back(0x00);  // unaligned offset before draw
+    cmd.push_back(0x98);  // GX_TRIANGLESTRIP, VAT 0
+    cmd.push_back(static_cast<u8>(count >> 8));
+    cmd.push_back(static_cast<u8>(count));
+    cmd.resize(cmd.size() + std::size_t{count} * 12, 0);
+    const u16 tok = static_cast<u16>(0x1000 + r);
+    push_bp(cmd, 0x48, tok);
+    send_stream(cmd);
+    m.gpu->on_gather_burst(nullptr);  // nullptr burst = 32 NOP bytes
+    REQUIRE(m.wait(hw::INT_PE_TOKEN));
+    REQUIRE(m.read(kPeToken) == tok);
+    m.write(kPeCtrl, m.read(kPeCtrl) | kClearToken);
+  }
+  CHECK(m.cp32(0x30) == 0);
+  CHECK((m.read(kCpStatus) & 0xC) == 0xC);
+}
+
+TEST_CASE("interleaved CpWrite read toggles and gather bursts execute in strict FIFO order") {
+  Machine m;
+  u32 at = kFifo;
+  auto send_ram_token = [&](u16 tok) {
+    const u8 burst[32] = {0x61, 0x48, 0, static_cast<u8>(tok >> 8), static_cast<u8>(tok)};
+    std::copy(burst, burst + 32, m.hw->ram(at, 32));
+    at = at == kFifoEnd ? kFifo : at + 32;
+    m.gpu->on_gather_burst(burst);
+  };
+  for (int round = 0; round < 32; ++round) {
+    const u16 base_tok = static_cast<u16>(round * 10 + 1);
+    m.write(kCpCtrl, 0x10);  // pause FIFO reading
+    send_ram_token(base_tok);
+    send_ram_token(static_cast<u16>(base_tok + 1));
+    send_ram_token(static_cast<u16>(base_tok + 2));
+    REQUIRE(m.cp32(0x30) == 96);
+    REQUIRE(!m.raised(hw::INT_PE_TOKEN));
+
+    m.write(kCpCtrl, 0x11);  // resume FIFO reading
+    send_ram_token(static_cast<u16>(base_tok + 3));
+    REQUIRE(m.cp32(0x30) == 0);
+    REQUIRE(m.wait(hw::INT_PE_TOKEN));
+    REQUIRE(m.read(kPeToken) == static_cast<u16>(base_tok + 3));
+    m.write(kPeCtrl, m.read(kPeCtrl) | kClearToken);
+  }
+}
+
+TEST_CASE("concurrent heavy bursts, CpWrites, and rapid shutdown cycles stay race-free") {
+  // Rapidly create and tear down Gpu with in-flight bursts and CpWrites.
+  const u8 nop[32] = {};
+  for (int iter = 0; iter < 24; ++iter) {
+    Machine m;
+    for (int b = 0; b < 256; ++b) m.gpu->on_gather_burst(nop);
+    m.token(static_cast<u16>(iter + 1));
+    m.write(kCpCtrl, 0x11);
+    if (iter % 2 == 0) {
+      REQUIRE(m.wait(hw::INT_PE_TOKEN));
+      REQUIRE(m.read(kPeToken) == static_cast<u16>(iter + 1));
+      CHECK(m.cp32(0x30) == 0);
+    }
+    // Odd iterations intentionally destroy Gpu while work may still be in flight.
+  }
+
+  // Heavy burst flood interleaved with CpWrite toggles and frequent flush barriers.
+  Machine m;
+  for (int round = 1; round <= 16; ++round) {
+    for (int b = 0; b < 4096; ++b) m.gpu->on_gather_burst(nop);
+    m.write(kCpCtrl, 0x11);
+    const u16 tok = static_cast<u16>(0x4000 + round);
+    m.token(tok);
+    REQUIRE(m.cp32(0x30) == 0);
+    REQUIRE(m.wait(hw::INT_PE_TOKEN));
+    REQUIRE(m.read(kPeToken) == tok);
+    m.write(kPeCtrl, m.read(kPeCtrl) | kClearToken);
+  }
+}
+
+TEST_CASE("forced ring-full overflow_ CpWrite fallback preserves strict FIFO ordering and flush visibility") {
+  struct BlockingOutput : gx::FrameOutput {
+    std::atomic<bool> block{false};
+    std::atomic<bool> blocked_now{false};
+    void submit(std::unique_ptr<gx::Frame>) override {}
+    std::unique_ptr<gx::Frame> recycle() override { return nullptr; }
+    void wait_for_room() override {
+      while (block.load(std::memory_order_acquire)) {
+        blocked_now.store(true, std::memory_order_release);
+        std::this_thread::sleep_for(std::chrono::microseconds(50));
+      }
+      blocked_now.store(false, std::memory_order_release);
+    }
+  };
+
+  Machine m;
+  BlockingOutput out;
+  m.gpu->set_output(&out);
+  REQUIRE(m.cp32(0x30) == 0);
+
+  // Pin the worker inside wait_for_room() on burst 64 (freezing head_ at the batch start),
+  // fill the remaining 65,536 - 64 ring slots so the ring is 100% full, then issue CpWrites
+  // that must fall back to overflow_ without deadlocking.
+  const u8 nop[32] = {};
+  out.block.store(true, std::memory_order_release);
+  for (int i = 0; i < 64; ++i) m.gpu->on_gather_burst(nop);
+  while (!out.blocked_now.load(std::memory_order_acquire)) std::this_thread::sleep_for(std::chrono::microseconds(50));
+  for (int i = 0; i < 65536 - 64; ++i) m.gpu->on_gather_burst(nop);
+
+  // Ring is full: these CpWrites must go into overflow_ in strict order.
+  for (u16 v = 1; v <= 7; ++v) m.write(0xCC000006, v);
+  m.write(0xCC00000A, 0x5A);
+  m.write(0xCC00000A, 0x42);
+
+  std::thread releaser([&] {
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    out.block.store(false, std::memory_order_release);
+  });
+  // Next gather burst must wait_for_overflow(), then execute strictly after overflow_.
+  m.token(0xBEEF);
+  m.write(0xCC00000A, 0x77);
+  releaser.join();
+
+  CHECK(m.cp32(0x30) == 0);
+  CHECK(m.read(0xCC000006) == 7);
+  CHECK(m.read(0xCC00000A) == 0x77);
+  CHECK(m.read(kPeToken) == 0xBEEF);
+
+  // Verify flush() (via before_read()) waits for overflow_busy_ to complete as well.
+  out.block.store(true, std::memory_order_release);
+  int sent = 0;
+  while (!out.blocked_now.load(std::memory_order_acquire)) {
+    m.gpu->on_gather_burst(nop);
+    ++sent;
+    if (sent % 64 == 0) std::this_thread::sleep_for(std::chrono::microseconds(200));
+  }
+  for (int i = 0; i < 65536 - sent; ++i) m.gpu->on_gather_burst(nop);
+  m.write(0xCC00000A, 0x99);
+  std::thread releaser2([&] {
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    out.block.store(false, std::memory_order_release);
+  });
+  CHECK(m.read(0xCC00000A) == 0x99);
+  releaser2.join();
+  m.gpu->set_output(nullptr);
+}

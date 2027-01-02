@@ -7,6 +7,7 @@
 
 #include <bit>
 #include <cstdio>
+#include <cstring>
 
 namespace gx {
 
@@ -92,17 +93,36 @@ std::size_t Decoder::run(std::span<const u8> data, bool in_display_list) {
       sink_.draw(static_cast<u8>((op >> 3) & 7), vat, count, std::span{p + 3, bytes});
     } else {
       switch (op) {
-        case GX_NOP:
+        case GX_NOP: {
+          // Fast-skip contiguous NOP padding (end of FIFO bursts & display lists).
+          std::size_t skip = 1;
+          while (skip + 8 <= left) {
+            u64 word;
+            std::memcpy(&word, p + skip, 8);
+            if (word != 0) break;
+            skip += 8;
+          }
+          while (skip < left && p[skip] == GX_NOP) ++skip;
+          pos += skip;
+          commands_ += skip;
+          continue;
+        }
         case GX_UNKNOWN_RESET:
         case GX_UNKNOWN_METRICS:
         case GX_INVALIDATE_VTX_CACHE: break;
-        case GX_LOAD_CP_REG:
+        case GX_LOAD_CP_REG: {
           length = 6;
           if (left < length) return pos;
-          cp_[p[1]] = be32(p + 2);
-          vertex_sizes_.fill(0);
-          sink_.cp_write(p[1], be32(p + 2));
+          const u8 reg = p[1];
+          const u32 val = be32(p + 2);
+          if (cp_[reg] != val) {
+            cp_[reg] = val;
+            if (reg == CP_VCD_LO || reg == CP_VCD_HI) vertex_sizes_.fill(0);
+            else if (reg >= CP_VAT_A && reg < CP_VAT_C + 8) vertex_sizes_[reg & 7] = 0;
+          }
+          sink_.cp_write(reg, val);
           break;
+        }
         case GX_LOAD_XF_REG: {
           if (left < 5) return pos;
           const u32 header = be32(p + 1);

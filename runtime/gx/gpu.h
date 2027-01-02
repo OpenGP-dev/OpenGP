@@ -88,8 +88,9 @@ class Gpu : public Sink {
   hw::Hardware& hw_;
   Frontend frontend_;
   Decoder decoder_;
-  bool running_ = false;       // guards against re-entry while decoding
-  std::vector<u8> pending_;    // FIFO bytes not yet forming a complete command
+  bool running_ = false;                                 // guards against re-entry while decoding
+  std::vector<u8, DefaultInitAllocator<u8>> pending_;    // FIFO bytes not yet forming a complete command
+  std::size_t pending_pos_ = 0;                          // read cursor into pending_
 
   // CP registers
   u16 cp_ctrl_ = 0x0010;  // linked, reads disabled
@@ -116,25 +117,57 @@ class Gpu : public Sink {
   // writing PE_CTRL, and on hardware that clears the ones raised so far, not
   // the ones that commands still in the FIFO will raise. They are guarded by
   // the hardware's lock, which every register access holds.
-  struct Op {
-    enum class Kind : u8 { Burst, CpWrite, Skip } kind;
-    u16 offset = 0, value = 0;
-    u8 bytes[32] = {};
+  struct alignas(8) Op {
+    enum class Kind : u8 { Burst, CpWrite, Skip };
+    u8 bytes[32];
+    u16 offset, value;
+    Kind kind;
   };
-  // The guest thread waits when this many are queued (2 MiB of commands).
+  // Power-of-two SPSC ring buffer (2 MiB of 32-byte bursts). Separate
+  // 32-byte-aligned payload and 4-byte metadata arrays eliminate cache-line
+  // straddling and let the worker decode contiguous burst runs zero-copy.
   static constexpr std::size_t kMaxQueued = 65536;
-  void enqueue(const Op& op, bool may_wait);
+  static constexpr std::size_t kRingMask = kMaxQueued - 1;
+  static_assert((kMaxQueued & kRingMask) == 0);
+  // Metadata word: 0 = Burst; bit 31 set = CpWrite ((offset << 16) | value);
+  // bit 30 set = Skip (bit 0 = on).
+  static constexpr u32 kMetaCpWriteBit = 1u << 31;
+  static constexpr u32 kMetaSkipBit = 1u << 30;
+  struct alignas(32) BurstBytes {
+    u8 data[32];
+  };
+
   void enqueue_cp_write(u32 offset, u16 value);
+  void wake_worker();
+  void wait_for_room(u64 tail);
+  void wait_for_overflow();
   // Waits until the worker has done everything queued. Never with the
   // hardware's lock held: the worker takes it to raise interrupts.
   void flush();
   void worker_loop();
   void process_burst(const u8* bytes);
+  void process_burst_batch(u64 start, u64 end);
+  void decode_pending();
 
-  std::mutex queue_mutex_;
-  std::condition_variable queue_cv_, idle_cv_;  // for the worker; for the guest thread
-  std::vector<Op> queue_;
-  bool busy_ = false, stop_ = false;
+  std::unique_ptr<BurstBytes[]> ring_bytes_;
+  std::unique_ptr<u32[]> ring_meta_;
+
+  // Producer-owned cache line (guest thread; 128B avoids false sharing on Apple Silicon).
+  alignas(128) std::atomic<u64> tail_{0};
+  u64 head_cache_ = 0;
+
+  // Consumer-owned cache line (GX worker thread).
+  alignas(128) std::atomic<u64> head_{0};
+
+  // Sleep/wake and rare overflow synchronization.
+  alignas(128) std::atomic<bool> worker_sleeping_{false};
+  std::atomic<bool> guest_waiting_{false};
+  std::atomic<bool> has_overflow_{false};
+  std::atomic<bool> overflow_busy_{false};
+  std::atomic<bool> stop_{false};
+  std::mutex wake_mutex_;
+  std::condition_variable worker_cv_, guest_cv_;
+  std::vector<Op> overflow_;
   u32 bursts_ = 0;
   std::thread worker_;  // last: it uses all of the above
 };
