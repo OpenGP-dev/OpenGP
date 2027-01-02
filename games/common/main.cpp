@@ -11,6 +11,7 @@
 #include "arcade.h"
 #include "cabinet.h"
 #include "camera_use.h"
+#include "catch_up.h"
 #include "game_log.h"
 #include "ghosts.h"
 #include "menu_back.h"
@@ -34,6 +35,7 @@ int main(int argc, char** argv) {
   game.status = game_status::read;
   game.link_error = game_status::link_error;
   game.set_menu_back = menu_back::set;
+  game.set_catch_up = catch_up::set;
   game.ranking_board = ranking::board();
   game.ranking_course_name = ranking::course_name;
   game.set_ranking_password = ranking::set;

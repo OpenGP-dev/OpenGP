@@ -35,6 +35,10 @@ class ViDevice : public Device {
   // paused. Thread-safe.
   u64 next_retrace_ns(u64 after_ns);
 
+  // The same in the machine's time base: the first retrace after `timebase`,
+  // or 0 if neither interrupt is on. Thread-safe.
+  u64 next_retrace(u64 timebase);
+
   static constexpr u64 kTicksPerHalfLine = 1287;
   static constexpr u32 kHalfLinesPerFrame = 1050;
   static constexpr u64 kTicksPerFrame = kTicksPerHalfLine * kHalfLinesPerFrame;  // 1351350

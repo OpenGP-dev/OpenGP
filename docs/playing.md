@@ -116,6 +116,19 @@ even_pacing` in `user/settings.toml`), OpenGP holds each frame until the game's 
 cabinet's display does, so the frames come evenly spaced. It costs about half a frame (8 ms) of
 delay, and matters most in fullscreen with FreeSync or G-Sync.
 
+### Slow PC mode
+
+The game does one step for each frame it draws. On a PC that needs even a little more than a 60th
+of a second for a frame, each one is shown on the tick after, and the whole game, its race clock
+included, runs at half speed. With **Slow PC mode** (Video tab, experimental, off by default;
+`[video] slow_pc_mode` in `user/settings.toml`), a late frame no longer waits for the next tick,
+and when the game is more than half a frame behind, OpenGP doesn't draw the next one. The race
+then runs at full speed, or nearer to it, with fewer pictures: never less than every other one. A
+PC that keeps up sees no difference, and the setting can be changed while the game runs. Try a
+lower **Resolution** first if the graphics card is what's slow.
+
+It is off while linked to other cabinets, which wait for each other instead.
+
 ### Graphics API (Windows)
 
 On Windows, OpenGP draws with Vulkan, or with Direct3D 12 where Vulkan doesn't work (older Intel

@@ -51,6 +51,10 @@ class Gpu : public Sink {
     frontend_.efb_write(address, value);
   }
 
+  // Slow PC mode: Frontend::set_skipping(), once what the game has sent so far
+  // is done, so that it is the frame the game means that is left out.
+  void set_skipping(bool on);
+
   // Where rendered frames go (nullptr: register state only, nothing drawn).
   void set_output(FrameOutput* output) { frontend_.set_output(output); }
   Frontend& frontend() { return frontend_; }
@@ -113,7 +117,7 @@ class Gpu : public Sink {
   // the ones that commands still in the FIFO will raise. They are guarded by
   // the hardware's lock, which every register access holds.
   struct Op {
-    enum class Kind : u8 { Burst, CpWrite } kind;
+    enum class Kind : u8 { Burst, CpWrite, Skip } kind;
     u16 offset = 0, value = 0;
     u8 bytes[32] = {};
   };
