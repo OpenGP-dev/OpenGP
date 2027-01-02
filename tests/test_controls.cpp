@@ -7,15 +7,20 @@
 
 #include <SDL3/SDL.h>
 
-#include <filesystem>
+#include <chrono>
 #include <cstdlib>
+#include <filesystem>
 #include <fstream>
 #include <iterator>
 #include <limits>
 #include <string>
 #include <vector>
 
+#include "app/main_loop_pacing.h"
+#include "disc/disc.h"
 #include "input/host.h"
+#include "machine.h"
+#include "test_chd.h"
 #include "test_temp.h"
 
 namespace fs = std::filesystem;
@@ -380,4 +385,263 @@ TEST_CASE("another joystick's axis doesn't press the pedals (issue #19)") {
   pump(in);
   CHECK_FALSE(in.capturing());
   CHECK(in.bindings(Kind::Joystick, control("brake")) == Names{"-axis1 @ OpenGP test pedals"});
+}
+
+TEST_CASE("HostInput keyboard flat cache stays in sync across load, capture, remove, restore, and set_outputs") {
+  const fs::path path = temp_file("keyboard-cache.toml");
+  std::ofstream(path) << "[keyboard]\n"
+                         "steer_left = [\"A\", \"Left\", \"Q\"]\n"
+                         "steer_right = [\"D\", \"Right\", \"E\"]\n"
+                         "gas = []\n"
+                         "brake = [\"S\"]\n"
+                         "item = [\"Space\", \"J\", \"K\"]\n"
+                         "pause = [\"P\"]\n"
+                         "profile_overlay = [\"F7\"]\n";
+  HostInput in;
+  std::string error;
+  REQUIRE_MESSAGE(in.load(path.string(), &error), error);
+
+  // Keyboard-only poll and set_outputs with no connected devices must work
+  // cleanly with zero pressed keys and empty bindings.
+  triforce::Controls c = in.poll();
+  CHECK(c.steering == doctest::Approx(0.0f));
+  CHECK(c.gas == doctest::Approx(0.0f));
+  CHECK(c.brake == doctest::Approx(0.0f));
+  CHECK_FALSE(c.item);
+  CHECK_FALSE(in.take_pause_press());
+  CHECK(in.take_profiler_actions() == 0);
+
+  // Pause & profiler key events still fire even while keyboard poll uses the flat cache.
+  SDL_Event key_ev{};
+  key_ev.type = SDL_EVENT_KEY_DOWN;
+  key_ev.key.scancode = SDL_SCANCODE_P;
+  in.handle_event(key_ev);
+  CHECK(in.take_pause_press());
+  CHECK_FALSE(in.take_pause_press());
+  key_ev.key.scancode = SDL_SCANCODE_F7;
+  in.handle_event(key_ev);
+  CHECK(in.take_profiler_actions() == HostInput::kProfilerOverlay);
+
+  // set_outputs with no devices connected is a safe fast path.
+  triforce::Outputs out{};
+  out.centering = 0x4000;
+  out.friction = 0x2000;
+  out.roll = 0x9000;
+  in.set_outputs(out);
+
+  // Mutating keyboard bindings via capture, removal, and restore_defaults
+  // must keep the flat keyboard cache valid and crash-free on poll().
+  in.start_capture(Kind::Keyboard, control("gas"));
+  SDL_Event e{};
+  e.type = SDL_EVENT_KEY_DOWN;
+  e.key.scancode = SDL_SCANCODE_W;
+  CHECK(in.capture_event(e));
+  CHECK(in.bindings(Kind::Keyboard, control("gas")) == Names{"W"});
+  c = in.poll();
+  CHECK(c.gas == doctest::Approx(0.0f));
+
+  in.remove_binding(Kind::Keyboard, control("gas"), 0);
+  CHECK(in.bindings(Kind::Keyboard, control("gas")).empty());
+  c = in.poll();
+  CHECK(c.gas == doctest::Approx(0.0f));
+
+  in.restore_defaults();
+  CHECK(in.bindings(Kind::Keyboard, control("gas")) == Names{"Up", "W"});
+  c = in.poll();
+  CHECK(c.gas == doctest::Approx(0.0f));
+}
+
+namespace {
+
+// Builds a minimal GameCube disc image with a valid 14-instruction apploader
+// and a tiny main.dol so Machine::open_disc + Machine::boot_opened can boot it
+// end-to-end without any game files.
+std::vector<gekko::u8> make_bootable_test_disc(const char game_id[6]) {
+  using opengp_test::chd_detail::put_be32;
+  std::vector<gekko::u8> img(0x4000, 0);
+  for (int i = 0; i < 6; ++i) img[i] = static_cast<gekko::u8>(game_id[i]);
+  put_be32(img, 0x1C, disc::GC_MAGIC);
+  put_be32(img, 0x420, 0x3000);      // main.dol offset
+  put_be32(img, 0x444, 0x01800000);  // bi2.bin simulated RAM size: 24 MiB
+
+  // Tiny DOL at 0x3000 with one 0x40-byte text section.
+  put_be32(img, 0x3000 + 0x00, 0x100);
+  put_be32(img, 0x3000 + 0x90, 0x40);
+  for (std::size_t i = 0; i < 0x40; ++i) img[0x3100 + i] = static_cast<gekko::u8>(0xA0 + i);
+
+  // Apploader header at 0x2440, code at 0x2460 -> loaded at 0x81200000.
+  put_be32(img, 0x2440 + 0x10, 0x81200000);  // entry
+  put_be32(img, 0x2440 + 0x14, 0x40);        // size
+  put_be32(img, 0x2440 + 0x18, 0);           // trailer
+
+  const gekko::u32 code[] = {
+      0x3CC08120u,  // lis r6, 0x8120
+      0x60C60024u,  // ori r6, r6, 0x0024
+      0x90C30000u,  // stw r6, 0(r3)  (init = 0x81200024)
+      0x38C60004u,  // addi r6, r6, 4
+      0x90C40000u,  // stw r6, 0(r4)  (main = 0x81200028)
+      0x38C60008u,  // addi r6, r6, 8
+      0x90C50000u,  // stw r6, 0(r5)  (close = 0x81200030)
+      0x4E800020u,  // blr
+      0x60000000u,  // nop
+      0x4E800020u,  // init @ 0x24: blr
+      0x38600000u,  // main @ 0x28: li r3, 0
+      0x4E800020u,  //              blr
+      0x3C608000u,  // close @ 0x30: lis r3, 0x8000
+      0x60633100u,  //               ori r3, r3, 0x3100
+      0x4E800020u,  //               blr
+  };
+  for (std::size_t i = 0; i < std::size(code); ++i) put_be32(img, 0x2460 + i * 4, code[i]);
+  return img;
+}
+
+}  // namespace
+
+TEST_CASE("Machine::open_disc and boot_opened reuse one open disc handle on ISO and CHD") {
+  const fs::path dir = opengp_test::temp_dir("machine-open-disc");
+  const fs::path iso_path = dir / "bootable.iso";
+  const fs::path chd_path = dir / "bootable.chd";
+  const fs::path user_dir = dir / "user";
+  const std::vector<gekko::u8> image = make_bootable_test_disc("RELSAB");
+  REQUIRE(opengp_test::write_file(iso_path, image));
+  REQUIRE(opengp_test::write_file(chd_path, opengp_test::make_chd(image, 4096, "DVD ")));
+
+  // Calling boot_opened() before open_disc() fails cleanly.
+  {
+    opengp::Machine m;
+    os::BootResult boot{};
+    std::string error;
+    CHECK_FALSE(m.boot_opened(&boot, &error));
+    CHECK(error.find("no disc image open") != std::string::npos);
+
+    // Failed open_disc() leaves disc closed so a later open_disc() can succeed.
+    CHECK_FALSE(m.open_disc((dir / "does-not-exist.iso").string(), &error));
+    CHECK_FALSE(m.disc().is_open());
+  }
+
+  // Verify single-open flow on both plain ISO and CHD:
+  // open_disc -> inspect raw game_id & dol_sha1 -> set_game_id -> boot_opened.
+  for (const fs::path& path : {iso_path, chd_path}) {
+    opengp::Machine m;
+    m.set_user_dir(user_dir.string());
+    std::string error;
+    REQUIRE_MESSAGE(m.open_disc(path.string(), &error), error);
+    CHECK(m.disc().is_open());
+    CHECK(m.disc().is_chd() == (path == chd_path));
+    CHECK(m.disc().game_id() == "RELSAB");
+    const std::string sha = disc::dol_sha1(m.disc());
+    CHECK(sha.size() == 40);
+
+    // A second open_disc() on an already-open Machine is refused.
+    std::string dup_error;
+    CHECK_FALSE(m.open_disc(path.string(), &dup_error));
+    CHECK(dup_error.find("already open") != std::string::npos);
+
+    m.set_game_id("GGPE02");
+    os::BootResult boot{};
+    REQUIRE_MESSAGE(m.boot_opened(&boot, &error), error);
+    CHECK(boot.entry_point == 0x80003100u);
+    CHECK(m.disc().game_id() == "GGPE02");
+    CHECK(m.entry_point() == 0x80003100u);
+  }
+
+  // Legacy Machine::boot(path, ...) remains intact and produces the same result.
+  {
+    opengp::Machine m;
+    m.set_user_dir(user_dir.string());
+    m.set_game_id("GGPE02");
+    os::BootResult boot{};
+    std::string error;
+    REQUIRE_MESSAGE(m.boot(chd_path.string(), &boot, &error), error);
+    CHECK(boot.entry_point == 0x80003100u);
+    CHECK(m.disc().game_id() == "GGPE02");
+  }
+
+  fs::remove_all(dir);
+}
+
+TEST_CASE("MainLoopPacing adapts wakeup, headless polling, housekeeping, and idle pause redraws") {
+  using app::MainLoopPacing;
+  using Ms = MainLoopPacing::Milliseconds;
+  const MainLoopPacing::TimePoint t0 = MainLoopPacing::Clock::now();
+
+  MainLoopPacing p;
+  p.reset(t0);
+
+  // Headless mode: 50 ms wait, event polling throttled to 100 ms, never redraws menu.
+  MainLoopPacing::State headless{};
+  headless.windowed = false;
+  CHECK(p.pop_timeout_ms(headless, t0, t0) == MainLoopPacing::kHeadlessPopTimeoutMs);
+  CHECK(p.should_poll_events(false, t0));
+  CHECK_FALSE(p.should_poll_events(false, t0 + Ms(50)));
+  CHECK(p.should_poll_events(false, t0 + Ms(100)));
+  CHECK_FALSE(p.should_redraw(headless, t0 + Ms(500), t0));
+
+  // Windowed unpaused gameplay: 16 ms timeout, always polls events, 100 ms stall redraw.
+  MainLoopPacing::State gameplay{};
+  gameplay.windowed = true;
+  gameplay.paused = false;
+  gameplay.menu_visible = true;
+  CHECK(p.pop_timeout_ms(gameplay, t0, t0) == MainLoopPacing::kUnpausedPopTimeoutMs);
+  CHECK(p.should_poll_events(true, t0 + Ms(5)));
+  CHECK(p.redraw_interval(gameplay, t0) == Ms(100));
+  CHECK_FALSE(p.should_redraw(gameplay, t0 + Ms(50), t0));
+  CHECK(p.should_redraw(gameplay, t0 + Ms(100), t0));
+
+  // Housekeeping: immediate on frame, event, or forced; throttled to 100 ms on empty ticks.
+  CHECK(p.should_run_housekeeping(true, false, false, t0));
+  CHECK_FALSE(p.should_run_housekeeping(false, false, false, t0 + Ms(40)));
+  CHECK(p.should_run_housekeeping(false, true, false, t0 + Ms(40)));
+  CHECK_FALSE(p.should_run_housekeeping(false, false, false, t0 + Ms(100)));
+  CHECK(p.should_run_housekeeping(false, false, true, t0 + Ms(100)));
+  CHECK(p.should_run_housekeeping(false, false, false, t0 + Ms(200)));
+
+  // Paused with visible menu: 16 ms active for 500 ms after UI activity, then 250 ms idle.
+  MainLoopPacing::State paused{};
+  paused.windowed = true;
+  paused.paused = true;
+  paused.menu_visible = true;
+  p.on_ui_activity(t0);
+  CHECK(p.ui_active(paused, t0 + Ms(100)));
+  CHECK(p.redraw_interval(paused, t0 + Ms(100)) == Ms(16));
+  // 5 ms since last present -> sleeps remaining 11 ms (caps high-rate mouse to 60 Hz).
+  CHECK(p.pop_timeout_ms(paused, t0 + Ms(5), t0) == 11);
+  // >= 16 ms since last present -> immediate redraw with 0 ms wait.
+  CHECK(p.pop_timeout_ms(paused, t0 + Ms(20), t0) == 0);
+  CHECK(p.should_redraw(paused, t0 + Ms(20), t0));
+
+  // At 500 ms idle: backs off to 250 ms (4 Hz) redraw and 50 ms pop timeout.
+  const auto idle = t0 + Ms(500);
+  CHECK_FALSE(p.ui_active(paused, idle));
+  CHECK(p.redraw_interval(paused, idle) == Ms(250));
+  CHECK(p.pop_timeout_ms(paused, idle, idle) == MainLoopPacing::kPausedIdlePopTimeoutMs);
+  CHECK_FALSE(p.should_redraw(paused, idle + Ms(50), idle));
+  CHECK_FALSE(p.should_redraw(paused, idle + Ms(200), idle));
+  CHECK(p.should_redraw(paused, idle + Ms(250), idle));
+
+  // Instant wakeup back to 16 ms (0 ms wait if >= 16 ms elapsed) on any event.
+  MainLoopPacing::State with_event = paused;
+  with_event.had_events = true;
+  CHECK(p.ui_active(with_event, idle + Ms(100)));
+  CHECK(p.redraw_interval(with_event, idle + Ms(100)) == Ms(16));
+  CHECK(p.pop_timeout_ms(with_event, idle + Ms(100), idle) == 0);
+  CHECK(p.should_redraw(with_event, idle + Ms(100), idle));
+
+  // Notice keeps paused redraws at 60 Hz until the notice expires, then backs off.
+  p.on_notice(idle + Ms(100), Ms(3000));
+  CHECK(p.ui_active(paused, idle + Ms(2000)));
+  CHECK(p.redraw_interval(paused, idle + Ms(2000)) == Ms(16));
+  CHECK_FALSE(p.ui_active(paused, idle + Ms(3200)));
+  CHECK(p.redraw_interval(paused, idle + Ms(3200)) == Ms(250));
+
+  // Overlay, input capture, and link discovery each keep paused redraws at 60 Hz.
+  MainLoopPacing::State overlay = paused;
+  overlay.overlay = true;
+  CHECK(p.redraw_interval(overlay, idle + Ms(4000)) == Ms(16));
+  MainLoopPacing::State capture = paused;
+  capture.capturing = true;
+  CHECK(p.redraw_interval(capture, idle + Ms(4000)) == Ms(16));
+  MainLoopPacing::State linking = paused;
+  linking.link_discovering = true;
+  CHECK(p.redraw_interval(linking, idle + Ms(4000)) == Ms(16));
 }

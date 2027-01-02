@@ -32,8 +32,19 @@ Machine::~Machine() {
   if (hw_) hw_->stop();
 }
 
-bool Machine::boot(const std::string& image_path, os::BootResult* boot, std::string* error) {
-  if (!disc_.open(image_path, error)) return false;
+bool Machine::open_disc(const std::string& image_path, std::string* error) {
+  if (disc_.is_open()) {
+    if (error) *error = "disc image is already open";
+    return false;
+  }
+  return disc_.open(image_path, error);
+}
+
+bool Machine::boot_opened(os::BootResult* boot, std::string* error) {
+  if (!disc_.is_open()) {
+    if (error) *error = "no disc image open";
+    return false;
+  }
   if (!game_id_.empty() && disc_.game_id() != game_id_) disc_.set_game_id(game_id_);
   disc_.preload();
 
@@ -99,6 +110,10 @@ bool Machine::boot(const std::string& image_path, os::BootResult* boot, std::str
   entry_ = result.entry_point;
   if (boot) *boot = result;
   return true;
+}
+
+bool Machine::boot(const std::string& image_path, os::BootResult* boot, std::string* error) {
+  return open_disc(image_path, error) && boot_opened(boot, error);
 }
 
 triforce::Controls Machine::controls() const {
