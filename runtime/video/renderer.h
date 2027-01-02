@@ -149,6 +149,15 @@ class Renderer {
   u32 live_pipelines() const { return static_cast<u32>(tev_pipelines_.size() + clear_pipelines_.size()); }
   u64 live_texture_bytes() const;
 
+  // Remembers the TEV pipelines seen so far in `path` (UTF-8) so later runs
+  // create them at start-up instead of mid-frame. load_pipeline_cache()
+  // returns how many pipelines were pre-warmed (0 if the file is missing or
+  // unreadable); save_pipeline_cache() writes the file atomically only when
+  // new pipelines were created since the last load or save.
+  std::size_t load_pipeline_cache(const std::string& path);
+  bool save_pipeline_cache(const std::string& path);
+  bool pipeline_cache_dirty() const { return pipeline_cache_dirty_; }
+
  private:
   struct Texture {
     SDL_GPUTexture* texture = nullptr;
@@ -158,7 +167,7 @@ class Renderer {
   };
 
   bool create_device(SDL_Window* window, bool debug, const char* preferred, std::string* error);
-  SDL_GPUGraphicsPipeline* tev_pipeline(gx::PipelineKey key);
+  SDL_GPUGraphicsPipeline* tev_pipeline(gx::PipelineKey key, bool from_cache = false);
   SDL_GPUGraphicsPipeline* clear_pipeline(bool color, bool alpha, bool depth);
   SDL_GPUSampler* sampler(u32 mode0, u32 mode1, bool native_lod);
   SDL_GPUShader* shader(const ShaderCode& code, bool fragment, u32 samplers, u32 uniforms);
@@ -229,6 +238,7 @@ class Renderer {
   SDL_GPUSampler* linear_ = nullptr;
   SDL_GPUSampler* nearest_ = nullptr;
   std::unordered_map<u32, SDL_GPUGraphicsPipeline*> tev_pipelines_;
+  bool pipeline_cache_dirty_ = false;
   std::unordered_map<u32, SDL_GPUGraphicsPipeline*> clear_pipelines_;
   std::unordered_map<u64, SDL_GPUSampler*> samplers_;
   std::unordered_map<u32, Texture> textures_;

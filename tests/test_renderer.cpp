@@ -14,12 +14,17 @@
 
 #include <SDL3/SDL.h>
 
+#include <chrono>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <memory>
 #include <string>
 
 #include "gx/frame.h"
+#include "os/utf8.h"
+#include "test_temp.h"
 #include "video/renderer.h"
 
 namespace {
@@ -44,6 +49,10 @@ constexpr u32 kWrite = 1u << 15 | 1u << 16;
 constexpr u32 kDepthLess = 1u << 17 | 1u << 18;
 constexpr u32 kDepthWrite = 1u << 21;
 constexpr u32 kEarlyZ = 1u << 22;
+constexpr u32 kOpaqueDepth = kWrite | kDepthLess | kDepthWrite;
+constexpr u32 kAlphaBlend = 1u | (4u << 1) | (5u << 4) | (4u << 7) | (5u << 10) | kWrite | kDepthLess;
+constexpr u32 kAdditiveBlend = 1u | (4u << 1) | (1u << 4) | (4u << 7) | (1u << 10) | kWrite | kDepthLess;
+constexpr u32 kEarlyZWrite = kWrite | kDepthLess | kDepthWrite | kEarlyZ;
 
 // One TEV stage whose colour and alpha are texture map 0's, at texture
 // coordinate 0 (scaled so that s and t run across the texture).
@@ -142,6 +151,58 @@ u32 expected_depth(u32 x, u32 y) {
 constexpr u32 kPoints[][2] = {{80, 132},  {240, 132}, {80, 396},  {240, 396}, {480, 132},
                               {400, 330}, {560, 330}, {400, 462}, {560, 462}};
 
+// A frame using four distinct TEV pipeline keys (no clear command, so
+// live_pipelines() equals the TEV pipeline count).
+std::unique_ptr<gx::Frame> make_cache_frame() {
+  auto f = std::make_unique<gx::Frame>();
+  f->texels.resize(sizeof(kTexels));
+  std::memcpy(f->texels.data(), kTexels, sizeof(kTexels));
+  f->uploads.push_back({kTexture, 2, 2, 1, 0});
+  f->uniforms.push_back(texture_stage());
+  f->states = {draw_state(kOpaqueDepth), draw_state(kAlphaBlend), draw_state(kAdditiveBlend), draw_state(kEarlyZWrite)};
+
+  quad(*f, 0, 0, 0, 320, 264, 0.5f);
+  quad(*f, 1, 160, 132, 480, 396, 0.25f);
+  quad(*f, 2, 320, 0, 640, 264, 0.25f);
+  quad(*f, 3, 320, 264, 640, 528, kFrontZ);
+
+  gx::CopyCmd copy{};
+  copy.dest = kXfb;
+  copy.src_width = copy.width = kWidth;
+  copy.src_height = copy.height = kHeight;
+  copy.format = gx::CopyFormat::XFB;
+  copy.gamma = 1.0f;
+  copy.filter[1] = 64;
+  f->copies.push_back(copy);
+  f->commands.push_back({gx::Command::Type::Copy, 0});
+  f->xfb = kXfb;
+  f->xfb_width = kWidth;
+  f->xfb_height = kHeight;
+  return f;
+}
+
+bool init_headless(video::Renderer& renderer) {
+  std::string error;
+  if (renderer.init(nullptr, 1, &error)) return true;
+  if (error.starts_with("could not create a GPU device")) {
+    MESSAGE("skipped: " << error);
+    g_skipped = true;
+    return false;
+  }
+  FAIL(error);
+  return false;
+}
+
+std::string read_file_text(const std::filesystem::path& path) {
+  std::ifstream f(path, std::ios::binary);
+  return std::string(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
+}
+
+void write_file_text(const std::filesystem::path& path, const std::string& text) {
+  std::ofstream f(path, std::ios::binary);
+  f.write(text.data(), static_cast<std::streamsize>(text.size()));
+}
+
 }  // namespace
 
 TEST_CASE("a frame renders the same on every GPU API") {
@@ -237,6 +298,178 @@ TEST_CASE("the preferred GPU API is tried first, and the others after it") {
     std::string error;
     REQUIRE_MESSAGE(renderer.init(nullptr, 1, &error, "opengl"), error);
     CHECK(std::string(renderer.driver()) == default_driver);
+  }
+  SDL_Quit();
+}
+
+TEST_CASE("pipeline cache: save, pre-warm and pixel-identical redraw") {
+  if (!SDL_Init(SDL_INIT_VIDEO)) {
+    MESSAGE("skipped: no video (" << SDL_GetError() << ")");
+    g_skipped = true;
+    return;
+  }
+  const std::filesystem::path cache_fs_path = opengp_test::temp_dir("pipeline_cache_roundtrip") / "nested" / "pipelines.cache";
+  const std::string cache_path = os::utf8(cache_fs_path);
+  const auto frame = make_cache_frame();
+  video::Image cold_image;
+  bool ok = false;
+  {
+    video::Renderer renderer;
+    ok = init_headless(renderer);
+    if (ok) {
+      CHECK(renderer.live_pipelines() == 0);
+      CHECK_FALSE(renderer.pipeline_cache_dirty());
+      // Nothing created yet: save succeeds without creating a file.
+      CHECK(renderer.save_pipeline_cache(cache_path));
+      CHECK_FALSE(std::filesystem::exists(cache_fs_path));
+
+      renderer.render(*frame, &cold_image, false);
+      CHECK(renderer.live_pipelines() == 4);
+      CHECK(renderer.pipeline_cache_dirty());
+      REQUIRE(renderer.save_pipeline_cache(cache_path));
+      CHECK_FALSE(renderer.pipeline_cache_dirty());
+      REQUIRE(std::filesystem::exists(cache_fs_path));
+
+      const std::string expected =
+          "# OpenGP pipeline cache v1\n"
+          "00078619\n"
+          "00079659\n"
+          "00278000\n"
+          "00678000\n";
+      CHECK(read_file_text(cache_fs_path) == expected);
+    }
+  }
+  if (ok) {
+    video::Renderer warmed;
+    REQUIRE(init_headless(warmed));
+    CHECK(warmed.live_pipelines() == 0);
+    CHECK(warmed.load_pipeline_cache(cache_path) == 4);
+    CHECK(warmed.live_pipelines() == 4);
+    CHECK_FALSE(warmed.pipeline_cache_dirty());
+
+    video::Image warm_image;
+    warmed.render(*frame, &warm_image, false);
+    CHECK(warmed.live_pipelines() == 4);
+    CHECK_FALSE(warmed.pipeline_cache_dirty());
+    REQUIRE(warm_image.width == cold_image.width);
+    REQUIRE(warm_image.height == cold_image.height);
+    CHECK(warm_image.rgba == cold_image.rgba);
+
+    // A brand-new draw state marks the cache dirty and merges with warmed keys on save.
+    auto extra = std::make_unique<gx::Frame>();
+    extra->uniforms.push_back(texture_stage());
+    extra->states = {draw_state(kWrite)};
+    quad(*extra, 0, 0, 0, 64, 64, 0.5f);
+    warmed.render(*extra, nullptr, false);
+    CHECK(warmed.live_pipelines() == 5);
+    CHECK(warmed.pipeline_cache_dirty());
+    REQUIRE(warmed.save_pipeline_cache(cache_path));
+    CHECK_FALSE(warmed.pipeline_cache_dirty());
+    const std::string merged =
+        "# OpenGP pipeline cache v1\n"
+        "00018000\n"
+        "00078619\n"
+        "00079659\n"
+        "00278000\n"
+        "00678000\n";
+    CHECK(read_file_text(cache_fs_path) == merged);
+  }
+  SDL_Quit();
+}
+
+TEST_CASE("pipeline cache: corrupt, unknown-version, invalid-mask, duplicate and missing files") {
+  if (!SDL_Init(SDL_INIT_VIDEO)) {
+    MESSAGE("skipped: no video (" << SDL_GetError() << ")");
+    g_skipped = true;
+    return;
+  }
+  const std::filesystem::path dir = opengp_test::temp_dir("pipeline_cache_malformed");
+  {
+    video::Renderer renderer;
+    if (init_headless(renderer)) {
+      // Missing file is normal on first run.
+      CHECK(renderer.load_pipeline_cache(os::utf8(dir / "missing.cache")) == 0);
+      CHECK(renderer.live_pipelines() == 0);
+      CHECK_FALSE(renderer.pipeline_cache_dirty());
+
+      // Empty file.
+      const std::filesystem::path empty = dir / "empty.cache";
+      write_file_text(empty, "");
+      CHECK(renderer.load_pipeline_cache(os::utf8(empty)) == 0);
+      CHECK(renderer.live_pipelines() == 0);
+
+      // Unknown / future version header.
+      const std::filesystem::path future = dir / "v2.cache";
+      write_file_text(future, "# OpenGP pipeline cache v2\n00018000\n");
+      CHECK(renderer.load_pipeline_cache(os::utf8(future)) == 0);
+      CHECK(renderer.live_pipelines() == 0);
+
+      // Truncated / garbage header.
+      const std::filesystem::path corrupt = dir / "corrupt.cache";
+      write_file_text(corrupt, std::string("# OpenGP pipe\0\xFF\x01\n00018000\n", 26));
+      CHECK(renderer.load_pipeline_cache(os::utf8(corrupt)) == 0);
+      CHECK(renderer.live_pipelines() == 0);
+
+      // Valid v1 header mixed with invalid bitmasks, malformed lines, comments and duplicates.
+      const std::filesystem::path mixed = dir / "mixed.cache";
+      write_file_text(mixed,
+                      "# OpenGP pipeline cache v1\r\n"
+                      "\r\n"
+                      "# comment line\n"
+                      "  00018000  \r\n"
+                      "18000\n"             // duplicate without leading zeros
+                      "00018000\n"          // duplicate
+                      "00800000\n"          // invalid: bit 23 set
+                      "80000000\n"          // invalid: bit 31 set
+                      "FFFFFFFF\n"          // invalid: upper bits set
+                      "0x00278000\n"        // invalid: 0x prefix
+                      "-1\n"                // invalid: sign
+                      "+18000\n"            // invalid: sign
+                      "ZZZZZZZZ\n"          // invalid: non-hex
+                      "00278000 junk\n"     // invalid: trailing tokens
+                      "000000001\n"         // invalid: >8 hex digits
+                      "\t00079659\t\r\n"    // valid
+                      "000b8000\n"          // valid lowercase hex (depth EQUAL)
+                      "000B8000\n"          // duplicate in uppercase
+                      "000F8000\n"          // valid uppercase hex (depth LEQUAL)
+                      "00678000");          // valid without trailing newline
+      CHECK(renderer.load_pipeline_cache(os::utf8(mixed)) == 5);
+      CHECK(renderer.live_pipelines() == 5);
+      CHECK_FALSE(renderer.pipeline_cache_dirty());
+
+      // Loading the same file again deduplicates against already-warmed pipelines.
+      CHECK(renderer.load_pipeline_cache(os::utf8(mixed)) == 0);
+      CHECK(renderer.live_pipelines() == 5);
+      CHECK_FALSE(renderer.pipeline_cache_dirty());
+    }
+  }
+  SDL_Quit();
+}
+
+TEST_CASE("pipeline cache: no-op save when clean does not rewrite the file") {
+  if (!SDL_Init(SDL_INIT_VIDEO)) {
+    MESSAGE("skipped: no video (" << SDL_GetError() << ")");
+    g_skipped = true;
+    return;
+  }
+  const std::filesystem::path path = opengp_test::temp_dir("pipeline_cache_noop") / "pipelines.cache";
+  const std::string original =
+      "# OpenGP pipeline cache v1\n"
+      "# keep-unchanged-marker\n"
+      "00278000\n"
+      "00678000\n";
+  write_file_text(path, original);
+  const auto backdated = std::filesystem::last_write_time(path) - std::chrono::seconds(60);
+  std::filesystem::last_write_time(path, backdated);
+  {
+    video::Renderer renderer;
+    if (init_headless(renderer)) {
+      REQUIRE(renderer.load_pipeline_cache(os::utf8(path)) == 2);
+      CHECK_FALSE(renderer.pipeline_cache_dirty());
+      CHECK(renderer.save_pipeline_cache(os::utf8(path)));
+      CHECK(std::filesystem::last_write_time(path) == backdated);
+      CHECK(read_file_text(path) == original);
+    }
   }
   SDL_Quit();
 }
