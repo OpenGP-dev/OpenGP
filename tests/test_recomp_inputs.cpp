@@ -57,7 +57,115 @@ TEST_CASE("symbols.txt parsing") {
 
   SymbolFile bad;
   CHECK_FALSE(bad.parse("oops .text:0x80000000;\n", &err));
+  CHECK(err == "line 1: expected '='");
   CHECK_FALSE(bad.parse("x = .text:0xZZ;\n", &err));
+  CHECK(err == "line 1: bad address '.text:0xZZ'");
+  CHECK_FALSE(bad.parse("\"unterminated = .text:0x10;\n", &err));
+  CHECK(err == "line 1: unterminated quoted name");
+  CHECK_FALSE(bad.parse("x = .text:0x10\n", &err));
+  CHECK(err == "line 1: expected ';'");
+  CHECK_FALSE(bad.parse("x = .text:0x10; // size:bad\n", &err));
+  CHECK(err == "line 1: bad size 'bad'");
+  CHECK_FALSE(bad.parse("x = 0x100000000;\n", &err));
+  CHECK(err == "line 1: bad address '0x100000000'");
+  CHECK_FALSE(bad.parse("x = 0x;\n", &err));
+  CHECK(err == "line 1: bad address '0x'");
+
+  // CRLF, indented comments, no trailing newline, valueless attributes, decimal numbers.
+  SymbolFile crlf;
+  const std::string crlf_text =
+      "   // indented comment\r\n"
+      "   \r\n"
+      "  fn_a = .text:0X80001000; // type:function size:64 scope:local hidden align:4\r\n"
+      "\"a=b;c\" = 1234; // type:object";
+  REQUIRE_MESSAGE(crlf.parse(crlf_text, &err), err);
+  REQUIRE(crlf.symbols.size() == 2);
+  CHECK(crlf.symbols[0].name == "fn_a");
+  CHECK(crlf.symbols[0].address == 0x80001000u);
+  CHECK(*crlf.symbols[0].size == 64u);
+  CHECK(crlf.symbols[0].scope == "local");
+  CHECK(crlf.symbols[0].attributes.at("hidden").empty());
+  CHECK(crlf.symbols[0].attributes.at("align") == "4");
+  CHECK(crlf.symbols[1].name == "a=b;c");
+  CHECK(crlf.symbols[1].address == 1234u);
+  CHECK(crlf.symbols[1].section.empty());
+
+  // load() error formatting on missing and malformed files.
+  const auto dir = opengp_test::temp_dir("symbols_load");
+  SymbolFile missing;
+  CHECK_FALSE(missing.load((dir / "does_not_exist.txt").string(), &err));
+  CHECK(err.starts_with("cannot open "));
+  const auto bad_path = dir / "bad.txt";
+  {
+    std::ofstream out(bad_path, std::ios::binary);
+    out << "good = .text:0x80001000;\nbad_line\n";
+  }
+  SymbolFile malformed;
+  CHECK_FALSE(malformed.load(bad_path.string(), &err));
+  CHECK(err == bad_path.string() + ": line 2: expected '='");
+  std::filesystem::remove_all(dir);
+}
+
+TEST_CASE("parallel codegen produces deterministic output and preserves unchanged files") {
+  DolBuilder b;
+  // Build 40 small functions: li r3, N; blr
+  std::vector<u8> text;
+  std::string sym_text;
+  for (u32 i = 0; i < 40; ++i) {
+    const u32 pc = 0x80003100u + i * 8u;
+    const u32 insn0 = gekko::encode(gekko::Op::addi, {3, 0, static_cast<gekko::s64>(i)});
+    const u32 insn1 = 0x4E800020u;  // blr
+    for (u32 w : {insn0, insn1}) {
+      text.push_back(static_cast<u8>(w >> 24));
+      text.push_back(static_cast<u8>(w >> 16));
+      text.push_back(static_cast<u8>(w >> 8));
+      text.push_back(static_cast<u8>(w));
+    }
+    char line[128];
+    std::snprintf(line, sizeof(line), "fn_%u = .text:0x%08X; // type:function size:0x8\n", i, pc);
+    sym_text += line;
+  }
+  b.add_text(0x80003100u, text);
+  b.set_entry(0x80003100u);
+
+  Dol dol;
+  std::string err;
+  REQUIRE_MESSAGE(dol.parse(b.build(), &err), err);
+  SymbolFile symbols;
+  REQUIRE_MESSAGE(symbols.parse(sym_text, &err), err);
+  Config cfg;
+  cfg.file_count = 16;
+  Program prog;
+  REQUIRE_MESSAGE(prog.build(dol, &symbols, cfg, &err), err);
+
+  const auto dir1 = opengp_test::temp_dir("gen_par1");
+  const auto dir2 = opengp_test::temp_dir("gen_par2");
+  GenerateStats st1, st2, st3;
+  REQUIRE_MESSAGE(generate(prog, dir1.string(), &st1, &err), err);
+  REQUIRE_MESSAGE(generate(prog, dir2.string(), &st2, &err), err);
+  // Incremental run over existing unchanged files.
+  REQUIRE_MESSAGE(generate(prog, dir1.string(), &st3, &err), err);
+
+  CHECK(st1.functions == 40u);
+  CHECK(st1.instructions == 80u);
+  CHECK(st2.functions == st1.functions);
+  CHECK(st2.instructions == st1.instructions);
+  CHECK(st3.functions == st1.functions);
+  CHECK(st3.instructions == st1.instructions);
+
+  auto read_all = [](const std::filesystem::path& p) {
+    std::ifstream f(p, std::ios::binary);
+    return std::string((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+  };
+  for (const char* name : {"ppc_recomp_shared.h", "ppc_addresses.h", "ppc_func_mapping.cpp", "recomp_report.txt"}) {
+    CHECK(read_all(dir1 / name) == read_all(dir2 / name));
+  }
+  for (u32 i = 0; i < cfg.file_count; ++i) {
+    const std::string name = "ppc_recomp." + std::to_string(i) + ".cpp";
+    CHECK(read_all(dir1 / name) == read_all(dir2 / name));
+  }
+  std::filesystem::remove_all(dir1);
+  std::filesystem::remove_all(dir2);
 }
 
 TEST_CASE("recomp.toml parsing") {
