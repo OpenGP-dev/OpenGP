@@ -50,6 +50,10 @@ add_executable(test_pause test_pause.cpp)
 target_link_libraries(test_pause PRIVATE opengp_machine doctest opengp_warnings)
 add_test(NAME pause COMMAND test_pause)
 
+add_executable(test_runtime_core test_runtime_core.cpp)
+target_link_libraries(test_runtime_core PRIVATE opengp_machine doctest opengp_warnings)
+add_test(NAME runtime_core COMMAND test_runtime_core)
+
 add_executable(test_hardening test_hardening.cpp)
 target_link_libraries(test_hardening PRIVATE opengp_machine doctest opengp_warnings)
 add_test(NAME hardening COMMAND test_hardening)

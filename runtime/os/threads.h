@@ -75,7 +75,7 @@ class ThreadManager {
   void service_interrupts(ppc::Context& ctx);
 
   // Number of guest threads that have been started (for diagnostics).
-  int thread_count() const { return static_cast<int>(threads_.size()); }
+  int thread_count() const { return thread_count_.load(std::memory_order_relaxed); }
   // Exceptions delivered, and how many of their handlers had to be unwound
   // with ExceptionReturn (for profiling).
   u64 exceptions_delivered() const { return exceptions_delivered_.load(std::memory_order_relaxed); }
@@ -105,9 +105,9 @@ class ThreadManager {
   hw::Hardware& hw_;
   u8* base_;
   std::mutex mutex_;
-  std::condition_variable cv_;
   HostThread* running_ = nullptr;
   std::vector<std::unique_ptr<HostThread>> threads_;
+  std::atomic<int> thread_count_{0};
   std::unordered_map<u32, Owner> owners_;  // only touched by the thread holding the CPU
   std::atomic<u64> exceptions_delivered_{0}, exception_returns_{0}, idle_waits_{0}, idle_ns_{0};
   u64 idle_seen_ = 0;  // exceptions_delivered_ when the idle hook last returned
