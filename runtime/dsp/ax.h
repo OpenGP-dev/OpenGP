@@ -14,7 +14,6 @@
 #pragma once
 
 #include <array>
-#include <memory>
 
 #include "hw/dsp.h"
 
@@ -37,7 +36,7 @@ class AxUcode : public hw::DspUcode {
   static constexpr u32 kFrameSamples = 5 * 32;
 
  private:
-  class VoiceAccelerator;
+  struct FastAccelerator;
   struct Pb;
   enum class MailState { CmdListSize, CmdListAddress, NextTask };
 
@@ -48,7 +47,9 @@ class AxUcode : public hw::DspUcode {
   void setup_processing(u32 init_addr);
   void download_and_mix_with_volume(u32 addr, u16 vol_main, u16 vol_auxa, u16 vol_auxb);
   void process_pb_list(u32 pb_addr);
-  void process_voice(Pb& pb, int* const* buffers, u32 mixer);
+  void process_voice(Pb& pb, int* const* buffers, u32 mixer, u32 count);
+  void process_adpcm_batch4(Pb* pbs[4], const u32 mixers[4], int* const* buffers);
+  void mix_voice_buses(Pb& pb, const s16* samples, u32 count, int* const* buffers, u32 mixer);
   void mix_aux(int aux_id, u32 write_addr, u32 read_addr);
   void upload_lrs(u32 dst_addr);
   void set_main_lr(u32 src_addr);
@@ -75,7 +76,6 @@ class AxUcode : public hw::DspUcode {
   int buses_[kBuses][kFrameSamples]{};
 
   u16 compressor_pos_ = 0;
-  std::unique_ptr<VoiceAccelerator> accelerator_;
 };
 
 }  // namespace dsp
