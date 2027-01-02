@@ -12,7 +12,10 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <iomanip>
+#include <locale>
 #include <map>
+#include <sstream>
 #include <vector>
 
 #include "input/menu_chord.h"
@@ -424,11 +427,16 @@ bool same_source(const Source& a, const Source& b) { return same_input(a, b) && 
 std::string config_text(const Config& c) {
   const std::string_view defaults(kDefaultConfig);
   std::string out(defaults.substr(0, defaults.find("\n[keyboard]") + 1));  // the comments before the first section
-  char number[32];
-  auto real = [&](float v) {
-    std::snprintf(number, sizeof(number), "%.2f", static_cast<double>(v));
-    return std::string(number);
+  // Classic locale: TOML requires a decimal point, never a locale's comma (issue #89).
+  auto format_number = [](float v, int precision) {
+    if (v == 0.0f) v = 0.0f;  // avoid "-0.00" / "-0"
+    std::ostringstream ss;
+    ss.imbue(std::locale::classic());
+    ss << std::fixed << std::setprecision(precision) << static_cast<double>(v);
+    return ss.str();
   };
+  auto real = [&](float v) { return format_number(v, 2); };
+  auto degrees = [&](float v) { return format_number(v, 0); };
   auto section = [&](const char* name, const Bindings& b, bool axes, bool deadzone) {
     out += std::string("[") + name + "]\n";
     if (std::string_view(name) == "joystick") {
@@ -468,10 +476,6 @@ std::string config_text(const Config& c) {
   const std::size_t wheel = defaults.find("[wheel]\n");
   const std::string_view wheel_comment =
       defaults.substr(wheel + 8, defaults.find("rotation =", wheel) - (wheel + 8));
-  auto degrees = [&](float v) {
-    std::snprintf(number, sizeof(number), "%.0f", static_cast<double>(v));
-    return std::string(number);
-  };
   out += "[steering]\n# Keys and buttons turn the wheel gradually: full turns per second.\nspeed = " + real(c.steer_speed) +
          "\n\n[wheel]\n" + std::string(wheel_comment) + "rotation = " + degrees(c.wheel_rotation) +
          "\nrange = " + degrees(c.wheel_range) + "\n\n[force_feedback]\n# 0 turns it off, 1 is the game's full strength.\nstrength = " + real(c.ffb_strength) +
