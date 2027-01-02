@@ -1,10 +1,11 @@
 name: Game data
 
-# Checks that no game data is committed, on every push to main and every pull
-# request, including those that only change documentation (which ci.yml skips).
+# Checks that no game data is committed, on every push to main and beta and
+# every pull request, including those that only change documentation (which
+# ci.yml skips).
 on:
   push:
-    branches: [main]
+    branches: [main, beta]
   pull_request:
   workflow_dispatch:
 
