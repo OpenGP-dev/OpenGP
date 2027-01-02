@@ -61,6 +61,15 @@ class Machine {
   void set_frame_offset(u64 frames) { frame_offset_ = frames; }
   u64 frame_offset() const { return frame_offset_; }
 
+  // Opens the disc image without booting it yet (so callers can verify its ID
+  // or main.dol SHA-1 on disc() before calling boot_opened() without opening
+  // the image twice).
+  bool open_disc(const std::string& image_path, std::string* error);
+
+  // Sizes RAM from the already-opened disc's bi2.bin, maps the hardware and
+  // runs the boot ROM emulation (apploader). Fills `boot` on success.
+  bool boot_opened(os::BootResult* boot, std::string* error);
+
   // Opens the disc image, sizes RAM from its bi2.bin, maps the hardware and
   // runs the boot ROM emulation (apploader). Fills `boot` on success.
   bool boot(const std::string& image_path, os::BootResult* boot, std::string* error);

@@ -515,6 +515,21 @@ struct HostInput::Impl {
   };
   static constexpr const char* kEffectNames[3] = {"spring", "friction", "torque"};
 
+  struct KeyBinding {
+    u8 control = 0;
+    int scancode = 0;
+  };
+  std::vector<KeyBinding> keyboard_flat;  // active keyboard sources (excludes pause/steer), contiguous for poll()
+  void rebuild_keyboard_cache() {
+    keyboard_flat.clear();
+    for (std::size_t c = 0; c < kControlCount; ++c) {
+      if (c == kPause || c == kSteer) continue;  // pause keys: handle_event(); keyboard has no whole axes
+      for (const Source& s : config.keyboard.sources[c]) {
+        if (s.kind == Source::Kind::Key && s.index >= 0) keyboard_flat.push_back({static_cast<u8>(c), s.index});
+      }
+    }
+  }
+
   Config config;
   std::string path;
   MenuChord menu_chord;
@@ -559,15 +574,14 @@ struct HostInput::Impl {
   static SDL_HapticEffect constant_effect(float level);
 
   // A source's raw value: -1..1 for whole axes, 0..1 otherwise.
-  static float raw(const Source& s, const Device* d) {
+  static float raw(const Source& s, const Device* d, const bool* keys = nullptr, int key_count = 0) {
     switch (s.kind) {
       case Source::Kind::Key: {
 #ifdef _WIN32
         if (g_background_keys) return system_key_down(s.index) ? 1.0f : 0.0f;
 #endif
-        int count = 0;
-        const bool* keys = SDL_GetKeyboardState(&count);
-        return s.index < count && keys[s.index] ? 1.0f : 0.0f;
+        if (!keys) keys = SDL_GetKeyboardState(&key_count);
+        return keys && s.index >= 0 && s.index < key_count && keys[s.index] ? 1.0f : 0.0f;
       }
       case Source::Kind::PadButton: return SDL_GetGamepadButton(d->gamepad, static_cast<SDL_GamepadButton>(s.index)) ? 1.0f : 0.0f;
       case Source::Kind::PadAxis: {
@@ -684,6 +698,7 @@ bool HostInput::load(const std::string& path, std::string* error) {
   } else if (!why.empty() && error) {
     *error = path + ": " + why;
   }
+  impl_->rebuild_keyboard_cache();
   impl_->apply_background();
   return ok;
 }
@@ -878,6 +893,7 @@ void HostInput::set_outputs(const triforce::Outputs& outputs) {
   Impl& m = *impl_;
   const triforce::Outputs previous = m.outputs;
   m.outputs = outputs;
+  if (m.devices.empty()) return;
   const bool changed = previous.centering != outputs.centering || previous.friction != outputs.friction ||
                        previous.roll != outputs.roll;
   const auto now = std::chrono::steady_clock::now();
@@ -899,48 +915,75 @@ triforce::Controls HostInput::poll() {
 
   std::array<float, kControlCount> amount{};  // strongest input for each control
   float steer_axis = 0.0f;
-  // With a steering wheel connected, the joysticks' steering comes from
-  // wheels only: the same [joystick] bindings apply to every joystick, and a
-  // separate set of pedals, a handbrake or a throttle could otherwise turn
-  // the wheel by its own axis 0.
-  bool have_wheel = false;
-  for (const auto& [id, d] : m.devices) have_wheel |= !d.gamepad && d.wheel;
-  auto gather = [&](const Bindings& b, Impl::Device* d) {
-    for (std::size_t c = 0; c < kControlCount; ++c) {
-      if (c == kPause && !d) continue;  // pause keys: see handle_event()
-      for (const Source& s : b.sources[c]) {
-        if (!Impl::present(s, d) || !Impl::for_device(s, d)) continue;
-        if (c == kSteer) {
-          if (!Impl::is_axis(s)) continue;
-          if (s.device.empty() && d && !d->gamepad && have_wheel && !d->wheel) continue;
-          float v = Impl::axis_value(s, d, b.deadzone);
-          // Wheels and other controllers: the wheel's range (gamepads' sticks have none).
-          if (d && !d->gamepad) v = wheel_steering(v, m.config.wheel_rotation, m.config.wheel_range);
-          if (std::fabs(v) > std::fabs(steer_axis)) steer_axis = v;
-        } else {
-          if (s.device.empty() && Impl::rests_centred(s, d)) {
-            if (!d->centred[static_cast<std::size_t>(s.index)]) {
-              d->centred[static_cast<std::size_t>(s.index)] = true;
-              std::fprintf(stderr,
-                           "[input] %s: \"%s\" leaves out %s, whose axis %d rests in the middle (bind it in "
-                           "Controls to choose its device)\n",
-                           kControlNames[c], source_name(s).c_str(), d->name.c_str(), s.index);
+
+  // Keyboard: fetch SDL's key state once instead of per bound key, and scan
+  // the flat cache of active bindings (zero pointer chasing, empty slots skipped).
+  if (!m.keyboard_flat.empty()) {
+    int key_count = 0;
+    const bool* const keys = g_background_keys ? nullptr : SDL_GetKeyboardState(&key_count);
+#ifdef _WIN32
+    if (g_background_keys) {
+      for (const Impl::KeyBinding& kb : m.keyboard_flat)
+        if (amount[kb.control] == 0.0f && system_key_down(kb.scancode)) amount[kb.control] = 1.0f;
+    } else
+#endif
+    if (keys) {
+      for (const Impl::KeyBinding& kb : m.keyboard_flat)
+        if (kb.scancode < key_count && keys[kb.scancode]) amount[kb.control] = 1.0f;
+    }
+  }
+
+  // Connected controllers: skip all device scans when none are attached.
+  bool have_gamepad = false;
+  if (!m.devices.empty()) {
+    // With a steering wheel connected, the joysticks' steering comes from
+    // wheels only: the same [joystick] bindings apply to every joystick, and a
+    // separate set of pedals, a handbrake or a throttle could otherwise turn
+    // the wheel by its own axis 0.
+    bool have_wheel = false;
+    for (const auto& [id, d] : m.devices) {
+      have_wheel |= !d.gamepad && d.wheel;
+      have_gamepad |= d.gamepad != nullptr;
+    }
+    auto gather = [&](const Bindings& b, Impl::Device* d) {
+      for (std::size_t c = 0; c < kControlCount; ++c) {
+        const auto& sources = b.sources[c];
+        if (sources.empty()) continue;
+        for (const Source& s : sources) {
+          if (!Impl::present(s, d) || !Impl::for_device(s, d)) continue;
+          if (c == kSteer) {
+            if (!Impl::is_axis(s)) continue;
+            if (s.device.empty() && !d->gamepad && have_wheel && !d->wheel) continue;
+            float v = Impl::axis_value(s, d, b.deadzone);
+            // Wheels and other controllers: the wheel's range (gamepads' sticks have none).
+            if (!d->gamepad) v = wheel_steering(v, m.config.wheel_rotation, m.config.wheel_range);
+            if (std::fabs(v) > std::fabs(steer_axis)) steer_axis = v;
+          } else {
+            if (s.device.empty() && Impl::rests_centred(s, d)) {
+              if (!d->centred[static_cast<std::size_t>(s.index)]) {
+                d->centred[static_cast<std::size_t>(s.index)] = true;
+                std::fprintf(stderr,
+                             "[input] %s: \"%s\" leaves out %s, whose axis %d rests in the middle (bind it in "
+                             "Controls to choose its device)\n",
+                             kControlNames[c], source_name(s).c_str(), d->name.c_str(), s.index);
+              }
+              continue;
             }
-            continue;
+            amount[c] = std::max(amount[c], Impl::amount(s, d, c == kGas || c == kBrake ? b.deadzone : 0.0f));
           }
-          amount[c] = std::max(amount[c], Impl::amount(s, d, c == kGas || c == kBrake ? b.deadzone : 0.0f));
         }
       }
-    }
-  };
-  gather(m.config.keyboard, nullptr);
-  for (auto& [id, d] : m.devices) gather(d.gamepad ? m.config.gamepad : m.config.joystick, &d);
+    };
+    for (auto& [id, d] : m.devices) gather(d.gamepad ? m.config.gamepad : m.config.joystick, &d);
+  }
 
   // Digital steering (and half axes) turns gradually, and recentres faster.
   const float target = amount[kSteerRight] - amount[kSteerLeft];
-  const float step = m.config.steer_speed * dt * ((target == 0.0f || target * m.digital_steer < 0.0f) ? 2.0f : 1.0f);
-  if (m.digital_steer < target) m.digital_steer = std::min(m.digital_steer + step, target);
-  else m.digital_steer = std::max(m.digital_steer - step, target);
+  if (target != 0.0f || m.digital_steer != 0.0f) {
+    const float step = m.config.steer_speed * dt * ((target == 0.0f || target * m.digital_steer < 0.0f) ? 2.0f : 1.0f);
+    if (m.digital_steer < target) m.digital_steer = std::min(m.digital_steer + step, target);
+    else m.digital_steer = std::max(m.digital_steer - step, target);
+  }
   const float steer = std::clamp(steer_axis + m.digital_steer, -1.0f, 1.0f);
 
   triforce::Controls c;
@@ -957,12 +1000,14 @@ triforce::Controls HostInput::poll() {
   // Back + Start opens the menu (see menu_chord.h): the first of the two is
   // held back from the game for a moment.
   bool half = false, both = false;
-  for (const auto& [id, d] : m.devices) {
-    if (!d.gamepad) continue;
-    const bool back = SDL_GetGamepadButton(d.gamepad, SDL_GAMEPAD_BUTTON_BACK);
-    const bool start = SDL_GetGamepadButton(d.gamepad, SDL_GAMEPAD_BUTTON_START);
-    both |= back && start;
-    half |= back != start;
+  if (have_gamepad) {
+    for (const auto& [id, d] : m.devices) {
+      if (!d.gamepad) continue;
+      const bool back = SDL_GetGamepadButton(d.gamepad, SDL_GAMEPAD_BUTTON_BACK);
+      const bool start = SDL_GetGamepadButton(d.gamepad, SDL_GAMEPAD_BUTTON_START);
+      both |= back && start;
+      half |= back != start;
+    }
   }
   m.menu_chord.filter(half, both, now, &c);
 
@@ -1037,6 +1082,7 @@ void HostInput::remove_binding(DeviceKind kind, std::size_t control, std::size_t
   auto& sources = impl_->bindings(kind).sources[control];
   if (index >= sources.size()) return;
   sources.erase(sources.begin() + static_cast<std::ptrdiff_t>(index));
+  if (kind == DeviceKind::Keyboard) impl_->rebuild_keyboard_cache();
   impl_->dirty = true;
 }
 
@@ -1079,6 +1125,7 @@ bool HostInput::Impl::finish_capture(const Source& source) {
   }
   if (std::none_of(sources.begin(), sources.end(), [&](const Source& s) { return same_source(s, source); })) {
     sources.push_back(source);
+    if (capture.kind == DeviceKind::Keyboard) rebuild_keyboard_cache();
     dirty = true;
   }
   capture.active = false;
@@ -1256,6 +1303,7 @@ void HostInput::restore_defaults() {
   std::string why;
   parse_config(kDefaultConfig, &defaults, &why);
   impl_->config = defaults;
+  impl_->rebuild_keyboard_cache();
   impl_->apply_background();
   impl_->dirty = true;
 }
