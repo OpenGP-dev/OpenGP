@@ -15,7 +15,9 @@
 #include <utility>
 
 #include "os/activity.h"
+#include "os/atomic_file.h"
 #include "os/notice.h"
+#include "os/utf8.h"
 
 // SPIR-V, compiled from shaders/ at build time.
 #include "blit_frag.h"
@@ -85,6 +87,33 @@ constexpr SDL_GPUBlendFactor kDstFactor[8] = {
     SDL_GPU_BLENDFACTOR_DST_ALPHA, SDL_GPU_BLENDFACTOR_ONE_MINUS_DST_ALPHA};
 
 u32 field(u32 v, u32 shift, u32 count) { return (v >> shift) & ((1u << count) - 1); }
+
+// Bits 0..22 of gx::PipelineKey (see gx/frame.h).
+constexpr u32 kPipelineKeyMask = (1u << 23) - 1;
+constexpr std::size_t kMaxCachedPipelines = 4096;
+constexpr std::size_t kMaxCacheFileBytes = 256 * 1024;
+constexpr std::string_view kPipelineCacheHeader = "# OpenGP pipeline cache v1";
+
+std::string_view trim_ascii(std::string_view s) {
+  while (!s.empty() && (s.front() == ' ' || s.front() == '\t' || s.front() == '\r')) s.remove_prefix(1);
+  while (!s.empty() && (s.back() == ' ' || s.back() == '\t' || s.back() == '\r')) s.remove_suffix(1);
+  return s;
+}
+
+bool parse_hex_u32(std::string_view s, u32* out) {
+  if (s.empty() || s.size() > 8) return false;
+  u32 v = 0;
+  for (const char c : s) {
+    u32 d = 0;
+    if (c >= '0' && c <= '9') d = static_cast<u32>(c - '0');
+    else if (c >= 'a' && c <= 'f') d = static_cast<u32>(c - 'a' + 10);
+    else if (c >= 'A' && c <= 'F') d = static_cast<u32>(c - 'A' + 10);
+    else return false;
+    v = (v << 4) | d;
+  }
+  *out = v;
+  return true;
+}
 
 u64 now_ns() {
   return static_cast<u64>(
@@ -551,7 +580,7 @@ bool Renderer::resize_efb(u32 width) {
 
 // ---- Pipelines and samplers ------------------------------------------------------------------
 
-SDL_GPUGraphicsPipeline* Renderer::tev_pipeline(gx::PipelineKey key) {
+SDL_GPUGraphicsPipeline* Renderer::tev_pipeline(gx::PipelineKey key, bool from_cache) {
   if (auto it = tev_pipelines_.find(key.bits); it != tev_pipelines_.end()) return it->second;
   const u32 k = key.bits;
 
@@ -595,7 +624,85 @@ SDL_GPUGraphicsPipeline* Renderer::tev_pipeline(gx::PipelineKey key) {
   SDL_GPUGraphicsPipeline* pipeline = SDL_CreateGPUGraphicsPipeline(device_, &p);
   if (!pipeline) std::fprintf(stderr, "[video] pipeline %08X: %s\n", k, SDL_GetError());
   tev_pipelines_.emplace(key.bits, pipeline);
+  if (pipeline && !from_cache) pipeline_cache_dirty_ = true;
   return pipeline;
+}
+
+std::size_t Renderer::load_pipeline_cache(const std::string& path) {
+  if (!device_ || path.empty()) return 0;
+  std::FILE* f = os::fopen_utf8(path, "rb");
+  if (!f) return 0;
+  std::string content(kMaxCacheFileBytes, '\0');
+  const std::size_t n = std::fread(content.data(), 1, content.size(), f);
+  const bool read_error = std::ferror(f) != 0;
+  const bool truncated = !read_error && n == content.size() && std::fgetc(f) != EOF;
+  std::fclose(f);
+  if (read_error) return 0;
+  content.resize(n);
+  if (truncated) {
+    const std::size_t nl = content.rfind('\n');
+    if (nl == std::string::npos) return 0;
+    content.resize(nl + 1);
+  }
+
+  std::string_view remaining(content);
+  auto next_line = [&remaining]() -> std::string_view {
+    const std::size_t nl = remaining.find('\n');
+    if (nl == std::string_view::npos) {
+      const std::string_view line = remaining;
+      remaining = {};
+      return line;
+    }
+    const std::string_view line = remaining.substr(0, nl);
+    remaining.remove_prefix(nl + 1);
+    return line;
+  };
+
+  if (remaining.empty()) return 0;
+  std::string_view header = next_line();
+  if (!header.empty() && header.back() == '\r') header.remove_suffix(1);
+  if (header != kPipelineCacheHeader) return 0;
+
+  std::size_t attempted = 0;
+  std::size_t warmed = 0;
+  while (!remaining.empty() && attempted < kMaxCachedPipelines) {
+    const std::string_view line = trim_ascii(next_line());
+    if (line.empty() || line.front() == '#') continue;
+    u32 bits = 0;
+    if (!parse_hex_u32(line, &bits)) continue;
+    if ((bits & ~kPipelineKeyMask) != 0) continue;
+    if (tev_pipelines_.find(bits) != tev_pipelines_.end()) continue;
+    ++attempted;
+    if (tev_pipeline({bits}, /*from_cache=*/true)) ++warmed;
+  }
+  return warmed;
+}
+
+bool Renderer::save_pipeline_cache(const std::string& path) {
+  if (!pipeline_cache_dirty_) return true;
+  if (path.empty()) return false;
+  std::vector<u32> keys;
+  keys.reserve(tev_pipelines_.size());
+  for (const auto& [bits, pipeline] : tev_pipelines_) {
+    if (pipeline && (bits & ~kPipelineKeyMask) == 0) keys.push_back(bits);
+  }
+  if (keys.empty()) {
+    pipeline_cache_dirty_ = false;
+    return true;
+  }
+  std::sort(keys.begin(), keys.end());
+  std::string out;
+  out.reserve(kPipelineCacheHeader.size() + 1 + keys.size() * 9);
+  out.append(kPipelineCacheHeader);
+  out.push_back('\n');
+  for (const u32 bits : keys) {
+    char buf[12];
+    const int len = std::snprintf(buf, sizeof(buf), "%08X\n", bits);
+    if (len > 0) out.append(buf, static_cast<std::size_t>(len));
+  }
+  if (!os::write_file_atomically(path, out.data(), out.size())) return false;
+  pipeline_cache_dirty_ = false;
+  return true;
 }
 
 SDL_GPUGraphicsPipeline* Renderer::clear_pipeline(bool color, bool alpha, bool depth) {

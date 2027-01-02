@@ -863,6 +863,11 @@ int run(const Game& game, int argc, char** argv) {
       return start_failed("The game cannot draw: " + error + "\n\nOpenGP needs a graphics card and driver with " +
                           needed + ". Updating the graphics driver often helps.");
     }
+    const std::string pipeline_cache = os::utf8(user_dir / "pipelines.cache");
+    const std::size_t warmed = renderer.load_pipeline_cache(pipeline_cache);
+    if (warmed > 0 && os::verbose())
+      std::fprintf(stderr, "[video] pre-warmed %zu pipeline%s from %s\n", warmed, warmed == 1 ? "" : "s",
+                   pipeline_cache.c_str());
     std::printf("  video:  %s%s\n", renderer.driver(), o.headless ? ", headless" : "");
     std::fflush(stdout);
 
@@ -908,7 +913,8 @@ int run(const Game& game, int argc, char** argv) {
       std::fprintf(stderr, "[opengp] entry point returned\n");
     }).detach();
 
-    auto save = [&settings_path, &use_input] {
+    auto save = [&settings_path, &pipeline_cache, &use_input] {
+      renderer.save_pipeline_cache(pipeline_cache);
       if (use_input) {
         std::string why;
         if (!host_input.save(&why)) os::notify_player("The controls could not be saved: " + why);
@@ -1027,6 +1033,20 @@ int run(const Game& game, int argc, char** argv) {
         restart(o, user_dir, argv[0], game.test_menu(), machine.frame_offset() + machine.gpu().frames());
       };
     }
+    std::optional<std::chrono::steady_clock::time_point> pipeline_cache_save_at;
+    auto flush_pipeline_cache = [&pipeline_cache, &pipeline_cache_save_at] {
+      if (!renderer.pipeline_cache_dirty()) {
+        pipeline_cache_save_at.reset();
+        return;
+      }
+      const auto now = std::chrono::steady_clock::now();
+      if (!pipeline_cache_save_at) {
+        pipeline_cache_save_at = now + std::chrono::seconds(2);
+      } else if (now >= *pipeline_cache_save_at) {
+        if (renderer.save_pipeline_cache(pipeline_cache)) pipeline_cache_save_at.reset();
+        else pipeline_cache_save_at = now + std::chrono::seconds(30);
+      }
+    };
     bool menu_was_open = false;
     // After the menu closes, the game gets no controls until they are all
     // released: the press that closed it (Enter, A, a click) is not for it.
@@ -1188,6 +1208,7 @@ int run(const Game& game, int argc, char** argv) {
           renderer.redraw();
           last_present = std::chrono::steady_clock::now();
         }
+        flush_pipeline_cache();
         continue;
       }
       // Frames count from power-on, across the game's reboots.
@@ -1255,6 +1276,7 @@ int run(const Game& game, int argc, char** argv) {
         model.profile = profiler.live();
       }
       queue.give_back(std::move(frame));
+      flush_pipeline_cache();
       if (shoot && shot.width) {
         std::error_code ec;
         fs::create_directories(shot_dir, ec);
