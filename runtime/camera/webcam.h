@@ -24,6 +24,7 @@
 #include "camera/namcam.h"
 
 struct SDL_Camera;
+struct SDL_Surface;
 
 namespace camera {
 
@@ -45,6 +46,10 @@ class Webcam final : public Source {
 
   // Also turns the webcam on, or keeps it on.
   bool picture(u8* rgb) override;
+
+  // Crops `frame` to 4:3 around its centre and scales/converts it to 320x240
+  // RGB24 in `out`. Returns false if the frame cannot be converted.
+  static bool convert_frame(SDL_Surface* frame, u8* out);
 
  private:
   void run();

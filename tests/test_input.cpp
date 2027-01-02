@@ -6,6 +6,9 @@
 #include <doctest.h>
 
 #include <cmath>
+#include <random>
+#include <string>
+#include <vector>
 
 #include "input/menu_chord.h"
 #include "input/script.h"
@@ -150,4 +153,127 @@ TEST_CASE("other controls are never held back") {
   r.chord.filter(true, false, r.now, &c);
   CHECK(c.item);
   CHECK(c.gas == 0.8f);
+}
+
+TEST_CASE("out-of-order overlapping events preserve insertion-order override and relative base") {
+  Script s;
+  std::string error;
+  // Event 1 starts earlier than Event 0, but was parsed later so it must win for gas.
+  REQUIRE(s.parse("100-200 gas=10 item; 50-250 gas=20 steer=200", &error));
+  CHECK(pedal(at(s, 150).gas) == 20);
+  CHECK(steer(at(s, 150)) == 200);
+  CHECK(at(s, 150).item);
+  CHECK(pedal(at(s, 75).gas) == 20);
+  CHECK_FALSE(at(s, 75).item);
+  CHECK(pedal(at(s, 220).gas) == 20);
+
+  // gas=0 explicitly overrides a previous gas=20, and a subsequent parse() uses
+  // the last-inserted event's begin (50) as its relative base.
+  REQUIRE(s.parse("+10-20 gas=0 start", &error));
+  CHECK(at(s, 60).start);
+  CHECK(pedal(at(s, 60).gas) == 0);
+  CHECK(at(s, 79).start);
+  CHECK(pedal(at(s, 79).gas) == 0);
+  CHECK_FALSE(at(s, 80).start);
+  CHECK(pedal(at(s, 80).gas) == 20);
+}
+
+TEST_CASE("indexed Script::apply matches naive linear scan on random overlapping scripts") {
+  struct RefEvent {
+    gekko::u64 begin, end;
+    Controls buttons{};
+    std::optional<gekko::u8> steering, gas, brake;
+  };
+  std::mt19937 rng(12345);
+  std::vector<RefEvent> ref;
+  std::string text;
+  for (int i = 0; i < 400; ++i) {
+    const gekko::u64 b = rng() % 500;
+    const gekko::u64 len = 1 + (rng() % 80);
+    RefEvent e;
+    e.begin = b;
+    e.end = b + len;
+    text += std::to_string(b) + "-" + std::to_string(e.end);
+    if (rng() % 3 == 0) { e.buttons.coin = true; text += " coin"; }
+    if (rng() % 4 == 0) { e.buttons.start = true; text += " start"; }
+    if (rng() % 3 == 0) { e.buttons.item = true; text += " item"; }
+    if (rng() % 2 == 0) { e.gas = static_cast<gekko::u8>(rng() % 256); text += " gas=" + std::to_string(*e.gas); }
+    if (rng() % 2 == 0) { e.steering = static_cast<gekko::u8>(rng() % 256); text += " steer=" + std::to_string(*e.steering); }
+    if (rng() % 4 == 0) { e.brake = static_cast<gekko::u8>(rng() % 256); text += " brake=" + std::to_string(*e.brake); }
+    if (!e.buttons.coin && !e.buttons.start && !e.buttons.item && !e.gas && !e.steering && !e.brake) {
+      e.buttons.cancel = true;
+      text += " cancel";
+    }
+    text += '\n';
+    ref.push_back(e);
+  }
+  Script s;
+  std::string error;
+  REQUIRE(s.parse(text, &error));
+
+  auto ref_at = [&](gekko::u64 frame) {
+    Controls c;
+    c.gas = 0.25f;
+    c.steering = -0.25f;
+    c.service = true;
+    for (const RefEvent& e : ref) {
+      if (frame < e.begin || frame >= e.end) continue;
+      c.coin |= e.buttons.coin;
+      c.start |= e.buttons.start;
+      c.item |= e.buttons.item;
+      c.cancel |= e.buttons.cancel;
+      c.test |= e.buttons.test;
+      c.service |= e.buttons.service;
+      if (e.steering) c.steering = std::clamp((static_cast<float>(*e.steering) - 128.0f) / 127.0f, -1.0f, 1.0f);
+      if (e.gas) c.gas = static_cast<float>(*e.gas) / 255.0f;
+      if (e.brake) c.brake = static_cast<float>(*e.brake) / 255.0f;
+    }
+    return c;
+  };
+  auto check_frame = [&](gekko::u64 frame) {
+    Controls got;
+    got.gas = 0.25f;
+    got.steering = -0.25f;
+    got.service = true;
+    s.apply(frame, got);
+    const Controls want = ref_at(frame);
+    CHECK(got.coin == want.coin);
+    CHECK(got.start == want.start);
+    CHECK(got.item == want.item);
+    CHECK(got.cancel == want.cancel);
+    CHECK(got.test == want.test);
+    CHECK(got.service == want.service);
+    CHECK(got.steering == want.steering);
+    CHECK(got.gas == want.gas);
+    CHECK(got.brake == want.brake);
+  };
+
+  // Monotonic forward, reversed rewind, and random seeks.
+  const gekko::u64 limit = s.end() + 10;
+  for (gekko::u64 f = 0; f <= limit; ++f) check_frame(f);
+  for (gekko::u64 f = limit; f-- > 0;) check_frame(f);
+  for (int i = 0; i < 500; ++i) check_frame(rng() % (limit + 50));
+}
+
+TEST_CASE("100k-event script handles monotonic, rewound, and random queries") {
+  constexpr int kEvents = 100000;
+  std::string text;
+  text.reserve(kEvents * 24);
+  for (int i = 0; i < kEvents; ++i) {
+    const gekko::u64 b = static_cast<gekko::u64>(i) * 4;
+    text += std::to_string(b) + "-" + std::to_string(b + 3) + " gas=" + std::to_string(i & 255) + "\n";
+  }
+  Script s;
+  std::string error;
+  REQUIRE(s.parse(text, &error));
+  CHECK(s.end() == static_cast<gekko::u64>(kEvents - 1) * 4 + 3);
+
+  // Move preserves index.
+  Script moved = std::move(s);
+  for (int i : {0, 1, 50000, 99999, 12345, 0, 77777}) {
+    const gekko::u64 b = static_cast<gekko::u64>(i) * 4;
+    CHECK(pedal(at(moved, b).gas) == (i & 255));
+    CHECK(pedal(at(moved, b + 2).gas) == (i & 255));
+    CHECK(pedal(at(moved, b + 3).gas) == 0);
+  }
 }

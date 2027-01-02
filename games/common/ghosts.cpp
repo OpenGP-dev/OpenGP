@@ -5,8 +5,6 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
-#include <fstream>
-#include <iterator>
 #include <system_error>
 
 #include "os/atomic_file.h"
@@ -31,6 +29,7 @@ constexpr char kMagic[8] = {'O', 'G', 'P', 'G', 'H', 'O', 'S', 'T'};
 constexpr u16 kVersion = 1;
 constexpr std::size_t kHeaderSize = 32;
 constexpr std::size_t kIdSize = 6;
+constexpr std::size_t kMaxSize = kHeaderSize + kMaxFrames * kFrameSize;
 
 void put16(u8* p, u16 v) {
   p[0] = static_cast<u8>(v);
@@ -41,6 +40,63 @@ void put32(u8* p, u32 v) {
 }
 u16 get16(const u8* p) { return static_cast<u16>(p[0] | p[1] << 8); }
 u32 get32(const u8* p) { return u32{p[0]} | u32{p[1]} << 8 | u32{p[2]} << 16 | u32{p[3]} << 24; }
+
+bool file_size_of(std::FILE* f, std::size_t* size) {
+#ifdef _WIN32
+  if (_fseeki64(f, 0, SEEK_END) != 0) return false;
+  const long long sz = _ftelli64(f);
+  if (sz < 0 || _fseeki64(f, 0, SEEK_SET) != 0) return false;
+#else
+  if (std::fseek(f, 0, SEEK_END) != 0) return false;
+  const long sz = std::ftell(f);
+  if (sz < 0 || std::fseek(f, 0, SEEK_SET) != 0) return false;
+#endif
+  *size = static_cast<std::size_t>(sz);
+  return true;
+}
+
+bool parse_header(const GameInfo& game, const u8* h, std::size_t file_size, Run* run, u32* count,
+                  std::string* error) {
+  auto fail = [&](const char* why) {
+    if (error) *error = why;
+    return false;
+  };
+  if (file_size > kMaxSize) return fail("too large");
+  if (file_size < kHeaderSize || std::memcmp(h, kMagic, sizeof kMagic) != 0) return fail("not a ghost");
+  if (get16(h + 8) != kVersion || get16(h + 10) != kHeaderSize) return fail("from another version of OpenGP");
+  if (std::memcmp(h + 12, game.id, kIdSize) != 0) return fail("for another game");
+  Run r;
+  r.course = h[18];
+  r.reverse = (h[19] & 1) != 0;
+  r.engine = h[20];
+  r.character = h[21];
+  r.kart = h[22];
+  r.time_ms = get32(h + 24);
+  const u32 frames = get32(h + 28);
+  if (r.course >= game.courses || r.engine > 2 || r.character >= game.characters || r.kart > 3 ||
+      r.time_ms == 0 || frames == 0 || frames > kMaxFrames)
+    return fail("damaged");
+  if (file_size != kHeaderSize + std::size_t{frames} * kFrameSize) return fail("cut short");
+  *run = std::move(r);
+  *count = frames;
+  return true;
+}
+
+// Reads and validates only the 32-byte header and file size (no frame load or
+// heap allocation), used when checking whether a finished run beats the best.
+bool read_header(const GameInfo& game, const std::filesystem::path& path, Run* run) {
+  std::FILE* f = os::fopen_utf8(os::utf8(path), "rb");
+  if (!f) return false;
+  std::size_t size = 0;
+  u8 h[kHeaderSize];
+  const bool sized = file_size_of(f, &size);
+  const bool got_header = sized && size >= kHeaderSize && size <= kMaxSize &&
+                          std::fread(h, 1, kHeaderSize, f) == kHeaderSize;
+  std::fclose(f);
+  if (!got_header) return false;
+  u32 count = 0;
+  return parse_header(game, h, size, run, &count, nullptr);
+}
 
 u32 word(const u8* base, u32 address) { return ppc::load_be<u32>(base + address); }
 
@@ -121,8 +177,7 @@ void keep_if_best() {
   g.frames.clear();
   const std::filesystem::path path = g.setup.own / file_name(g.game, run.course, run.reverse);
   Run best;
-  std::error_code ec;
-  if (std::filesystem::exists(path, ec) && read(g.game, path, &best, nullptr) && best.time_ms <= run.time_ms) return;
+  if (read_header(g.game, path, &best) && best.time_ms <= run.time_ms) return;
   std::string error;
   if (!write(g.game, path, run, &error)) {
     notify("Couldn't save your ghost: " + error);
@@ -146,31 +201,33 @@ bool read(const GameInfo& game, const std::filesystem::path& path, Run* run, std
     if (error) *error = why;
     return false;
   };
-  std::ifstream in(path, std::ios::binary);
-  if (!in) return fail("can't be opened");
-  std::vector<u8> data;
-  constexpr std::size_t kMaxSize = kHeaderSize + kMaxFrames * kFrameSize;
-  data.resize(kMaxSize + 1);
-  in.read(reinterpret_cast<char*>(data.data()), static_cast<std::streamsize>(data.size()));
-  data.resize(static_cast<std::size_t>(in.gcount()));
-  if (data.size() > kMaxSize) return fail("too large");
-  if (data.size() < kHeaderSize || std::memcmp(data.data(), kMagic, sizeof kMagic) != 0) return fail("not a ghost");
-  const u8* h = data.data();
-  if (get16(h + 8) != kVersion || get16(h + 10) != kHeaderSize) return fail("from another version of OpenGP");
-  if (std::memcmp(h + 12, game.id, kIdSize) != 0) return fail("for another game");
+  std::FILE* f = os::fopen_utf8(os::utf8(path), "rb");
+  if (!f) return fail("can't be opened");
+  std::size_t size = 0;
+  if (!file_size_of(f, &size)) {
+    std::fclose(f);
+    return fail("can't be opened");
+  }
+  if (size > kMaxSize) {
+    std::fclose(f);
+    return fail("too large");
+  }
+  u8 h[kHeaderSize];
+  if (size < kHeaderSize || std::fread(h, 1, kHeaderSize, f) != kHeaderSize) {
+    std::fclose(f);
+    return fail("not a ghost");
+  }
   Run r;
-  r.course = h[18];
-  r.reverse = (h[19] & 1) != 0;
-  r.engine = h[20];
-  r.character = h[21];
-  r.kart = h[22];
-  r.time_ms = get32(h + 24);
-  const u32 count = get32(h + 28);
-  if (r.course >= game.courses || r.engine > 2 || r.character >= game.characters || r.kart > 3 ||
-      r.time_ms == 0 || count == 0 || count > kMaxFrames)
-    return fail("damaged");
-  if (data.size() != kHeaderSize + std::size_t{count} * kFrameSize) return fail("cut short");
-  r.frames.assign(data.begin() + kHeaderSize, data.end());
+  u32 count = 0;
+  if (!parse_header(game, h, size, &r, &count, error)) {
+    std::fclose(f);
+    return false;
+  }
+  const std::size_t body = std::size_t{count} * kFrameSize;
+  r.frames.resize(body);
+  const std::size_t got = std::fread(r.frames.data(), 1, body, f);
+  std::fclose(f);
+  if (got != body) return fail("cut short");
   *run = std::move(r);
   return true;
 }
