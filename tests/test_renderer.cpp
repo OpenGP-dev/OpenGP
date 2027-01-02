@@ -18,6 +18,7 @@
 #include <cstring>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "gx/frame.h"
@@ -142,6 +143,43 @@ u32 expected_depth(u32 x, u32 y) {
 // The middle of each area the frame draws differently.
 constexpr u32 kPoints[][2] = {{80, 132},  {240, 132}, {80, 396},  {240, 396}, {480, 132},
                               {400, 330}, {560, 330}, {400, 462}, {560, 462}};
+
+class ScopedEnv {
+ public:
+  ScopedEnv(const char* name, const char* value) : name_(name) {
+    if (const char* old = std::getenv(name)) {
+      had_old_ = true;
+      old_ = old;
+    }
+    set(value);
+  }
+  ~ScopedEnv() {
+    if (had_old_) set(old_.c_str());
+    else unset();
+  }
+  ScopedEnv(const ScopedEnv&) = delete;
+  ScopedEnv& operator=(const ScopedEnv&) = delete;
+
+ private:
+  void set(const char* value) {
+#ifdef _WIN32
+    _putenv_s(name_, value);
+#else
+    ::setenv(name_, value, 1);
+#endif
+  }
+  void unset() {
+#ifdef _WIN32
+    _putenv_s(name_, "");
+#else
+    ::unsetenv(name_);
+#endif
+  }
+
+  const char* name_;
+  bool had_old_ = false;
+  std::string old_;
+};
 
 }  // namespace
 
@@ -1016,6 +1054,117 @@ TEST_CASE("specialized TEV fast paths are bit-exact against the general ubershad
         REQUIRE(rbr->ready());
         CAPTURE(sframe);
         CHECK(max_channel_delta(rbf->pixels, rbr->pixels) == 0);
+      }
+    }
+  }
+  SDL_Quit();
+}
+
+TEST_CASE("Metal precompiled metallib matches MSL fallback pixel-for-pixel") {
+  if (!video::Renderer::has_precompiled_metallib()) return;
+  if (!SDL_Init(SDL_INIT_VIDEO)) {
+    MESSAGE("skipped: no video (" << SDL_GetError() << ")");
+    g_skipped = true;
+    return;
+  }
+  {
+    video::Renderer metallib_renderer;
+    std::string error;
+    {
+      ScopedEnv use_metallib("OPENGP_METAL_MSL", "0");
+      if (!metallib_renderer.init(nullptr, 1, &error, "metal")) {
+        if (error.starts_with("could not create a GPU device")) {
+          MESSAGE("skipped: " << error);
+          g_skipped = true;
+        } else {
+          FAIL(error);
+        }
+      }
+    }
+    if (std::string_view(metallib_renderer.driver()) == "metal") {
+      REQUIRE(metallib_renderer.shader_format() == SDL_GPU_SHADERFORMAT_METALLIB);
+
+      video::Renderer msl_renderer;
+      {
+        ScopedEnv force_msl("OPENGP_METAL_MSL", "1");
+        REQUIRE_MESSAGE(msl_renderer.init(nullptr, 1, &error, "metal"), error);
+      }
+      REQUIRE(std::string_view(msl_renderer.driver()) == "metal");
+      REQUIRE(msl_renderer.shader_format() == SDL_GPU_SHADERFORMAT_MSL);
+
+      for (u32 scale : {1u, 2u}) {
+        CAPTURE(scale);
+        metallib_renderer.set_scale(scale);
+        msl_renderer.set_scale(scale);
+
+        auto mlib_color = std::make_shared<gx::EfbReadback>(false, true);
+        auto mlib_depth = std::make_shared<gx::EfbReadback>(true, true);
+        const auto mlib_frame = make_frame(mlib_color, mlib_depth);
+        video::Image mlib_image;
+        metallib_renderer.render(*mlib_frame, &mlib_image, false);
+
+        auto msl_color = std::make_shared<gx::EfbReadback>(false, true);
+        auto msl_depth = std::make_shared<gx::EfbReadback>(true, true);
+        const auto msl_frame = make_frame(msl_color, msl_depth);
+        video::Image msl_image;
+        msl_renderer.render(*msl_frame, &msl_image, false);
+
+        REQUIRE(mlib_color->ready());
+        REQUIRE(msl_color->ready());
+        REQUIRE(mlib_depth->ready());
+        REQUIRE(msl_depth->ready());
+        CHECK(mlib_color->pixels == msl_color->pixels);
+        CHECK(mlib_depth->pixels == msl_depth->pixels);
+        CHECK(mlib_image.width == msl_image.width);
+        CHECK(mlib_image.height == msl_image.height);
+        CHECK(mlib_image.rgba == msl_image.rgba);
+      }
+
+      // Also verify specialized TEV fast shaders match bit-exact between .metallib and MSL.
+      metallib_renderer.set_scale(1);
+      msl_renderer.set_scale(1);
+      upload_checker_textures(metallib_renderer);
+      upload_checker_textures(msl_renderer);
+      constexpr u32 kOpaquePipe = kWrite | kDepthLess | kDepthWrite | kEarlyZ;
+      constexpr u32 kLatePipe = kWrite | kDepthLess | kDepthWrite;
+      // 1-stage modulate + fog + alpha test
+      {
+        auto u = base_uniforms(1, 1);
+        u.orders[0][0] = (1u << 6) | (0u << 7);  // tex0 + ras0
+        u.stages[0][0] = pack_cc(15, 10, 8, 15);
+        u.stages[0][1] = pack_ac(7, 5, 4, 7);
+        u.misc[1] = (4u << 16) | (6u << 19) | (1u << 22) | 40u | (220u << 8);  // alpha test
+        add_fog(u, 2, false, true);
+        CHECK(max_channel_delta(render_tev_case(metallib_renderer, u, kLatePipe),
+                                render_tev_case(msl_renderer, u, kLatePipe)) == 0);
+      }
+      // 2-stage modulate
+      {
+        auto u = base_uniforms(2, 2);
+        u.orders[0][0] = (1u << 6) | (0u << 7);
+        u.orders[1][0] = 1u | (1u << 3) | (1u << 6) | (7u << 7);
+        u.stages[0][0] = pack_cc(15, 10, 8, 15);
+        u.stages[0][1] = pack_ac(7, 5, 4, 7);
+        u.stages[1][0] = pack_cc(15, 0, 8, 15);
+        u.stages[1][1] = pack_ac(7, 0, 4, 7);
+        CHECK(max_channel_delta(render_tev_case(metallib_renderer, u, kOpaquePipe),
+                                render_tev_case(msl_renderer, u, kOpaquePipe)) == 0);
+      }
+      // 3-stage fast + fog
+      {
+        auto u = base_uniforms(3, 2);
+        u.orders[0][0] = (1u << 6) | (0u << 7);
+        u.orders[1][0] = 1u | (1u << 3) | (1u << 6) | (7u << 7);
+        u.orders[2][0] = (7u << 7);
+        u.stages[0][0] = pack_cc(15, 10, 8, 15);
+        u.stages[0][1] = pack_ac(7, 5, 4, 7);
+        u.stages[1][0] = pack_cc(0, 8, 14, 15);
+        u.stages[1][1] = pack_ac(0, 4, 6, 7);
+        u.stages[2][0] = pack_cc(15, 0, 2, 15);
+        u.stages[2][1] = pack_ac(7, 0, 1, 7);
+        add_fog(u, 4, true, false);
+        CHECK(max_channel_delta(render_tev_case(metallib_renderer, u, kOpaquePipe),
+                                render_tev_case(msl_renderer, u, kOpaquePipe)) == 0);
       }
     }
   }
