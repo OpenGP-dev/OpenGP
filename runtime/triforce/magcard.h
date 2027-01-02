@@ -12,6 +12,7 @@
 
 #include <array>
 #include <chrono>
+#include <cstdint>
 #include <memory>
 #include <optional>
 #include <span>
@@ -77,6 +78,9 @@ class MagCardReader final : public SerialDevice {
   void command_print_line_or_erase(bool erase);
   void command_dispense();
 
+  using SteadyClock = std::chrono::steady_clock;
+  static constexpr auto kExistsRecheckInterval = std::chrono::milliseconds(500);
+
   std::shared_ptr<CardFolder> cards_;
   std::string card_path_;  // of the card in the reader (or its entry slot)
   Status status_{};
@@ -87,6 +91,15 @@ class MagCardReader final : public SerialDevice {
   std::array<std::optional<std::array<u8, kTrackSize>>, kTracks> tracks_;
   Duration since_machine_moved_card_{};
   Duration since_person_moved_card_{};
+
+  // Cached held-card metadata so ENQ polls don't stat() on the guest thread every poll.
+  std::uint64_t cached_hold_version_ = ~std::uint64_t{0};
+  std::uint64_t cached_dir_version_ = ~std::uint64_t{0};
+  std::string cached_held_;
+  std::string cached_held_path_;
+  bool cached_held_exists_ = false;
+  u8 exists_check_throttle_ = 0;
+  SteadyClock::time_point last_exists_check_{};
 };
 
 }  // namespace triforce

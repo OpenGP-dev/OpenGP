@@ -117,6 +117,7 @@ class Menu final : public video::Overlay {
   void draw_card(MenuModel& m);
   void draw_settings(MenuModel& m);
   void draw_page(MenuModel& m);
+  void refresh_cards(const triforce::CardFolder& cards, bool force = false);
   void page_game(MenuModel& m);
   void page_video(MenuModel& m);
   void page_sound(MenuModel& m);
@@ -131,6 +132,19 @@ class Menu final : public video::Overlay {
   void draw_notices();
 
   std::vector<std::string> webcams_;  // listed when the webcam list opens
+
+  // Cached card list for Settings -> Game, refreshed only when the folder's
+  // metadata changes, the menu/popup opens, or the held card changes.
+  std::string card_dir_;
+  triforce::CardFolder::DirStamp card_dir_stamp_{};
+  bool card_cache_valid_ = false;
+  std::size_t card_listed_count_ = 0;
+  std::vector<std::string> card_names_;
+  std::vector<std::string> card_labels_;
+  std::uint64_t card_hold_version_ = ~std::uint64_t{0};
+  std::string card_held_;
+  bool card_held_exists_ = false;
+  int card_index_ = 0;
 
   SDL_Window* window_ = nullptr;
   input::HostInput* input_ = nullptr;  // the last model's, to cancel a capture on closing

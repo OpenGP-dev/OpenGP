@@ -19,6 +19,7 @@
 #include "app/settings.h"
 #include "disc/disc.h"
 #include "dol.h"
+#include "hw/exi.h"
 #include "os/atomic_file.h"
 #include "os/reboot.h"
 #include "os/utf8.h"
@@ -94,6 +95,37 @@ TEST_CASE("settings, reboot files and cards in such a folder") {
   triforce::CardFolder cards(os::utf8(cards_dir));
   CHECK(cards.list() == std::vector<std::string>{u8s(u8"マリオ")});
   CHECK(cards.exists(u8s(u8"マリオ")));
+  CHECK(cards.unused_name() == "Card 1");
+  std::ofstream(cards_dir / "Card 1.bin", std::ios::binary) << std::string(69, 'y');
+  CHECK(cards.unused_name() == "Card 2");
+  CHECK(cards.list() == std::vector<std::string>{"Card 1", u8s(u8"マリオ")});
+  fs::remove(cards_dir / "Card 1.bin");
+  cards.invalidate();
+  CHECK(cards.unused_name() == "Card 1");
+
+  const std::string backup_path = os::utf8(dir / "tribackup_GTST01.bin");
+  {
+    hw::BaseboardDevice bb(backup_path);
+    bb.set_cs(true);
+    bb.imm_write(0x01001000u, 4);  // BB_BACKUP_OFFSET_SET(0x0010)
+    CHECK((bb.imm_read(1) >> 24) == 0x01);
+    bb.set_cs(false);
+    bb.set_cs(true);
+    bb.imm_write(0x02AB0000u, 4);  // BB_BACKUP_WRITE(0xAB)
+    CHECK((bb.imm_read(1) >> 24) == 0x01);
+    bb.set_cs(false);
+  }
+  {
+    hw::BaseboardDevice bb(backup_path);
+    bb.set_cs(true);
+    bb.imm_write(0x01001000u, 4);
+    (void)bb.imm_read(1);
+    bb.set_cs(false);
+    bb.set_cs(true);
+    bb.imm_write(0x03000000u, 4);  // BB_BACKUP_READ
+    CHECK(bb.imm_read(2) == 0x01AB0000u);
+    bb.set_cs(false);
+  }
 
   REQUIRE_MESSAGE(app::remember_image(dir, "GTST01", os::utf8(dir / u8"日本.iso"), &error), error);
   CHECK(app::remembered_image(dir, "GTST01") == os::utf8(dir / u8"日本.iso"));
