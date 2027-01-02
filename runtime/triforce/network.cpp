@@ -488,9 +488,13 @@ class Network::Link {
 
   explicit Link(const LinkOptions& options)
       : options_(options), game_(game_tag(options.game)), nonce_(std::random_device{}()) {
+    init_wake();
     thread_ = std::thread([this] { run(); });
   }
-  ~Link() { stop(); }
+  ~Link() {
+    stop();
+    close_wake();
+  }
 
   // Says goodbye to the other cabinets and stops the thread.
   void stop() {
@@ -498,8 +502,8 @@ class Network::Link {
       {
         std::lock_guard lock(mutex_);
         stop_ = true;
+        signal_wake_locked(true);
       }
-      wake_.notify_all();
       thread_.join();
     });
   }
@@ -512,17 +516,20 @@ class Network::Link {
   // that have connected to it (bit n for cabinet n).
   void set_cabinet(int cabinet) {
     std::lock_guard lock(mutex_);
+    if (cabinet == cabinet_) return;
     cabinet_ = cabinet;
+    if (!stop_) signal_wake_locked();
   }
   void set_state(u16 listening, u8 outgoing, u8 incoming) {
-    {
-      std::lock_guard lock(mutex_);
-      if (listening != listening_) changed_ = true;  // tell the others at once
-      listening_ = listening;
-      outgoing_ = outgoing;
-      incoming_ = incoming;
+    std::lock_guard lock(mutex_);
+    const bool listening_changed = listening != listening_;
+    listening_ = listening;
+    outgoing_ = outgoing;
+    incoming_ = incoming;
+    if (listening_changed) {
+      changed_ = true;  // tell the others at once
+      if (!stop_) signal_wake_locked();
     }
-    wake_.notify_all();
   }
   // Whether beacons and connections may come from `ip` (link_allows, with
   // this computer's networks).
@@ -561,7 +568,92 @@ class Network::Link {
     return peers_[cabinet].seen != Clock::time_point{} && now - peers_[cabinet].seen < kPeerTimeout;
   }
 
+#ifdef _WIN32
+  void init_wake() {
+    const HostSocket s = open_host(SOCK_DGRAM);
+    if (s == kNoSocket) return;
+    BOOL report = FALSE;
+    DWORD bytes = 0;
+    WSAIoctl(s, SIO_UDP_CONNRESET, &report, sizeof(report), nullptr, 0, &bytes, nullptr, nullptr);
+    const sockaddr_in bind_addr = host_address({INADDR_LOOPBACK, 0});
+    sockaddr_in bound{};
+    socklen_t bound_len = sizeof(bound);
+    if (::bind(s, reinterpret_cast<const sockaddr*>(&bind_addr), static_cast<int>(sizeof(bind_addr))) != 0 ||
+        ::getsockname(s, reinterpret_cast<sockaddr*>(&bound), &bound_len) != 0 || bound.sin_port == 0) {
+      close_host(s);
+      return;
+    }
+    wake_sock_ = s;
+    wake_addr_ = bound;
+  }
+  void close_wake() {
+    if (wake_sock_ != kNoSocket) close_host(wake_sock_), wake_sock_ = kNoSocket;
+  }
+  bool has_wake() const { return wake_sock_ != kNoSocket; }
+#else
+  void init_wake() {
+    if (::pipe(wake_pipe_) != 0) {
+      wake_pipe_[0] = wake_pipe_[1] = -1;
+      return;
+    }
+    set_nonblocking(wake_pipe_[0]);
+    set_nonblocking(wake_pipe_[1]);
+    set_no_inherit(wake_pipe_[0]);
+    set_no_inherit(wake_pipe_[1]);
+  }
+  void close_wake() {
+    if (wake_pipe_[0] >= 0) ::close(wake_pipe_[0]), wake_pipe_[0] = -1;
+    if (wake_pipe_[1] >= 0) ::close(wake_pipe_[1]), wake_pipe_[1] = -1;
+  }
+  bool has_wake() const { return wake_pipe_[0] >= 0 && wake_pipe_[1] >= 0; }
+#endif
+
+  // Wakes run() from either host_poll() or wake_. Caller holds mutex_.
+  void signal_wake_locked(bool force = false) {
+    if (has_wake() && (!wake_signaled_ || force)) {
+      wake_signaled_ = true;
+#ifdef _WIN32
+      const char b = 1;
+      (void)::sendto(wake_sock_, &b, 1, 0, reinterpret_cast<const sockaddr*>(&wake_addr_),
+                     static_cast<int>(sizeof(wake_addr_)));
+#else
+      const char b = 1;
+      ssize_t r;
+      do r = ::write(wake_pipe_[1], &b, 1);
+      while (r < 0 && errno == EINTR);
+      (void)r;
+#endif
+    }
+    wake_.notify_all();
+  }
+
+  // Drains all pending bytes from the wake channel. Caller holds mutex_.
+  void drain_wake_locked() {
+#ifdef _WIN32
+    if (wake_sock_ != kNoSocket) {
+      char buf[64];
+      for (;;) {
+        const int r = ::recv(wake_sock_, buf, static_cast<int>(sizeof(buf)), 0);
+        if (r <= 0) break;
+      }
+    }
+#else
+    if (wake_pipe_[0] >= 0) {
+      char buf[64];
+      for (;;) {
+        const ssize_t r = ::read(wake_pipe_[0], buf, sizeof(buf));
+        if (r > 0) continue;
+        if (r < 0 && errno == EINTR) continue;
+        break;
+      }
+    }
+#endif
+    wake_signaled_ = false;
+  }
+
   void run() {
+    int last_cabinet = 0;
+    bool should_receive = false;
     std::unique_lock lock(mutex_);
     while (!stop_) {
       const Clock::time_point now = Clock::now();
@@ -570,7 +662,17 @@ class Network::Link {
       const bool changed = changed_;
       changed_ = false;
       lock.unlock();
-      if (cabinet && socket_cabinet_ != cabinet && now >= next_open_) open(cabinet, now);
+
+      if (cabinet != last_cabinet) {
+        last_cabinet = cabinet;
+        next_open_ = {};
+      }
+      bool opened = false;
+      if (cabinet && socket_cabinet_ != cabinet && now >= next_open_) {
+        open(cabinet, now);
+        opened = socket_ != kNoSocket;
+      }
+      bool saturated = false;
       if (socket_ != kNoSocket) {
         if (options_.lan && now >= next_networks_) {
           std::vector<Subnet> networks;
@@ -579,14 +681,74 @@ class Network::Link {
           std::lock_guard network_lock(mutex_);
           networks_ = std::move(networks);
         }
-        receive();
-        if (changed || now >= next_beacon_) {
+        if (should_receive || opened) saturated = receive();
+        if (changed || opened || now >= next_beacon_) {
           send(listening, false);
           next_beacon_ = now + kBeaconInterval;
         }
       }
+      should_receive = saturated;
+
       lock.lock();
-      wake_.wait_for(lock, std::chrono::milliseconds(20), [this] { return stop_ || changed_; });
+      if (wake_signaled_) drain_wake_locked();
+      if (stop_) break;
+      if (saturated || (changed_ && socket_ != kNoSocket)) continue;
+
+      const int current_cabinet = cabinet_;
+      if (socket_ == kNoSocket) {
+        if (current_cabinet == 0) {
+          wake_.wait(lock, [this] { return stop_ || cabinet_ != 0; });
+        } else if (current_cabinet != last_cabinet) {
+          continue;
+        } else {
+          const Clock::time_point wait_now = Clock::now();
+          if (wait_now < next_open_) {
+            wake_.wait_until(lock, next_open_,
+                             [this, current_cabinet] { return stop_ || cabinet_ != current_cabinet; });
+          }
+        }
+        continue;
+      }
+
+      const bool need_open = current_cabinet != 0 && current_cabinet != socket_cabinet_;
+      if (need_open && current_cabinet != last_cabinet) continue;
+
+      if (!has_wake()) {
+        // Fallback when creating the wake pipe/socket failed (e.g. FD exhaustion).
+        wake_.wait_for(lock, std::chrono::milliseconds(20),
+                       [this, current_cabinet] { return stop_ || changed_ || cabinet_ != current_cabinet; });
+        should_receive = true;
+        continue;
+      }
+
+      const Clock::time_point wait_now = Clock::now();
+      Clock::time_point deadline = next_beacon_;
+      if (options_.lan && next_networks_ < deadline) deadline = next_networks_;
+      if (need_open && next_open_ < deadline) deadline = next_open_;
+      if (deadline <= wait_now) continue;
+
+      const auto remaining_ms = std::chrono::ceil<std::chrono::milliseconds>(deadline - wait_now).count();
+      const int timeout_ms = static_cast<int>(std::clamp<long long>(remaining_ms, 1, 60000));
+
+      lock.unlock();
+      PollFd fds[2]{};
+      fds[0].fd = socket_;
+      fds[0].events = POLLIN;
+#ifdef _WIN32
+      fds[1].fd = wake_sock_;
+#else
+      fds[1].fd = wake_pipe_[0];
+#endif
+      fds[1].events = POLLIN;
+      const int ready = host_poll(fds, 2, timeout_ms);
+      if (ready > 0) should_receive = (fds[0].revents & (POLLIN | POLLERR | POLLHUP)) != 0;
+      const bool wake_ready = ready > 0 && (fds[1].revents & (POLLIN | POLLERR | POLLHUP)) != 0;
+      lock.lock();
+      if (wake_ready || wake_signaled_) drain_wake_locked();
+      if (ready < 0 && !stop_) {
+        should_receive = true;
+        wake_.wait_for(lock, std::chrono::milliseconds(20), [this] { return stop_; });
+      }
     }
     lock.unlock();
     if (socket_ != kNoSocket) {
@@ -600,7 +762,10 @@ class Network::Link {
     socket_cabinet_ = 0;
     const u16 port = beacon_port(options_.port, cabinet);
     const HostSocket b = open_host(SOCK_DGRAM);
-    if (b == kNoSocket) return;
+    if (b == kNoSocket) {
+      next_open_ = now + std::chrono::seconds(2);
+      return;
+    }
     const int on = 1;
     if (options_.lan) ::setsockopt(b, SOL_SOCKET, SO_BROADCAST, reinterpret_cast<const char*>(&on), sizeof(on));
 #ifdef _WIN32
@@ -627,7 +792,10 @@ class Network::Link {
     error_ = std::move(error);
   }
 
-  void receive() {
+  // Returns true if the batch filled all 64 slots with packets (caller should
+  // loop immediately to drain the rest of the burst without starving stop_).
+  bool receive() {
+    int packets = 0;
     for (int i = 0; i < 64; ++i) {
       u8 data[128];
       sockaddr_in from{};
@@ -635,9 +803,10 @@ class Network::Link {
       const auto r = ::recvfrom(socket_, reinterpret_cast<char*>(data), sizeof(data), 0,
                                 reinterpret_cast<sockaddr*>(&from), &from_len);
       if (r < 0) {
-        if (would_block(host_error())) break;
+        if (would_block(host_error())) return false;
         continue;
       }
+      ++packets;
       const Clock::time_point now = Clock::now();
       const u32 ip = ntohl(from.sin_addr.s_addr);
       u8 version = 0;
@@ -699,6 +868,7 @@ class Network::Link {
       p.listening = b.listening;
       p.seen = now;
     }
+    return packets > 0;
   }
 
   // To the other cabinets on this computer, and with linking on the local
@@ -736,6 +906,7 @@ class Network::Link {
   mutable std::mutex mutex_;  // for what follows, up to the thread's own
   std::condition_variable wake_;
   bool stop_ = false;
+  bool wake_signaled_ = false;
   int cabinet_ = 0;
   u16 listening_ = 0;
   u8 outgoing_ = 0, incoming_ = 0;
@@ -749,6 +920,14 @@ class Network::Link {
   Clock::time_point clash_seen_{};
   std::string error_;
   std::vector<Subnet> networks_;  // this computer's, with linking on the local network
+
+  // Wake channel for host_poll() (created in Link(), closed in ~Link() after stop()).
+#ifdef _WIN32
+  HostSocket wake_sock_ = kNoSocket;
+  sockaddr_in wake_addr_{};
+#else
+  int wake_pipe_[2] = {-1, -1};
+#endif
 
   // The thread's own.
   HostSocket socket_ = kNoSocket;  // bound to this cabinet's beacon port

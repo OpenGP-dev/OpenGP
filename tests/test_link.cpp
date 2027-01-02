@@ -355,6 +355,235 @@ TEST_CASE("cabinets find each other while the game is busy, and see one stop") {
   CHECK(wait([&] { return !one.net.link_status().found[2]; }, 1000));
 }
 
+TEST_CASE("enabling link before cabinet assignment wakes immediately once assigned") {
+  auto wait_ms = [](const std::function<bool()>& done, int limit_ms) {
+    const auto start = std::chrono::steady_clock::now();
+    while (!done()) {
+      if (std::chrono::steady_clock::now() - start >= std::chrono::milliseconds(limit_ms)) return false;
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    return true;
+  };
+
+  // Stopping while idle before any cabinet number is assigned returns promptly.
+  {
+    std::vector<u8> memory(0x10000);
+    triforce::Network idle_net([&](u32 a) {
+      return a >= 0x1000 && a < 0x1000 + memory.size() ? std::span<u8>(memory).subspan(a - 0x1000) : std::span<u8>();
+    });
+    idle_net.enable_link({"GGPE02", kPort, false, "test"});
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    CHECK(idle_net.link_status().cabinet == 0);
+    const auto t0 = std::chrono::steady_clock::now();
+    idle_net.stop_link();
+    CHECK(std::chrono::steady_clock::now() - t0 < std::chrono::milliseconds(100));
+  }
+
+  // Assigning a cabinet number after enable_link wakes Link immediately.
+  Cabinet two(2);
+  std::vector<u8> memory(0x10000);
+  triforce::Network one([&](u32 a) {
+    return a >= 0x1000 && a < 0x1000 + memory.size() ? std::span<u8>(memory).subspan(a - 0x1000) : std::span<u8>();
+  });
+  one.enable_link({"GGPE02", kPort, false, "test"});
+  std::this_thread::sleep_for(std::chrono::milliseconds(60));
+  CHECK(one.link_status().cabinet == 0);
+  CHECK_FALSE(two.net.link_status().found[1]);
+
+  const char* ip = "192.168.29.150";
+  std::memcpy(&memory[0x0F00], ip, std::strlen(ip) + 1);
+  const std::vector<u32> params = {0x1F00};
+  const auto t0 = std::chrono::steady_clock::now();
+  one.execute(triforce::NET_MODIFY_MY_IP_ADDR, params);
+  REQUIRE(wait_ms([&] { return one.link_status().cabinet == 1 && two.net.link_status().found[1]; }, 1000));
+  CHECK(std::chrono::steady_clock::now() - t0 < std::chrono::milliseconds(250));
+}
+
+TEST_CASE("beacon discovery and goodbye propagate immediately on UDP receipt") {
+  auto wait_ms = [](const std::function<bool()>& done, int limit_ms) {
+    const auto start = std::chrono::steady_clock::now();
+    while (!done()) {
+      if (std::chrono::steady_clock::now() - start >= std::chrono::milliseconds(limit_ms)) return false;
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    return true;
+  };
+
+  Cabinet one(1);
+  // Confirm one's beacon socket is open before timing.
+  REQUIRE(run_until({&one}, [&] {
+    send_beacon(1, 2, 4, 0x4001, false);
+    return one.net.link_status().found[4];
+  }));
+  send_beacon(1, 2, 4, 0x4001, true);
+  REQUIRE(wait_ms([&] { return !one.net.link_status().found[4]; }, 1000));
+
+  // Wait until Link is sleeping inside its 500 ms beacon interval, then inject a beacon.
+  std::this_thread::sleep_for(std::chrono::milliseconds(60));
+  const auto t0 = std::chrono::steady_clock::now();
+  send_beacon(1, 2, 2, 0x2002, false);
+  REQUIRE(wait_ms([&] { return one.net.link_status().found[2]; }, 1000));
+  CHECK(std::chrono::steady_clock::now() - t0 < std::chrono::milliseconds(200));
+
+  // Sleep again, then inject goodbye: must clear well before the 500 ms beacon interval.
+  std::this_thread::sleep_for(std::chrono::milliseconds(60));
+  const auto t1 = std::chrono::steady_clock::now();
+  send_beacon(1, 2, 2, 0x2002, true);
+  REQUIRE(wait_ms([&] { return !one.net.link_status().found[2]; }, 1000));
+  CHECK(std::chrono::steady_clock::now() - t1 < std::chrono::milliseconds(200));
+}
+
+TEST_CASE("listening state changes emit beacons immediately while unchanged updates preserve status") {
+  auto wait_ms = [](const std::function<bool()>& done, int limit_ms) {
+    const auto start = std::chrono::steady_clock::now();
+    while (!done()) {
+      if (std::chrono::steady_clock::now() - start >= std::chrono::milliseconds(limit_ms)) return false;
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    return true;
+  };
+
+  Cabinet one(1), two(2);
+  REQUIRE(run_until({&one, &two}, [&] { return one.net.link_status().found[2] && two.net.link_status().found[1]; }));
+  // Wait so both cabinets are mid-interval (next periodic beacon is ~440 ms away).
+  std::this_thread::sleep_for(std::chrono::milliseconds(60));
+  CHECK(two.connect(1, 5000) == kError);
+
+  const auto t0 = std::chrono::steady_clock::now();
+  const u32 listener1 = one.listen(5000);
+  u32 client1 = kError;
+  REQUIRE(wait_ms([&] {
+    client1 = two.connect(1, 5000);
+    return client1 != kError;
+  }, 1000));
+  CHECK(std::chrono::steady_clock::now() - t0 < std::chrono::milliseconds(250));
+
+  // Accept so connected status is tracked on both sides.
+  u32 accepted = kError;
+  REQUIRE(run_until({&one, &two}, [&] {
+    if (!one.readable(listener1)) return false;
+    std::memset(one.at(0x1410), 0, 4);
+    accepted = one.run(triforce::NET_ACCEPT, {listener1, 0x1400, 0x1410});
+    return accepted != kError;
+  }));
+  REQUIRE(run_until({&one, &two}, [&] { return one.net.link_status().connected[2] && two.net.link_status().connected[1]; }));
+
+  // Drive many unchanged update_link() -> set_state() calls by opening and closing non-link sockets.
+  for (int i = 0; i < 200; ++i) {
+    const u32 tmp = one.run(triforce::NET_SOCKET, {2, 2, 0});
+    REQUIRE(tmp != kError);
+    REQUIRE(one.run(triforce::NET_CLOSESOCKET, {tmp}) == 0);
+  }
+  const triforce::LinkStatus st = one.net.link_status();
+  CHECK(st.cabinet == 1);
+  CHECK(st.found[2]);
+  CHECK(st.connected[2]);
+  CHECK(st.error.empty());
+
+  // A subsequent listening change still wakes and propagates immediately.
+  std::this_thread::sleep_for(std::chrono::milliseconds(60));
+  const auto t1 = std::chrono::steady_clock::now();
+  one.listen(5001);
+  u32 client2 = kError;
+  REQUIRE(wait_ms([&] {
+    client2 = two.connect(1, 5001);
+    return client2 != kError;
+  }, 1000));
+  CHECK(std::chrono::steady_clock::now() - t1 < std::chrono::milliseconds(250));
+  two.run(triforce::NET_CLOSESOCKET, {client1});
+  two.run(triforce::NET_CLOSESOCKET, {client2});
+}
+
+TEST_CASE("port in use reports error, interrupts retry on stop, and recovers when freed") {
+  auto wait_ms = [](const std::function<bool()>& done, int limit_ms) {
+    const auto start = std::chrono::steady_clock::now();
+    while (!done()) {
+      if (std::chrono::steady_clock::now() - start >= std::chrono::milliseconds(limit_ms)) return false;
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    return true;
+  };
+
+  struct SocketGuard {
+    decltype(::socket(0, 0, 0)) fd;
+    bool open = true;
+    void close() {
+      if (open) close_socket(fd), open = false;
+    }
+    ~SocketGuard() { close(); }
+  };
+
+  SocketGuard blocker{::socket(AF_INET, SOCK_DGRAM, 0)};
+  sockaddr_in a{};
+  a.sin_family = AF_INET;
+  a.sin_port = htons(static_cast<u16>(kPort + 9));
+  a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  REQUIRE(::bind(blocker.fd, reinterpret_cast<const sockaddr*>(&a), sizeof(a)) == 0);
+
+  // stop() interrupts the 2 s retry sleep promptly (< 100 ms).
+  {
+    Cabinet blocked(1);
+    REQUIRE(wait_ms([&] { return !blocked.net.link_status().error.empty(); }, 1000));
+    CHECK(blocked.net.link_status().error.find("cabinet 1") != std::string::npos);
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    const auto t0 = std::chrono::steady_clock::now();
+    blocked.net.stop_link();
+    CHECK(std::chrono::steady_clock::now() - t0 < std::chrono::milliseconds(100));
+  }
+
+  // Once the port is freed, the retry loop recovers cleanly and receives beacons immediately.
+  Cabinet recovering(1);
+  REQUIRE(wait_ms([&] { return !recovering.net.link_status().error.empty(); }, 1000));
+  blocker.close();
+  REQUIRE(wait_ms([&] { return recovering.net.link_status().error.empty(); }, 3500));
+  const auto t0 = std::chrono::steady_clock::now();
+  send_beacon(1, 2, 2, 0x3003, false);
+  REQUIRE(wait_ms([&] { return recovering.net.link_status().found[2]; }, 1000));
+  CHECK(std::chrono::steady_clock::now() - t0 < std::chrono::milliseconds(250));
+}
+
+TEST_CASE("UDP burst exceeding 64 packets drains immediately without starving stop") {
+  auto wait_ms = [](const std::function<bool()>& done, int limit_ms) {
+    const auto start = std::chrono::steady_clock::now();
+    while (!done()) {
+      if (std::chrono::steady_clock::now() - start >= std::chrono::milliseconds(limit_ms)) return false;
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    return true;
+  };
+
+  Cabinet one(1);
+  REQUIRE(run_until({&one}, [&] {
+    send_beacon(1, 2, 4, 0x5001, false);
+    return one.net.link_status().found[4];
+  }));
+  send_beacon(1, 2, 4, 0x5001, true);
+  REQUIRE(wait_ms([&] { return !one.net.link_status().found[4]; }, 1000));
+
+  // Sleep into the 500 ms poll interval, then send 96 junk packets + 1 valid beacon (> 64 batch).
+  std::this_thread::sleep_for(std::chrono::milliseconds(60));
+  const auto s = ::socket(AF_INET, SOCK_DGRAM, 0);
+  sockaddr_in a{};
+  a.sin_family = AF_INET;
+  a.sin_port = htons(static_cast<u16>(kPort + 9));
+  a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  const char junk[8] = {'J', 'U', 'N', 'K', '0', '0', '0', '1'};
+  const auto t0 = std::chrono::steady_clock::now();
+  for (int i = 0; i < 96; ++i)
+    ::sendto(s, junk, sizeof(junk), 0, reinterpret_cast<const sockaddr*>(&a), sizeof(a));
+  send_beacon(1, 2, 2, 0x5002, false);
+  REQUIRE(wait_ms([&] { return one.net.link_status().found[2]; }, 1000));
+  CHECK(std::chrono::steady_clock::now() - t0 < std::chrono::milliseconds(250));
+
+  // Burst traffic must not starve stop().
+  for (int i = 0; i < 200; ++i)
+    ::sendto(s, junk, sizeof(junk), 0, reinterpret_cast<const sockaddr*>(&a), sizeof(a));
+  const auto t1 = std::chrono::steady_clock::now();
+  one.net.stop_link();
+  CHECK(std::chrono::steady_clock::now() - t1 < std::chrono::milliseconds(200));
+  close_socket(s);
+}
+
 namespace {
 
 u32 ipv4(const char* text) {
