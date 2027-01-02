@@ -98,6 +98,12 @@ target_include_directories(test_calibration PRIVATE ../games/common)
 target_link_libraries(test_calibration PRIVATE ppc_runtime doctest opengp_warnings)
 add_test(NAME calibration COMMAND test_calibration)
 
+add_executable(test_sdk_hle test_sdk_hle.cpp ../games/common/sdk_hle.cpp)
+target_include_directories(test_sdk_hle PRIVATE ../games/common)
+target_compile_definitions(test_sdk_hle PRIVATE OPENGP_SDK_HLE_NO_GUEST_OVERRIDES)
+target_link_libraries(test_sdk_hle PRIVATE opengp_machine doctest opengp_warnings)
+add_test(NAME sdk_hle COMMAND test_sdk_hle)
+
 if(TARGET opengp_input)
   add_executable(test_controls test_controls.cpp)
   target_link_libraries(test_controls PRIVATE opengp_input doctest opengp_warnings)

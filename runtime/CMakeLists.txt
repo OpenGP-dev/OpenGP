@@ -56,6 +56,7 @@ add_library(opengp_machine STATIC
   os/reboot.cpp
   os/thread_priority.cpp
   os/threads.cpp
+  os/zlib_inflate.cpp
   triforce/baseboard.cpp
   triforce/card_folder.cpp
   triforce/io_ports.cpp
@@ -81,6 +82,7 @@ foreach(font western japanese)
 endforeach()
 find_package(Threads REQUIRED)
 include(${PROJECT_SOURCE_DIR}/cmake/chd.cmake)
+target_include_directories(opengp_machine SYSTEM PRIVATE ${libchdr_SOURCE_DIR}/deps/miniz-3.1.2)
 target_link_libraries(opengp_machine
   PUBLIC ppc_runtime opengp_utf8 Threads::Threads
   PRIVATE opengp_chd opengp_warnings)
