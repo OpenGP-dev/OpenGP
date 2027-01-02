@@ -53,12 +53,40 @@ layout(std140, set = 3, binding = 1) uniform HostBlock {
   vec4 host;  // x: EFB scale (host pixels per EFB pixel), y: widescreen side (EFB pixels)
 };
 
-// Per-pixel TEV state.
-ivec4 g_reg[4];
+// Per-pixel TEV state (scalar registers instead of an array to avoid
+// thread-local stack spills on Metal/Vulkan/D3D12).
+ivec4 g_reg0, g_reg1, g_reg2, g_reg3;
 ivec4 g_tex;
 ivec4 g_ras;
 ivec4 g_konst;
 int g_alpha_bump;
+
+ivec4 reg_get(uint i) {
+  switch (i) {
+    case 0u: return g_reg0;
+    case 1u: return g_reg1;
+    case 2u: return g_reg2;
+    default: return g_reg3;
+  }
+}
+
+void reg_set_rgb(uint i, ivec3 v) {
+  switch (i) {
+    case 0u: g_reg0.rgb = v; break;
+    case 1u: g_reg1.rgb = v; break;
+    case 2u: g_reg2.rgb = v; break;
+    default: g_reg3.rgb = v; break;
+  }
+}
+
+void reg_set_a(uint i, int v) {
+  switch (i) {
+    case 0u: g_reg0.a = v; break;
+    case 1u: g_reg1.a = v; break;
+    case 2u: g_reg2.a = v; break;
+    default: g_reg3.a = v; break;
+  }
+}
 
 int idot(ivec3 a, ivec3 b) {
   ivec3 t = a * b;
@@ -85,6 +113,7 @@ ivec4 sample_tex(uint map, ivec2 uv) {
 // Colour channel swap table `s`.
 ivec4 swizzle(uint s, ivec4 c) {
   uint a = orders[s * 2u].y, b = orders[s * 2u + 1u].y;
+  if ((a & 15u) == 4u && (b & 15u) == 14u) return c;
   return ivec4(c[bitfieldExtract(a, 0, 2)], c[bitfieldExtract(a, 2, 2)], c[bitfieldExtract(b, 0, 2)],
                c[bitfieldExtract(b, 2, 2)]);
 }
@@ -113,7 +142,19 @@ ivec3 tev_lerp3(ivec3 A, ivec3 B, ivec3 C, ivec3 D, uint bias, bool op, uint sca
 }
 
 int tev_lerp(int A, int B, int C, int D, uint bias, bool op, uint scale) {
-  return tev_lerp3(ivec3(A), ivec3(B), ivec3(C), ivec3(D), bias, op, scale).x;
+  C += C >> 7;
+  if (bias == 1u) D += 128;
+  else if (bias == 2u) D -= 128;
+  int lerp = (A << 8) + (B - A) * C;
+  if (scale != 3u) {
+    lerp = lerp << scale;
+    D = D << scale;
+    lerp = lerp + (op ? 127 : 128);
+  }
+  int result = lerp >> 8;
+  result = op ? D - result : D + result;
+  if (scale == 3u) result = result >> 1;
+  return result;
 }
 
 // Compare modes 0-5 (shared by the colour and alpha combiners).
@@ -131,14 +172,14 @@ bool tev_compare(uint op, ivec3 a, ivec3 b) {
 
 ivec3 color_input(uint index) {
   switch (index) {
-    case 0u: return g_reg[0].rgb;
-    case 1u: return g_reg[0].aaa;
-    case 2u: return g_reg[1].rgb;
-    case 3u: return g_reg[1].aaa;
-    case 4u: return g_reg[2].rgb;
-    case 5u: return g_reg[2].aaa;
-    case 6u: return g_reg[3].rgb;
-    case 7u: return g_reg[3].aaa;
+    case 0u: return g_reg0.rgb;
+    case 1u: return g_reg0.aaa;
+    case 2u: return g_reg1.rgb;
+    case 3u: return g_reg1.aaa;
+    case 4u: return g_reg2.rgb;
+    case 5u: return g_reg2.aaa;
+    case 6u: return g_reg3.rgb;
+    case 7u: return g_reg3.aaa;
     case 8u: return g_tex.rgb;
     case 9u: return g_tex.aaa;
     case 10u: return g_ras.rgb;
@@ -152,10 +193,10 @@ ivec3 color_input(uint index) {
 
 int alpha_input(uint index) {
   switch (index) {
-    case 0u: return g_reg[0].a;
-    case 1u: return g_reg[1].a;
-    case 2u: return g_reg[2].a;
-    case 3u: return g_reg[3].a;
+    case 0u: return g_reg0.a;
+    case 1u: return g_reg1.a;
+    case 2u: return g_reg2.a;
+    case 3u: return g_reg3.a;
     case 4u: return g_tex.a;
     case 5u: return g_ras.a;
     case 6u: return g_konst.a;
@@ -181,7 +222,10 @@ void main() {
   uint num_stages = bitfieldExtract(genmode, 10, 4);  // stages - 1
   uint num_texgens = bitfieldExtract(genmode, 0, 4);
 
-  for (int i = 0; i < 4; ++i) g_reg[i] = colors[i];
+  g_reg0 = colors[0];
+  g_reg1 = colors[1];
+  g_reg2 = colors[2];
+  g_reg3 = colors[3];
   g_tex = ivec4(0);
   g_alpha_bump = 0;
   ivec4 raw_tex = ivec4(0);
@@ -332,13 +376,13 @@ void main() {
     }
     alpha = bitfieldExtract(ac, 19, 1) != 0u ? clamp(alpha, 0, 255) : clamp(alpha, -1024, 1023);
 
-    g_reg[bitfieldExtract(cc, 22, 2)].rgb = color;
-    g_reg[bitfieldExtract(ac, 22, 2)].a = alpha;
+    reg_set_rgb(bitfieldExtract(cc, 22, 2), color);
+    reg_set_a(bitfieldExtract(ac, 22, 2), alpha);
   }
 
   ivec4 result;
-  result.rgb = g_reg[bitfieldExtract(stages[num_stages].x, 22, 2)].rgb;
-  result.a = g_reg[bitfieldExtract(stages[num_stages].y, 22, 2)].a;
+  result.rgb = reg_get(bitfieldExtract(stages[num_stages].x, 22, 2)).rgb;
+  result.a = reg_get(bitfieldExtract(stages[num_stages].y, 22, 2)).a;
   result &= 255;
 
   // ---- Alpha test ----
