@@ -97,7 +97,7 @@ jobs:
       # One cache per job. No key may start with another, as the cache is
       # restored from the newest key that starts with this one.
       - id: ccache
-        uses: hendrikmuhs/ccache-action@e91f31892a1d1b8c44424b1a94c0b7f52d337168  # v1.2.26
+        uses: hendrikmuhs/ccache-action@d13549f86cd58e3d99fb3f66158fef93990948af  # v1.2.28
         continue-on-error: true
         with: &ccache-linux
           key: ${{ matrix.os }}-${{ matrix.compiler }}
@@ -106,7 +106,7 @@ jobs:
       - if: steps.ccache.outcome == 'failure'
         run: sleep 15
       - if: steps.ccache.outcome == 'failure'
-        uses: hendrikmuhs/ccache-action@e91f31892a1d1b8c44424b1a94c0b7f52d337168  # v1.2.26
+        uses: hendrikmuhs/ccache-action@d13549f86cd58e3d99fb3f66158fef93990948af  # v1.2.28
         with: *ccache-linux
       # Most of Configure is SDL3 test-compiling about 200 small programs, one
       # at a time, to see what the system has. Their results are kept between
@@ -159,7 +159,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
       - id: ccache
-        uses: hendrikmuhs/ccache-action@e91f31892a1d1b8c44424b1a94c0b7f52d337168  # v1.2.26
+        uses: hendrikmuhs/ccache-action@d13549f86cd58e3d99fb3f66158fef93990948af  # v1.2.28
         continue-on-error: true
         with: &ccache-macos
           key: macos-15
@@ -168,7 +168,7 @@ jobs:
       - if: steps.ccache.outcome == 'failure'
         run: sleep 15
       - if: steps.ccache.outcome == 'failure'
-        uses: hendrikmuhs/ccache-action@e91f31892a1d1b8c44424b1a94c0b7f52d337168  # v1.2.26
+        uses: hendrikmuhs/ccache-action@d13549f86cd58e3d99fb3f66158fef93990948af  # v1.2.28
         with: *ccache-macos
       # As in the Linux jobs.
       - name: Key for cached configure checks
@@ -232,7 +232,7 @@ jobs:
           if ((Get-FileHash $zip -Algorithm SHA256).Hash -ne $sha256) { throw "$name.zip isn't the expected file" }
           Expand-Archive $zip $env:RUNNER_TEMP
           "$env:RUNNER_TEMP\$name" >> $env:GITHUB_PATH
-      - uses: hendrikmuhs/ccache-action@e91f31892a1d1b8c44424b1a94c0b7f52d337168  # v1.2.26
+      - uses: hendrikmuhs/ccache-action@d13549f86cd58e3d99fb3f66158fef93990948af  # v1.2.28
         with:
           key: windows-clang-cl
           install: 'no'  # quoted: YAML 1.1 reads a bare no as false
