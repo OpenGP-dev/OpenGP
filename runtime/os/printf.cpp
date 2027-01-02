@@ -3,6 +3,7 @@
 #include "os/printf.h"
 
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <cstdio>
 #include <cstring>
@@ -120,34 +121,173 @@ std::string format_guest(const ppc::Context& ctx, const u8* base, u32 fmt_addr, 
   return out;
 }
 
-std::string sjis_to_utf8(const std::string& text) {
-  if (std::all_of(text.begin(), text.end(), [](char ch) { return static_cast<unsigned char>(ch) < 0x80; }))
-    return text;
+#if defined(_WIN32) || defined(OPENGP_HAVE_ICONV)
+namespace {
+
+// Compact CP932 (Shift JIS) -> UTF-8 lookup table, built lazily once from the
+// host's own CP932 converter so every single-byte and 2-byte codepoint matches
+// the platform exactly without per-call iconv_open/iconv_close or Win32 overhead.
+// Each entry packs: bits 0..7 = UTF-8 byte length (1..3, or 0 if invalid),
+// bits 8..31 = UTF-8 bytes 0..2.
+struct Cp932Table {
+  bool available = false;
+  std::array<u32, 256> single{};
+  std::array<std::array<u32, 189>, 60> pair{};  // lead 0x81..0x9F, 0xE0..0xFC; trail 0x40..0xFC
+};
+
+inline int cp932_lead_index(u8 b) {
+  if (b >= 0x81 && b <= 0x9F) return b - 0x81;
+  if (b >= 0xE0 && b <= 0xFC) return 31 + (b - 0xE0);
+  return -1;
+}
+
+inline u32 pack_utf8(const u8* bytes, std::size_t len) {
+  if (len == 0 || len > 3) return 0;
+  u32 v = static_cast<u32>(len) | (u32{bytes[0]} << 8);
+  if (len >= 2) v |= u32{bytes[1]} << 16;
+  if (len == 3) v |= u32{bytes[2]} << 24;
+  return v;
+}
+
+inline void emit_packed_utf8(char*& dst, u32 entry) {
+  const u32 len = entry & 0xFFu;
+  dst[0] = static_cast<char>((entry >> 8) & 0xFFu);
+  if (len >= 2) dst[1] = static_cast<char>((entry >> 16) & 0xFFu);
+  if (len == 3) dst[2] = static_cast<char>((entry >> 24) & 0xFFu);
+  dst += len;
+}
+
+Cp932Table build_cp932_table() {
+  Cp932Table t;
+  for (u32 b = 0; b < 0x80; ++b) t.single[b] = 1u | (b << 8);
+
 #ifdef _WIN32
-  // Code page 932 is Microsoft's Shift JIS.
-  const int size = static_cast<int>(text.size());
-  const int wide = MultiByteToWideChar(932, MB_ERR_INVALID_CHARS, text.data(), size, nullptr, 0);
-  if (wide <= 0) return text;
-  std::wstring w(static_cast<std::size_t>(wide), L'\0');
-  MultiByteToWideChar(932, MB_ERR_INVALID_CHARS, text.data(), size, w.data(), wide);
-  const int n = WideCharToMultiByte(CP_UTF8, 0, w.data(), wide, nullptr, 0, nullptr, nullptr);
-  std::string out(static_cast<std::size_t>(n), '\0');
-  WideCharToMultiByte(CP_UTF8, 0, w.data(), wide, out.data(), n, nullptr, nullptr);
-  return out;
+  auto encode_bmp = [](wchar_t wc) -> u32 {
+    const u32 cp = static_cast<u16>(wc);
+    if (cp >= 0xD800 && cp <= 0xDFFF) return 0;
+    u8 u[3];
+    if (cp < 0x80) {
+      u[0] = static_cast<u8>(cp);
+      return pack_utf8(u, 1);
+    }
+    if (cp < 0x800) {
+      u[0] = static_cast<u8>(0xC0 | (cp >> 6));
+      u[1] = static_cast<u8>(0x80 | (cp & 0x3F));
+      return pack_utf8(u, 2);
+    }
+    u[0] = static_cast<u8>(0xE0 | (cp >> 12));
+    u[1] = static_cast<u8>(0x80 | ((cp >> 6) & 0x3F));
+    u[2] = static_cast<u8>(0x80 | (cp & 0x3F));
+    return pack_utf8(u, 3);
+  };
+  auto conv = [&](const char* in, int len) -> u32 {
+    wchar_t wc[2];
+    if (MultiByteToWideChar(932, MB_ERR_INVALID_CHARS, in, len, wc, 2) != 1) return 0;
+    return encode_bmp(wc[0]);
+  };
+  for (int b = 0x80; b < 256; ++b) {
+    const char c = static_cast<char>(b);
+    t.single[static_cast<std::size_t>(b)] = conv(&c, 1);
+  }
+  for (int b1 = 0x81; b1 <= 0xFC; ++b1) {
+    const int li = cp932_lead_index(static_cast<u8>(b1));
+    if (li < 0 || t.single[static_cast<std::size_t>(b1)] != 0) continue;
+    for (int b2 = 0x40; b2 <= 0xFC; ++b2) {
+      const char seq[2] = {static_cast<char>(b1), static_cast<char>(b2)};
+      t.pair[static_cast<std::size_t>(li)][static_cast<std::size_t>(b2 - 0x40)] = conv(seq, 2);
+    }
+  }
+  t.available = true;
 #elif defined(OPENGP_HAVE_ICONV)
   iconv_t cd = iconv_open("UTF-8", "CP932");
-  if (cd == reinterpret_cast<iconv_t>(-1)) return text;
-  std::string in = text;
-  // A byte of Shift JIS (half-width katakana) is 3 bytes of UTF-8.
-  std::string out(text.size() * 3, '\0');
-  char* src = in.data();
-  char* dst = out.data();
-  std::size_t src_left = in.size(), dst_left = out.size();
-  const bool ok = iconv(cd, &src, &src_left, &dst, &dst_left) != static_cast<std::size_t>(-1);
+  if (cd == reinterpret_cast<iconv_t>(-1)) return t;
+  auto conv = [&](const char* in, std::size_t len) -> u32 {
+    char buf[8];
+    char* src = const_cast<char*>(in);
+    char* dst = buf;
+    std::size_t src_left = len, dst_left = sizeof(buf);
+    const std::size_t r = iconv(cd, &src, &src_left, &dst, &dst_left);
+    if (r == static_cast<std::size_t>(-1) || src_left != 0) {
+      iconv(cd, nullptr, nullptr, nullptr, nullptr);
+      return 0;
+    }
+    return pack_utf8(reinterpret_cast<const u8*>(buf), sizeof(buf) - dst_left);
+  };
+  for (int b = 0x80; b < 256; ++b) {
+    const char c = static_cast<char>(b);
+    t.single[static_cast<std::size_t>(b)] = conv(&c, 1);
+  }
+  for (int b1 = 0x81; b1 <= 0xFC; ++b1) {
+    const int li = cp932_lead_index(static_cast<u8>(b1));
+    if (li < 0 || t.single[static_cast<std::size_t>(b1)] != 0) continue;
+    for (int b2 = 0x40; b2 <= 0xFC; ++b2) {
+      const char seq[2] = {static_cast<char>(b1), static_cast<char>(b2)};
+      t.pair[static_cast<std::size_t>(li)][static_cast<std::size_t>(b2 - 0x40)] = conv(seq, 2);
+    }
+  }
   iconv_close(cd);
-  if (!ok) return text;
-  out.resize(out.size() - dst_left);
-  return out;
+  t.available = true;
+#endif
+  return t;
+}
+
+}  // namespace
+#endif
+
+std::string sjis_to_utf8(const std::string& text) {
+  const auto* p = reinterpret_cast<const u8*>(text.data());
+  const std::size_t len = text.size();
+  std::size_t i = 0;
+  for (; i + 8 <= len; i += 8) {
+    u64 w;
+    std::memcpy(&w, p + i, 8);
+    if (w & 0x8080808080808080ULL) break;
+  }
+  for (; i < len && p[i] < 0x80; ++i) {}
+  if (i == len) return text;
+
+#if defined(_WIN32) || defined(OPENGP_HAVE_ICONV)
+  static const Cp932Table table = build_cp932_table();
+  if (!table.available) return text;
+
+  // A byte of Shift JIS (half-width katakana) is at most 3 bytes of UTF-8.
+  const std::size_t max_out = i + (len - i) * 3;
+  char stack_buf[512];
+  std::string heap_buf;
+  char* base = stack_buf;
+  if (max_out > sizeof(stack_buf)) {
+    heap_buf.resize(max_out);
+    base = heap_buf.data();
+  }
+  if (i > 0) std::memcpy(base, text.data(), i);
+  char* dst = base + i;
+
+  while (i < len) {
+    const u8 b = p[i];
+    if (b < 0x80) {
+      *dst++ = static_cast<char>(b);
+      ++i;
+      continue;
+    }
+    if (const u32 entry = table.single[b]) {
+      emit_packed_utf8(dst, entry);
+      ++i;
+      continue;
+    }
+    const int li = cp932_lead_index(b);
+    if (li < 0 || i + 1 >= len) return text;
+    const u8 b2 = p[i + 1];
+    if (b2 < 0x40 || b2 > 0xFC) return text;
+    const u32 entry = table.pair[static_cast<std::size_t>(li)][static_cast<std::size_t>(b2 - 0x40)];
+    if (!entry) return text;
+    emit_packed_utf8(dst, entry);
+    i += 2;
+  }
+
+  const std::size_t out_len = static_cast<std::size_t>(dst - base);
+  if (base == stack_buf) return std::string(stack_buf, out_len);
+  heap_buf.resize(out_len);
+  return heap_buf;
 #else
   return text;
 #endif

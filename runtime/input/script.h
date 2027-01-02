@@ -18,6 +18,8 @@
 // analog values.
 #pragma once
 
+#include <atomic>
+#include <cstddef>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -39,7 +41,7 @@ class Script {
 
   bool empty() const { return events_.empty(); }
   // The frame after the last event ends.
-  u64 end() const;
+  u64 end() const { return max_end_; }
 
   // Applies the events active at `frame` on top of `controls`.
   void apply(u64 frame, triforce::Controls& controls) const;
@@ -50,7 +52,40 @@ class Script {
     triforce::Controls buttons{};  // only the buttons are used
     std::optional<u8> steering, gas, brake;
   };
+  // Net overlay of all events active across a maximal constant interval
+  // [seg_starts_[i], seg_starts_[i + 1)).
+  struct SegmentState {
+    float steering = 0.0f;
+    float gas = 0.0f;
+    float brake = 0.0f;
+    u8 buttons = 0;      // bits 0..5: coin, start, item, cancel, test, service
+    u8 analog_mask = 0;  // bit 0: steering, bit 1: gas, bit 2: brake
+
+    bool operator==(const SegmentState&) const = default;
+  };
+  // Copyable/movable relaxed atomic cursor so const apply() stays thread-safe.
+  struct Hint {
+    std::atomic<std::size_t> value{0};
+    Hint() = default;
+    Hint(const Hint& o) : value(o.value.load(std::memory_order_relaxed)) {}
+    Hint& operator=(const Hint& o) {
+      value.store(o.value.load(std::memory_order_relaxed), std::memory_order_relaxed);
+      return *this;
+    }
+    Hint(Hint&& o) noexcept : value(o.value.load(std::memory_order_relaxed)) {}
+    Hint& operator=(Hint&& o) noexcept {
+      value.store(o.value.load(std::memory_order_relaxed), std::memory_order_relaxed);
+      return *this;
+    }
+  };
+
+  void rebuild_index();
+
   std::vector<Event> events_;
+  std::vector<u64> seg_starts_;
+  std::vector<SegmentState> seg_states_;
+  u64 max_end_ = 0;
+  mutable Hint hint_;
 };
 
 }  // namespace input

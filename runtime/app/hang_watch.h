@@ -5,9 +5,10 @@
 // console), so that a hang that happens now and then can still be found.
 #pragma once
 
+#include <algorithm>
 #include <filesystem>
-#include <map>
 #include <string>
+#include <vector>
 
 #include "gekko/types.h"
 
@@ -17,8 +18,32 @@ class Machine;
 
 namespace app {
 
-// Function names by address (the game's symbol file).
-using FunctionNames = std::map<gekko::u32, std::string>;
+// Function names by address (the game's symbol file), kept in a flat sorted
+// table + single string arena so crash/hang reports can search without
+// touching a fragmented tree or performing file I/O.
+struct FunctionNames {
+  struct Entry {
+    gekko::u32 addr = 0;
+    gekko::u32 name_offset = 0;  // NUL-terminated offset in `strings`
+  };
+  std::vector<Entry> entries;  // sorted by `addr`, unique
+  std::string strings;
+
+  const char* find(gekko::u32 addr) const {
+    const auto it = std::lower_bound(entries.begin(), entries.end(), addr,
+                                     [](const Entry& e, gekko::u32 a) { return e.addr < a; });
+    if (it != entries.end() && it->addr == addr) return strings.c_str() + it->name_offset;
+    return nullptr;
+  }
+
+  // Largest entry with `entry.addr <= addr`, or nullptr if none.
+  const Entry* containing(gekko::u32 addr) const {
+    const auto it = std::upper_bound(entries.begin(), entries.end(), addr,
+                                     [](gekko::u32 a, const Entry& e) { return a < e.addr; });
+    if (it == entries.begin()) return nullptr;
+    return &*std::prev(it);
+  }
+};
 
 // What the guest threads are doing: the registers of the one holding the CPU,
 // and each OSThread's state and call stack (the return addresses on its
