@@ -12,6 +12,7 @@
 #include <fstream>
 #include <iterator>
 #include <limits>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -256,12 +257,54 @@ struct VirtualPedals {
   void set(int axis, Sint16 value) { SDL_SetJoystickVirtualAxis(joystick, axis, value); }
 };
 
+// A virtual steering wheel with 3 axes (wheel, brake, gas), 12 buttons, and 1 hat.
+struct VirtualWheel {
+  SDL_JoystickID id = 0;
+  SDL_Joystick* joystick = nullptr;
+  explicit VirtualWheel(const char* name = "Logitech G29 Driving Force Racing Wheel",
+                        Uint16 type = SDL_JOYSTICK_TYPE_WHEEL, int naxes = 3, int nbuttons = 12, int nhats = 1) {
+    SDL_VirtualJoystickDesc desc;
+    SDL_INIT_INTERFACE(&desc);
+    desc.type = type;
+    desc.naxes = static_cast<Uint16>(naxes);
+    desc.nbuttons = static_cast<Uint16>(nbuttons);
+    desc.nhats = static_cast<Uint16>(nhats);
+    desc.name = name;
+    id = SDL_AttachVirtualJoystick(&desc);
+    if (id) joystick = SDL_OpenJoystick(id);
+  }
+  ~VirtualWheel() {
+    if (joystick) SDL_CloseJoystick(joystick);
+    if (id) SDL_DetachVirtualJoystick(id);
+  }
+  void set_axis(int axis, Sint16 value) { SDL_SetJoystickVirtualAxis(joystick, axis, value); }
+  void set_button(int button, bool down) { SDL_SetJoystickVirtualButton(joystick, button, down); }
+  void set_hat(int hat, Uint8 value) { SDL_SetJoystickVirtualHat(joystick, hat, value); }
+};
+
+void drain_events() {
+  SDL_UpdateJoysticks();
+  SDL_Event e;
+  while (SDL_PollEvent(&e)) {}
+}
+
 void pump(HostInput& in) {
   SDL_UpdateJoysticks();
   SDL_Event e;
   while (SDL_PollEvent(&e)) {
     if (in.capturing() && in.capture_event(e)) continue;
     in.handle_event(e);
+  }
+}
+
+void pump_all(std::initializer_list<HostInput*> inputs) {
+  SDL_UpdateJoysticks();
+  SDL_Event e;
+  while (SDL_PollEvent(&e)) {
+    for (HostInput* in : inputs) {
+      if (in->capturing() && in->capture_event(e)) continue;
+      in->handle_event(e);
+    }
   }
 }
 
@@ -277,18 +320,21 @@ TEST_CASE("a pedal reads released until it reports, and binds the right way roun
     MESSAGE("no joystick support here: " << error);
     return;
   }
-  VirtualPedals pedals;
-  REQUIRE(pedals.joystick);
+  {
+    VirtualPedals pedals;
+    REQUIRE(pedals.joystick);
+    pump(in);
+    // No report yet: SDL reads 0, half way, but the pedal is released.
+    CHECK(in.poll().gas == 0.0f);
+    // Released, resting at the top ("-axis2"), then pressed all the way.
+    pedals.set(2, 32767);
+    pump(in);
+    CHECK(in.poll().gas == doctest::Approx(0.0f));
+    pedals.set(2, -32768);
+    pump(in);
+    CHECK(in.poll().gas == doctest::Approx(1.0f));
+  }
   pump(in);
-  // No report yet: SDL reads 0, half way, but the pedal is released.
-  CHECK(in.poll().gas == 0.0f);
-  // Released, resting at the top ("-axis2"), then pressed all the way.
-  pedals.set(2, 32767);
-  pump(in);
-  CHECK(in.poll().gas == doctest::Approx(0.0f));
-  pedals.set(2, -32768);
-  pump(in);
-  CHECK(in.poll().gas == doctest::Approx(1.0f));
 
   // Binding the brake from the menu, on pedals that haven't reported yet:
   // axis 1 rests at the top. Its first report sets where it rests; pressing
@@ -380,4 +426,443 @@ TEST_CASE("another joystick's axis doesn't press the pedals (issue #19)") {
   pump(in);
   CHECK_FALSE(in.capturing());
   CHECK(in.bindings(Kind::Joystick, control("brake")) == Names{"-axis1 @ OpenGP test pedals"});
+}
+
+TEST_CASE("two identical wheels bind as #1 and #2 and stay isolated across cabinets (issue #78)") {
+  const fs::path path1 = temp_file("dual-cab1.toml");
+  const fs::path path2 = temp_file("dual-cab2.toml");
+  const char* base_cfg =
+      "[keyboard]\nsteer_left = []\nsteer_right = []\ngas = []\nbrake = []\nitem = []\nprofile_overlay = []\n"
+      "[joystick]\nsteer = [\"axis0\"]\ngas = []\nbrake = []\nitem = [\"button0\"]\nprofile_overlay = []\n";
+  std::ofstream(path1) << base_cfg;
+  std::ofstream(path2) << base_cfg;
+
+  HostInput cab1, cab2;
+  std::string error;
+  REQUIRE_MESSAGE(cab1.load(path1.string(), &error), error);
+  REQUIRE_MESSAGE(cab2.load(path2.string(), &error), error);
+  if (!cab1.init(&error)) {
+    MESSAGE("no joystick support here: " << error);
+    return;
+  }
+  REQUIRE_MESSAGE(cab2.init(&error), error);
+  drain_events();
+
+  constexpr const char* kWheel = "Logitech G29 Driving Force Racing Wheel";
+  {
+    VirtualWheel w1(kWheel);
+    VirtualWheel w2(kWheel);
+    REQUIRE(w1.joystick);
+    REQUIRE(w2.joystick);
+    w1.set_axis(0, 0);
+    w1.set_axis(1, 32767);
+    w1.set_axis(2, 32767);
+    w2.set_axis(0, 0);
+    w2.set_axis(1, 32767);
+    w2.set_axis(2, 32767);
+    pump_all({&cab1, &cab2});
+
+    // Cabinet 1 captures controls on wheel #1.
+    cab1.start_capture(Kind::Joystick, control("steer"));
+    w1.set_axis(0, 24000);
+    pump_all({&cab1, &cab2});
+    CHECK_FALSE(cab1.capturing());
+    w1.set_axis(0, 0);
+    pump_all({&cab1, &cab2});
+
+    cab1.start_capture(Kind::Joystick, control("gas"));
+    w1.set_axis(2, -32768);
+    pump_all({&cab1, &cab2});
+    CHECK_FALSE(cab1.capturing());
+    w1.set_axis(2, 32767);
+    pump_all({&cab1, &cab2});
+
+    cab1.start_capture(Kind::Joystick, control("brake"));
+    w1.set_axis(1, -32768);
+    pump_all({&cab1, &cab2});
+    CHECK_FALSE(cab1.capturing());
+    w1.set_axis(1, 32767);
+    pump_all({&cab1, &cab2});
+
+    cab1.start_capture(Kind::Joystick, control("item"));
+    w1.set_button(0, true);
+    pump_all({&cab1, &cab2});
+    CHECK_FALSE(cab1.capturing());
+    w1.set_button(0, false);
+    pump_all({&cab1, &cab2});
+
+    cab1.start_capture(Kind::Joystick, control("profile_overlay"));
+    w1.set_button(4, true);
+    pump_all({&cab1, &cab2});
+    CHECK_FALSE(cab1.capturing());
+    w1.set_button(4, false);
+    pump_all({&cab1, &cab2});
+
+    // Cabinet 2 captures the same controls on wheel #2.
+    cab2.start_capture(Kind::Joystick, control("steer"));
+    w2.set_axis(0, 24000);
+    pump_all({&cab1, &cab2});
+    CHECK_FALSE(cab2.capturing());
+    w2.set_axis(0, 0);
+    pump_all({&cab1, &cab2});
+
+    cab2.start_capture(Kind::Joystick, control("gas"));
+    w2.set_axis(2, -32768);
+    pump_all({&cab1, &cab2});
+    CHECK_FALSE(cab2.capturing());
+    w2.set_axis(2, 32767);
+    pump_all({&cab1, &cab2});
+
+    cab2.start_capture(Kind::Joystick, control("brake"));
+    w2.set_axis(1, -32768);
+    pump_all({&cab1, &cab2});
+    CHECK_FALSE(cab2.capturing());
+    w2.set_axis(1, 32767);
+    pump_all({&cab1, &cab2});
+
+    cab2.start_capture(Kind::Joystick, control("item"));
+    w2.set_button(0, true);
+    pump_all({&cab1, &cab2});
+    CHECK_FALSE(cab2.capturing());
+    w2.set_button(0, false);
+    pump_all({&cab1, &cab2});
+
+    cab2.start_capture(Kind::Joystick, control("profile_overlay"));
+    w2.set_button(4, true);
+    pump_all({&cab1, &cab2});
+    CHECK_FALSE(cab2.capturing());
+    w2.set_button(4, false);
+    pump_all({&cab1, &cab2});
+
+    CHECK(cab1.bindings(Kind::Joystick, control("steer")) == Names{"axis0 @ Logitech G29 Driving Force Racing Wheel #1"});
+    CHECK(cab1.binding_labels(Kind::Joystick, control("steer")) == Names{"axis0 (Logitech G29 Driving Force Racing Wheel #1)"});
+    CHECK(cab1.bindings(Kind::Joystick, control("gas")) == Names{"-axis2 @ Logitech G29 Driving Force Racing Wheel #1"});
+    CHECK(cab1.bindings(Kind::Joystick, control("brake")) == Names{"-axis1 @ Logitech G29 Driving Force Racing Wheel #1"});
+    CHECK(cab1.bindings(Kind::Joystick, control("item")) == Names{"button0 @ Logitech G29 Driving Force Racing Wheel #1"});
+    CHECK(cab1.bindings(Kind::Joystick, control("profile_overlay")) == Names{"button4 @ Logitech G29 Driving Force Racing Wheel #1"});
+
+    CHECK(cab2.bindings(Kind::Joystick, control("steer")) == Names{"axis0 @ Logitech G29 Driving Force Racing Wheel #2"});
+    CHECK(cab2.binding_labels(Kind::Joystick, control("steer")) == Names{"axis0 (Logitech G29 Driving Force Racing Wheel #2)"});
+    CHECK(cab2.bindings(Kind::Joystick, control("gas")) == Names{"-axis2 @ Logitech G29 Driving Force Racing Wheel #2"});
+    CHECK(cab2.bindings(Kind::Joystick, control("brake")) == Names{"-axis1 @ Logitech G29 Driving Force Racing Wheel #2"});
+    CHECK(cab2.bindings(Kind::Joystick, control("item")) == Names{"button0 @ Logitech G29 Driving Force Racing Wheel #2"});
+    CHECK(cab2.bindings(Kind::Joystick, control("profile_overlay")) == Names{"button4 @ Logitech G29 Driving Force Racing Wheel #2"});
+
+    REQUIRE_MESSAGE(cab1.save(&error), error);
+    REQUIRE_MESSAGE(cab2.save(&error), error);
+  }
+  drain_events();
+
+  // Reload both configs from disk and verify full input isolation.
+  {
+    HostInput reload1, reload2;
+    REQUIRE_MESSAGE(reload1.load(path1.string(), &error), error);
+    REQUIRE_MESSAGE(reload2.load(path2.string(), &error), error);
+    REQUIRE_MESSAGE(reload1.init(&error), error);
+    REQUIRE_MESSAGE(reload2.init(&error), error);
+    CHECK(reload1.bindings(Kind::Joystick, control("steer")) == Names{"axis0 @ Logitech G29 Driving Force Racing Wheel #1"});
+    CHECK(reload2.bindings(Kind::Joystick, control("steer")) == Names{"axis0 @ Logitech G29 Driving Force Racing Wheel #2"});
+
+    VirtualWheel w1(kWheel);
+    VirtualWheel w2(kWheel);
+    REQUIRE(w1.joystick);
+    REQUIRE(w2.joystick);
+    w1.set_axis(0, 0);
+    w1.set_axis(1, 32767);
+    w1.set_axis(2, 32767);
+    w2.set_axis(0, 0);
+    w2.set_axis(1, 32767);
+    w2.set_axis(2, 32767);
+    pump_all({&reload1, &reload2});
+    CHECK(reload1.take_profiler_actions() == 0);
+    CHECK(reload2.take_profiler_actions() == 0);
+
+    // Drive wheel #1 only: cabinet 1 responds, cabinet 2 stays idle.
+    w1.set_axis(0, 26000);
+    w1.set_axis(2, -32768);
+    w1.set_button(0, true);
+    w1.set_button(4, true);
+    pump_all({&reload1, &reload2});
+    triforce::Controls c1 = reload1.poll();
+    triforce::Controls c2 = reload2.poll();
+    CHECK(c1.steering > 0.75f);
+    CHECK(c1.gas == doctest::Approx(1.0f));
+    CHECK(c1.brake == doctest::Approx(0.0f));
+    CHECK(c1.item);
+    CHECK(reload1.take_profiler_actions() == HostInput::kProfilerOverlay);
+    CHECK(c2.steering == doctest::Approx(0.0f));
+    CHECK(c2.gas == doctest::Approx(0.0f));
+    CHECK(c2.brake == doctest::Approx(0.0f));
+    CHECK_FALSE(c2.item);
+    CHECK(reload2.take_profiler_actions() == 0);
+
+    // Release wheel #1, drive wheel #2 only: cabinet 2 responds, cabinet 1 stays idle.
+    w1.set_axis(0, 0);
+    w1.set_axis(2, 32767);
+    w1.set_button(0, false);
+    w1.set_button(4, false);
+    w2.set_axis(0, -26000);
+    w2.set_axis(1, -32768);
+    w2.set_button(0, true);
+    w2.set_button(4, true);
+    pump_all({&reload1, &reload2});
+    c1 = reload1.poll();
+    c2 = reload2.poll();
+    CHECK(c1.steering == doctest::Approx(0.0f));
+    CHECK(c1.gas == doctest::Approx(0.0f));
+    CHECK(c1.brake == doctest::Approx(0.0f));
+    CHECK_FALSE(c1.item);
+    CHECK(reload1.take_profiler_actions() == 0);
+    CHECK(c2.steering < -0.75f);
+    CHECK(c2.gas == doctest::Approx(0.0f));
+    CHECK(c2.brake == doctest::Approx(1.0f));
+    CHECK(c2.item);
+    CHECK(reload2.take_profiler_actions() == HostInput::kProfilerOverlay);
+  }
+  drain_events();
+
+  // Rebinding over an unnumbered single-wheel binding narrows it to #1 without dropping #2.
+  const fs::path upgrade_path = temp_file("dual-upgrade.toml");
+  std::ofstream(upgrade_path) << "[joystick]\nsteer = [\"axis0 @ Logitech G29 Driving Force Racing Wheel\"]\n";
+  HostInput upgraded;
+  REQUIRE_MESSAGE(upgraded.load(upgrade_path.string(), &error), error);
+  REQUIRE_MESSAGE(upgraded.init(&error), error);
+  drain_events();
+  VirtualWheel u1(kWheel);
+  VirtualWheel u2(kWheel);
+  REQUIRE(u1.joystick);
+  REQUIRE(u2.joystick);
+  u1.set_axis(0, 0);
+  u2.set_axis(0, 0);
+  pump(upgraded);
+  upgraded.start_capture(Kind::Joystick, control("steer"));
+  u1.set_axis(0, 24000);
+  pump(upgraded);
+  CHECK_FALSE(upgraded.capturing());
+  CHECK(upgraded.bindings(Kind::Joystick, control("steer")) == Names{"axis0 @ Logitech G29 Driving Force Racing Wheel #1"});
+  upgraded.start_capture(Kind::Joystick, control("steer"));
+  u2.set_axis(0, 24000);
+  pump(upgraded);
+  CHECK_FALSE(upgraded.capturing());
+  CHECK(upgraded.bindings(Kind::Joystick, control("steer")) ==
+        Names{"axis0 @ Logitech G29 Driving Force Racing Wheel #1", "axis0 @ Logitech G29 Driving Force Racing Wheel #2"});
+}
+
+TEST_CASE("single wheel compatibility, literal #N names, and disconnects") {
+  const fs::path single_path = temp_file("compat-single.toml");
+  const fs::path cab1_path = temp_file("compat-cab1.toml");
+  const fs::path cab2_path = temp_file("compat-cab2.toml");
+  const fs::path legacy_path = temp_file("compat-legacy.toml");
+  const char* no_kb = "[keyboard]\nsteer_left = []\nsteer_right = []\n";
+  std::ofstream(single_path) << no_kb << "[joystick]\nsteer = []\n";
+  std::ofstream(cab1_path) << no_kb << "[joystick]\nsteer = [\"axis0 @ Logitech G29 #1\"]\n";
+  std::ofstream(cab2_path) << no_kb << "[joystick]\nsteer = [\"axis0 @ Logitech G29 #2\"]\n";
+  std::ofstream(legacy_path) << no_kb << "[joystick]\nsteer = [\"axis0 @ Logitech G29\"]\n";
+
+  HostInput single, cab1, cab2, legacy;
+  std::string error;
+  REQUIRE_MESSAGE(single.load(single_path.string(), &error), error);
+  REQUIRE_MESSAGE(cab1.load(cab1_path.string(), &error), error);
+  REQUIRE_MESSAGE(cab2.load(cab2_path.string(), &error), error);
+  REQUIRE_MESSAGE(legacy.load(legacy_path.string(), &error), error);
+  if (!single.init(&error)) {
+    MESSAGE("no joystick support here: " << error);
+    return;
+  }
+  REQUIRE_MESSAGE(cab1.init(&error), error);
+  REQUIRE_MESSAGE(cab2.init(&error), error);
+  REQUIRE_MESSAGE(legacy.init(&error), error);
+  drain_events();
+
+  // Single wheel: capture stays unnumbered, #1 matches, #2 does not hijack, legacy matches.
+  std::optional<VirtualWheel> w1, w2;
+  w1.emplace("Logitech G29");
+  REQUIRE(w1->joystick);
+  w1->set_axis(0, 0);
+  pump_all({&single, &cab1, &cab2, &legacy});
+
+  single.start_capture(Kind::Joystick, control("steer"));
+  w1->set_axis(0, 26000);
+  pump_all({&single, &cab1, &cab2, &legacy});
+  CHECK_FALSE(single.capturing());
+  CHECK(single.bindings(Kind::Joystick, control("steer")) == Names{"axis0 @ Logitech G29"});
+  CHECK(cab1.poll().steering > 0.75f);
+  CHECK(cab2.poll().steering == doctest::Approx(0.0f));
+  CHECK(legacy.poll().steering > 0.75f);
+
+  // Plug in wheel #2: legacy still matches both, #1 and #2 separate cleanly.
+  w1->set_axis(0, 0);
+  w2.emplace("Logitech G29");
+  REQUIRE(w2->joystick);
+  w2->set_axis(0, -26000);
+  pump_all({&single, &cab1, &cab2, &legacy});
+  CHECK(cab1.poll().steering == doctest::Approx(0.0f));
+  CHECK(cab2.poll().steering < -0.75f);
+  CHECK(legacy.poll().steering < -0.75f);
+
+  // Disconnecting wheel #2 leaves wheel #1 working on cab1, while cab2 stays idle.
+  w2.reset();
+  w1->set_axis(0, 26000);
+  pump_all({&single, &cab1, &cab2, &legacy});
+  CHECK(cab1.poll().steering > 0.75f);
+  CHECK(cab2.poll().steering == doctest::Approx(0.0f));
+
+  // Reconnect wheel #2, then disconnect wheel #1: no crash and cab2 does not match sole remaining wheel.
+  w1->set_axis(0, 0);
+  w2.emplace("Logitech G29");
+  REQUIRE(w2->joystick);
+  w2->set_axis(0, -26000);
+  pump_all({&single, &cab1, &cab2, &legacy});
+  w1.reset();
+  pump_all({&single, &cab1, &cab2, &legacy});
+  CHECK(cab1.poll().steering < -0.75f);
+  CHECK(cab2.poll().steering == doctest::Approx(0.0f));
+  w2.reset();
+  pump_all({&single, &cab1, &cab2, &legacy});
+
+  // A device whose literal hardware name ends in " #2" works both alone and duplicated.
+  const fs::path odd_path = temp_file("compat-odd.toml");
+  std::ofstream(odd_path) << no_kb << "[joystick]\nsteer = []\n";
+  HostInput odd1, odd2;
+  REQUIRE_MESSAGE(odd1.load(odd_path.string(), &error), error);
+  REQUIRE_MESSAGE(odd2.load(odd_path.string(), &error), error);
+  REQUIRE_MESSAGE(odd1.init(&error), error);
+  REQUIRE_MESSAGE(odd2.init(&error), error);
+  drain_events();
+
+  VirtualWheel box1("Odd Box #2");
+  REQUIRE(box1.joystick);
+  box1.set_axis(0, 0);
+  pump_all({&odd1, &odd2});
+  odd1.start_capture(Kind::Joystick, control("steer"));
+  box1.set_axis(0, 26000);
+  pump_all({&odd1, &odd2});
+  CHECK_FALSE(odd1.capturing());
+  CHECK(odd1.bindings(Kind::Joystick, control("steer")) == Names{"axis0 @ Odd Box #2"});
+  CHECK(odd1.poll().steering > 0.75f);
+
+  // Add a second "Odd Box #2": disambiguated as "Odd Box #2 #1" and "Odd Box #2 #2".
+  box1.set_axis(0, 0);
+  VirtualWheel box2("Odd Box #2");
+  REQUIRE(box2.joystick);
+  box2.set_axis(0, 0);
+  pump_all({&odd1, &odd2});
+
+  odd1.start_capture(Kind::Joystick, control("steer"));
+  box1.set_axis(0, 26000);
+  pump_all({&odd1, &odd2});
+  CHECK_FALSE(odd1.capturing());
+  CHECK(odd1.bindings(Kind::Joystick, control("steer")) == Names{"axis0 @ Odd Box #2 #1"});
+
+  odd2.start_capture(Kind::Joystick, control("steer"));
+  box2.set_axis(0, -26000);
+  pump_all({&odd1, &odd2});
+  CHECK_FALSE(odd2.capturing());
+  CHECK(odd2.bindings(Kind::Joystick, control("steer")) == Names{"axis0 @ Odd Box #2 #2"});
+  CHECK(odd1.poll().steering > 0.75f);
+  CHECK(odd2.poll().steering < -0.75f);
+}
+
+TEST_CASE("force feedback targets only bound wheels (issue #78)") {
+  const fs::path default_path = temp_file("ffb-default.toml");
+  const fs::path pedals_path = temp_file("ffb-pedals.toml");
+  const fs::path cab1_path = temp_file("ffb-cab1.toml");
+  const fs::path cab2_path = temp_file("ffb-cab2.toml");
+  const fs::path named_no_steer_path = temp_file("ffb-named-no-steer.toml");
+  const fs::path empty_joy_path = temp_file("ffb-empty-joy.toml");
+
+  std::ofstream(pedals_path) << "[joystick]\nsteer = [\"axis0\"]\ngas = [\"-axis2 @ Test Pedals\"]\n";
+  std::ofstream(cab1_path) << "[joystick]\nsteer = [\"axis0 @ Logitech G29 #1\"]\n";
+  std::ofstream(cab2_path) << "[joystick]\nsteer = [\"axis0 @ Logitech G29 #2\"]\n";
+  std::ofstream(named_no_steer_path) << "[joystick]\nsteer = []\ngas = [\"-axis2 @ Logitech G29 #1\"]\n";
+  std::ofstream(empty_joy_path)
+      << "[joystick]\nsteer = []\nsteer_left = []\nsteer_right = []\ngas = []\nbrake = []\n"
+         "item = []\ncancel = []\nstart = []\ncoin = []\ntest = []\nservice = []\npause = []\nprofile_overlay = []\n";
+
+  HostInput def, with_pedals, cab1, cab2, named_no_steer, empty_joy;
+  std::string error;
+  REQUIRE_MESSAGE(def.load(default_path.string(), &error), error);
+  REQUIRE_MESSAGE(with_pedals.load(pedals_path.string(), &error), error);
+  REQUIRE_MESSAGE(cab1.load(cab1_path.string(), &error), error);
+  REQUIRE_MESSAGE(cab2.load(cab2_path.string(), &error), error);
+  REQUIRE_MESSAGE(named_no_steer.load(named_no_steer_path.string(), &error), error);
+  REQUIRE_MESSAGE(empty_joy.load(empty_joy_path.string(), &error), error);
+  if (!def.init(&error)) {
+    MESSAGE("no joystick support here: " << error);
+    return;
+  }
+  REQUIRE_MESSAGE(with_pedals.init(&error), error);
+  REQUIRE_MESSAGE(cab1.init(&error), error);
+  REQUIRE_MESSAGE(cab2.init(&error), error);
+  REQUIRE_MESSAGE(named_no_steer.init(&error), error);
+  REQUIRE_MESSAGE(empty_joy.init(&error), error);
+  drain_events();
+
+  // Single wheel + separate non-wheel pedals: FFB targets only the wheel.
+  std::optional<VirtualWheel> w1, w2;
+  std::optional<VirtualPedals> pedals;
+  w1.emplace("Logitech G29");
+  pedals.emplace("Test Pedals");
+  REQUIRE(w1->joystick);
+  REQUIRE(pedals->joystick);
+  pump_all({&def, &with_pedals, &cab1, &cab2, &named_no_steer, &empty_joy});
+
+  CHECK(def.force_feedback_devices() == Names{"Logitech G29"});
+  CHECK(with_pedals.force_feedback_devices() == Names{"Logitech G29"});
+  CHECK(cab1.force_feedback_devices() == Names{"Logitech G29"});
+  CHECK(cab2.force_feedback_devices().empty());
+  CHECK(named_no_steer.force_feedback_devices() == Names{"Logitech G29"});
+  CHECK(empty_joy.force_feedback_devices().empty());
+
+  // Attach a second identical wheel: each cabinet targets only its own wheel.
+  w2.emplace("Logitech G29");
+  REQUIRE(w2->joystick);
+  w1->set_axis(0, 0);
+  w1->set_axis(2, 32767);
+  w2->set_axis(0, 0);
+  w2->set_axis(2, 32767);
+  pump_all({&def, &with_pedals, &cab1, &cab2, &named_no_steer, &empty_joy});
+
+  CHECK(def.force_feedback_devices() == Names{"Logitech G29 #1", "Logitech G29 #2"});
+  CHECK(with_pedals.force_feedback_devices() == Names{"Logitech G29 #1", "Logitech G29 #2"});
+  CHECK(cab1.force_feedback_devices() == Names{"Logitech G29 #1"});
+  CHECK(cab2.force_feedback_devices() == Names{"Logitech G29 #2"});
+  CHECK(named_no_steer.force_feedback_devices() == Names{"Logitech G29 #1"});
+  CHECK(empty_joy.force_feedback_devices().empty());
+
+  // Exercise output updates across targeted and untargeted devices.
+  triforce::Outputs out;
+  out.centering = 0x4000;
+  out.friction = 0x2000;
+  out.roll = 0x9000;
+  cab1.set_outputs(out);
+  cab2.set_outputs(out);
+  cab1.set_force_feedback(0.75f);
+  cab2.set_force_feedback(0.5f);
+
+  // Changing bindings via capture, removal, and restore_defaults updates FFB targets immediately.
+  def.start_capture(Kind::Joystick, control("steer"));
+  w1->set_axis(0, 26000);
+  pump_all({&def, &with_pedals, &cab1, &cab2, &named_no_steer, &empty_joy});
+  CHECK_FALSE(def.capturing());
+  CHECK(def.force_feedback_devices() == Names{"Logitech G29 #1"});
+
+  def.remove_binding(Kind::Joystick, control("steer"), 0);
+  // No steer axis and only unnamed defaults (item/cancel/start): legacy fallback targets connected joysticks.
+  CHECK(def.force_feedback_devices() == Names{"Logitech G29 #1", "Logitech G29 #2", "Test Pedals"});
+
+  def.start_capture(Kind::Joystick, control("gas"));
+  w2->set_axis(2, -32768);
+  pump_all({&def, &with_pedals, &cab1, &cab2, &named_no_steer, &empty_joy});
+  CHECK_FALSE(def.capturing());
+  CHECK(def.force_feedback_devices() == Names{"Logitech G29 #2"});
+
+  def.restore_defaults();
+  CHECK(def.force_feedback_devices() == Names{"Logitech G29 #1", "Logitech G29 #2"});
+
+  // Disconnecting wheel #2 updates FFB targets cleanly.
+  w2.reset();
+  pump_all({&def, &with_pedals, &cab1, &cab2, &named_no_steer, &empty_joy});
+  CHECK(cab1.force_feedback_devices() == Names{"Logitech G29"});
+  CHECK(cab2.force_feedback_devices().empty());
 }

@@ -13,6 +13,9 @@
 #include <filesystem>
 #include <fstream>
 #include <map>
+#include <string_view>
+#include <tuple>
+#include <utility>
 #include <vector>
 
 #include "input/menu_chord.h"
@@ -50,7 +53,9 @@ constexpr const char* kDefaultConfig = R"(# OpenGP controls. Delete this file to
 #               "axis0", "hat0up" (hat0down, hat0left, hat0right). After an
 #               "@", the device it is on, as OpenGP's log names it: one bound
 #               in the menu works on that device only ("-axis2 @ FANATEC
-#               Wheel"); one without a device works on every joystick.
+#               Wheel"); when two identical devices are connected, "#1" and
+#               "#2" tell them apart. One without a device works on every
+#               joystick.
 #
 # Axes: "axis2" is the whole axis, "axis2+" and "axis2-" one half of it, and
 # a leading "-" turns it around. As a pedal, a whole axis goes from released
@@ -150,6 +155,22 @@ std::string_view trim(std::string_view s) {
   const std::size_t first = s.find_first_not_of(" \t");
   if (first == std::string_view::npos) return {};
   return s.substr(first, s.find_last_not_of(" \t") - first + 1);
+}
+
+// Parses a disambiguated device name "<base> #<N>" (N >= 1, no leading zeros).
+bool parse_device_instance(std::string_view device, std::string_view* base, int* index) {
+  const std::size_t pos = device.rfind(" #");
+  if (pos == std::string_view::npos || pos == 0) return false;
+  const std::string_view digits = device.substr(pos + 2);
+  if (digits.empty() || digits.size() > 6 || digits.front() < '1' || digits.front() > '9') return false;
+  int n = 0;
+  for (const char ch : digits) {
+    if (ch < '0' || ch > '9') return false;
+    n = n * 10 + (ch - '0');
+  }
+  *base = device.substr(0, pos);
+  *index = n;
+  return true;
 }
 
 enum Control : std::size_t {
@@ -503,7 +524,13 @@ struct HostInput::Impl {
     bool wheel = false;  // SDL says it is a steering wheel
     float sent[3] = {-2.0f, -2.0f, -2.0f};  // the spring, friction and roll last sent
     int axes = 0, buttons = 0, hats = 0;
-    std::string name;            // SDL's joystick name: what a binding's device is matched with
+    std::string raw_name;        // trimmed SDL_GetJoystickName
+    std::string serial;          // trimmed SDL_GetJoystickSerial (empty if unavailable)
+    std::string device_path;     // trimmed SDL_GetJoystickPath (USB/HID port path)
+    std::string guid;            // SDL_GUIDToString(SDL_GetJoystickGUID(...))
+    int duplicate_index = 1;     // 1-based rank among connected non-gamepad joysticks sharing raw_name
+    int duplicate_count = 1;     // total connected non-gamepad joysticks sharing raw_name
+    std::string name;            // effective binding/display name (raw_name, or "raw_name #N" when duplicated)
     std::vector<bool> centred;   // axes the log has said are left out of pedals (see rests_centred)
     // Whether the effects are playing is asked once a second (see keep_effects).
     bool status = false;  // the device can say
@@ -547,10 +574,14 @@ struct HostInput::Impl {
 
   void open(SDL_JoystickID id);
   void close(SDL_JoystickID id);
+  void refresh_device_names();
+  bool wants_haptic(const Device& d) const;
+  void close_haptic(Device& d);
+  void sync_haptics();
   Bindings& bindings(DeviceKind kind) {
     return kind == DeviceKind::Keyboard ? config.keyboard : kind == DeviceKind::Gamepad ? config.gamepad : config.joystick;
   }
-  bool finish_capture(const Source& source);
+  bool finish_capture(const Source& source, std::string_view raw_device = {});
   void start_effects(Device& d);
   void keep_effects(Device& d, std::chrono::steady_clock::time_point now);
   void update_effect(Device& d, int i, const SDL_HapticEffect& effect);
@@ -607,9 +638,15 @@ struct HostInput::Impl {
     return SDL_GetJoystickAxisInitialState(d->joystick, s.index, &initial);
   }
   // Whether a binding is for this device: one that names its device only
-  // there (joysticks share their bindings).
+  // there (joysticks share their bindings). An unnumbered name matches every
+  // device with that raw name; "<raw_name> #<N>" matches only instance N.
   static bool for_device(const Source& s, const Device* d) {
-    return s.device.empty() || (d && !d->gamepad && s.device == d->name);
+    if (s.device.empty()) return true;
+    if (!d || d->gamepad) return false;
+    if (s.device == d->raw_name) return true;
+    std::string_view base;
+    int index = 0;
+    return parse_device_instance(s.device, &base, &index) && base == d->raw_name && index == d->duplicate_index;
   }
   // Whether a whole joystick axis, as a pedal or button, rests in the middle
   // on this device: a stick's or wheel's, not a pedal's, which would read
@@ -646,9 +683,13 @@ void HostInput::stop_outputs() {
 
 HostInput::~HostInput() {
   if (!impl_) return;
-  std::vector<SDL_JoystickID> ids;
-  for (const auto& [id, d] : impl_->devices) ids.push_back(id);
-  for (const SDL_JoystickID id : ids) impl_->close(id);
+  impl_->outputs_stopped = true;
+  for (auto& [id, d] : impl_->devices) {
+    impl_->close_haptic(d);
+    if (d.gamepad) SDL_CloseGamepad(d.gamepad);
+    else if (d.joystick) SDL_CloseJoystick(d.joystick);
+  }
+  impl_->devices.clear();
 }
 
 bool HostInput::load(const std::string& path, std::string* error) {
@@ -685,6 +726,7 @@ bool HostInput::load(const std::string& path, std::string* error) {
     *error = path + ": " + why;
   }
   impl_->apply_background();
+  impl_->sync_haptics();
   return ok;
 }
 
@@ -722,6 +764,101 @@ void HostInput::handle_event(const SDL_Event& e) {
   }
 }
 
+void HostInput::Impl::refresh_device_names() {
+  std::map<std::string, std::vector<SDL_JoystickID>> groups;
+  for (auto& [id, d] : devices) {
+    if (d.gamepad || d.raw_name.empty()) {
+      d.duplicate_index = 1;
+      d.duplicate_count = 1;
+      d.name = d.raw_name;
+      continue;
+    }
+    groups[d.raw_name].push_back(id);
+  }
+  for (auto& [raw_name, ids] : groups) {
+    std::sort(ids.begin(), ids.end(), [&](SDL_JoystickID lhs, SDL_JoystickID rhs) {
+      const Device& a = devices.at(lhs);
+      const Device& b = devices.at(rhs);
+      const int a_no_serial = a.serial.empty() ? 1 : 0;
+      const int b_no_serial = b.serial.empty() ? 1 : 0;
+      const int a_no_path = a.device_path.empty() ? 1 : 0;
+      const int b_no_path = b.device_path.empty() ? 1 : 0;
+      return std::tie(a_no_serial, a.serial, a_no_path, a.device_path, a.guid, lhs) <
+             std::tie(b_no_serial, b.serial, b_no_path, b.device_path, b.guid, rhs);
+    });
+    const int count = static_cast<int>(ids.size());
+    for (int i = 0; i < count; ++i) {
+      Device& d = devices.at(ids[static_cast<std::size_t>(i)]);
+      const std::string previous = d.name;
+      d.duplicate_index = i + 1;
+      d.duplicate_count = count;
+      d.name = count > 1 ? (d.raw_name + " #" + std::to_string(d.duplicate_index)) : d.raw_name;
+      if (!previous.empty() && previous != d.name) {
+        std::fprintf(stderr, "[input] joystick renamed: %s -> %s\n", previous.c_str(), d.name.c_str());
+      }
+    }
+  }
+}
+
+bool HostInput::Impl::wants_haptic(const Device& d) const {
+  if (d.gamepad) return true;
+  bool have_wheel = false;
+  for (const auto& [id, other] : devices) have_wheel |= !other.gamepad && other.wheel;
+
+  bool has_steer_axis = false;
+  for (const Source& s : config.joystick.sources[kSteer]) {
+    if (s.kind != Source::Kind::JoyAxis) continue;
+    has_steer_axis = true;
+    if (!present(s, &d) || !for_device(s, &d)) continue;
+    if (s.device.empty() && have_wheel && !d.wheel) continue;
+    return true;
+  }
+  if (has_steer_axis) return false;
+
+  bool any_binding = false;
+  bool any_named = false;
+  for (std::size_t c = 0; c < kControlCount; ++c) {
+    for (const Source& s : config.joystick.sources[c]) {
+      any_binding = true;
+      if (s.device.empty()) continue;
+      any_named = true;
+      if (for_device(s, &d)) return true;
+    }
+  }
+  return any_binding && !any_named;
+}
+
+void HostInput::Impl::close_haptic(Device& d) {
+  if (!d.haptic) return;
+  SDL_StopHapticEffects(d.haptic);
+  SDL_CloseHaptic(d.haptic);
+  d.haptic = nullptr;
+  d.spring = d.friction = d.torque = -1;
+  for (float& s : d.sent) s = -2.0f;
+  d.status = false;
+  d.checked = {};
+  for (u8& s : d.stopped) s = 0;
+  for (u32& r : d.restarts) r = 0;
+  for (bool& f : d.failed) f = false;
+}
+
+void HostInput::Impl::sync_haptics() {
+  for (auto& [id, d] : devices) {
+    if (!wants_haptic(d)) {
+      close_haptic(d);
+      continue;
+    }
+    if (!d.haptic && !outputs_stopped && d.joystick) {
+      d.haptic = SDL_OpenHapticFromJoystick(d.joystick);
+      if (d.haptic) {
+        start_effects(d);
+        for (float& s : d.sent) s = -2.0f;
+        play(d);
+      }
+    }
+  }
+}
+
 void HostInput::Impl::open(SDL_JoystickID id) {
   if (devices.count(id)) return;
   Device d;
@@ -737,23 +874,35 @@ void HostInput::Impl::open(SDL_JoystickID id) {
   d.buttons = SDL_GetNumJoystickButtons(d.joystick);
   d.hats = SDL_GetNumJoystickHats(d.joystick);
   d.centred.assign(static_cast<std::size_t>(std::max(d.axes, 0)), false);
-  if (const char* joystick_name = SDL_GetJoystickName(d.joystick)) d.name = trim(joystick_name);
-  const char* name = d.gamepad ? SDL_GetGamepadName(d.gamepad) : d.name.c_str();
-  std::fprintf(stderr, "[input] %s connected: %s\n", d.gamepad ? "gamepad" : "joystick", name && *name ? name : "?");
-  d.haptic = SDL_OpenHapticFromJoystick(d.joystick);
-  if (d.haptic) start_effects(d);
-  devices[id] = d;
-  play(devices[id]);
+  if (const char* joystick_name = SDL_GetJoystickName(d.joystick)) d.raw_name = std::string(trim(joystick_name));
+  if (const char* serial = SDL_GetJoystickSerial(d.joystick)) d.serial = std::string(trim(serial));
+  if (const char* device_path = SDL_GetJoystickPath(d.joystick)) d.device_path = std::string(trim(device_path));
+  char guid_str[64] = {};
+  SDL_GUIDToString(SDL_GetJoystickGUID(d.joystick), guid_str, static_cast<int>(sizeof(guid_str)));
+  d.guid = guid_str;
+
+  auto [it, inserted] = devices.emplace(id, std::move(d));
+  (void)inserted;
+  refresh_device_names();
+
+  Device& opened = it->second;
+  const char* name = opened.gamepad ? SDL_GetGamepadName(opened.gamepad) : opened.name.c_str();
+  std::fprintf(stderr, "[input] %s connected: %s\n", opened.gamepad ? "gamepad" : "joystick",
+               name && *name ? name : "?");
+  sync_haptics();
+  if (opened.gamepad && !opened.haptic && !outputs_stopped) play(opened);
 }
 
 void HostInput::Impl::close(SDL_JoystickID id) {
   const auto it = devices.find(id);
   if (it == devices.end()) return;
   Device& d = it->second;
-  if (d.haptic) SDL_CloseHaptic(d.haptic);
+  close_haptic(d);
   if (d.gamepad) SDL_CloseGamepad(d.gamepad);
   else if (d.joystick) SDL_CloseJoystick(d.joystick);
   devices.erase(it);
+  refresh_device_names();
+  sync_haptics();
 }
 
 // Wheels: a spring and friction on the steering axis, and a constant force
@@ -780,8 +929,9 @@ void HostInput::Impl::start_effects(Device& d) {
   d.friction = create(SDL_HAPTIC_FRICTION, condition_effect(SDL_HAPTIC_FRICTION, 0.0f));
   d.torque = create(SDL_HAPTIC_CONSTANT, constant_effect(0.0f));
   if (d.spring >= 0 || d.friction >= 0 || d.torque >= 0) {
-    std::fprintf(stderr, "[input] force feedback:%s%s%s\n", d.spring >= 0 ? " spring" : "",
-                 d.friction >= 0 ? " friction" : "", d.torque >= 0 ? " torque" : "");
+    const char* label = d.gamepad ? SDL_GetGamepadName(d.gamepad) : d.name.c_str();
+    std::fprintf(stderr, "[input] force feedback (%s):%s%s%s\n", label && *label ? label : "?",
+                 d.spring >= 0 ? " spring" : "", d.friction >= 0 ? " friction" : "", d.torque >= 0 ? " torque" : "");
   }
 }
 
@@ -846,6 +996,7 @@ SDL_HapticEffect HostInput::Impl::constant_effect(float level) {
 // push on the wheel, 0x8000 +/- 0x7FFF (the road's buzz, bumps and hits), or 0
 // when off.
 void HostInput::Impl::play(Device& d) {
+  if (outputs_stopped) return;
   const float strength = config.ffb_strength;
   const float centering = std::clamp(outputs.centering / 32767.0f * strength, 0.0f, 1.0f);
   const float friction = std::clamp(outputs.friction / 32767.0f * strength, 0.0f, 1.0f);
@@ -881,13 +1032,15 @@ void HostInput::set_outputs(const triforce::Outputs& outputs) {
   const bool changed = previous.centering != outputs.centering || previous.friction != outputs.friction ||
                        previous.roll != outputs.roll;
   const auto now = std::chrono::steady_clock::now();
-  for (auto& [id, d] : m.devices) m.keep_effects(d, now);
+  for (auto& [id, d] : m.devices) {
+    if (m.wants_haptic(d)) m.keep_effects(d, now);
+  }
   // Rumble runs out by itself, so it is renewed while it lasts.
   const bool renew = now - m.last_play > std::chrono::milliseconds(150);
   if (!changed && !renew) return;
   m.last_play = now;
   for (auto& [id, d] : m.devices) {
-    if (changed || (d.gamepad && !d.haptic)) m.play(d);
+    if ((changed && m.wants_haptic(d)) || (d.gamepad && !d.haptic)) m.play(d);
   }
 }
 
@@ -1038,6 +1191,7 @@ void HostInput::remove_binding(DeviceKind kind, std::size_t control, std::size_t
   if (index >= sources.size()) return;
   sources.erase(sources.begin() + static_cast<std::ptrdiff_t>(index));
   impl_->dirty = true;
+  if (kind == DeviceKind::Joystick) impl_->sync_haptics();
 }
 
 void HostInput::start_capture(DeviceKind kind, std::size_t control) {
@@ -1066,14 +1220,17 @@ void HostInput::start_capture(DeviceKind kind, std::size_t control) {
 void HostInput::cancel_capture() { impl_->capture.active = false; }
 bool HostInput::capturing() const { return impl_->capture.active; }
 
-bool HostInput::Impl::finish_capture(const Source& source) {
+bool HostInput::Impl::finish_capture(const Source& source, std::string_view raw_device) {
   auto& sources = bindings(capture.kind).sources[capture.control];
-  // The same input without a device (from an older file) is now on this one.
+  // The same input without a device (or without a #N suffix when identical
+  // devices are connected) is now on this specific device.
   if (!source.device.empty()) {
-    const auto unbound = std::remove_if(sources.begin(), sources.end(),
-                                        [&](const Source& s) { return s.device.empty() && same_input(s, source); });
-    if (unbound != sources.end()) {
-      sources.erase(unbound, sources.end());
+    const bool narrowed = !raw_device.empty() && source.device != raw_device;
+    const auto superseded = std::remove_if(sources.begin(), sources.end(), [&](const Source& s) {
+      return same_input(s, source) && (s.device.empty() || (narrowed && s.device == raw_device));
+    });
+    if (superseded != sources.end()) {
+      sources.erase(superseded, sources.end());
       dirty = true;
     }
   }
@@ -1082,6 +1239,7 @@ bool HostInput::Impl::finish_capture(const Source& source) {
     dirty = true;
   }
   capture.active = false;
+  if (capture.kind == DeviceKind::Joystick) sync_haptics();
   return true;
 }
 
@@ -1101,9 +1259,10 @@ bool HostInput::capture_event(const SDL_Event& e) {
     return it != m.devices.end() && it->second.gamepad;
   };
   // A joystick's input is bound to its device: joysticks share their bindings.
-  auto device = [&](SDL_JoystickID id) {
+  auto device_info = [&](SDL_JoystickID id) -> std::pair<std::string, std::string_view> {
     const auto it = m.devices.find(id);
-    return it != m.devices.end() ? it->second.name : std::string();
+    if (it == m.devices.end()) return {{}, {}};
+    return {it->second.name, it->second.raw_name};
   };
   Source s;
   switch (e.type) {
@@ -1136,12 +1295,14 @@ bool HostInput::capture_event(const SDL_Event& e) {
       if (steering && is_trigger(s.index)) return true;
       return m.finish_capture(s);
     }
-    case SDL_EVENT_JOYSTICK_BUTTON_DOWN:
+    case SDL_EVENT_JOYSTICK_BUTTON_DOWN: {
       if (kind != DeviceKind::Joystick || steering || is_gamepad(e.jbutton.which)) return kind == DeviceKind::Joystick;
       s.kind = Source::Kind::JoyButton;
       s.index = e.jbutton.button;
-      s.device = device(e.jbutton.which);
-      return m.finish_capture(s);
+      auto [name, raw_name] = device_info(e.jbutton.which);
+      s.device = std::move(name);
+      return m.finish_capture(s, raw_name);
+    }
     case SDL_EVENT_JOYSTICK_HAT_MOTION: {
       if (kind != DeviceKind::Joystick || steering || is_gamepad(e.jhat.which)) return kind == DeviceKind::Joystick;
       const u8 v = e.jhat.value;
@@ -1149,8 +1310,9 @@ bool HostInput::capture_event(const SDL_Event& e) {
       s.kind = Source::Kind::JoyHat;
       s.index = e.jhat.hat;
       s.hat = v;
-      s.device = device(e.jhat.which);
-      return m.finish_capture(s);
+      auto [name, raw_name] = device_info(e.jhat.which);
+      s.device = std::move(name);
+      return m.finish_capture(s, raw_name);
     }
     case SDL_EVENT_JOYSTICK_AXIS_MOTION: {
       if (kind != DeviceKind::Joystick || is_gamepad(e.jaxis.which)) return kind == DeviceKind::Joystick;
@@ -1164,7 +1326,8 @@ bool HostInput::capture_event(const SDL_Event& e) {
       if (std::abs(moved) < kMoved) return true;
       s.kind = Source::Kind::JoyAxis;
       s.index = e.jaxis.axis;
-      s.device = device(e.jaxis.which);
+      auto [name, raw_name] = device_info(e.jaxis.which);
+      s.device = std::move(name);
       if (!steering) {
         // A pedal resting at one end is a whole axis (turned around if it
         // rests at the top); an axis resting in the middle, half of one.
@@ -1172,7 +1335,7 @@ bool HostInput::capture_event(const SDL_Event& e) {
         else if (base > kPedalRest) s.invert = true;
         else s.range = moved > 0 ? Source::Range::Positive : Source::Range::Negative;
       }
-      return m.finish_capture(s);
+      return m.finish_capture(s, raw_name);
     }
     default: return false;
   }
@@ -1185,7 +1348,18 @@ void HostInput::set_force_feedback(float strength) {
   if (strength == impl_->config.ffb_strength) return;
   impl_->config.ffb_strength = strength;
   impl_->dirty = true;
-  for (auto& [id, d] : impl_->devices) impl_->play(d);
+  for (auto& [id, d] : impl_->devices) {
+    if (impl_->wants_haptic(d)) impl_->play(d);
+  }
+}
+
+std::vector<std::string> HostInput::force_feedback_devices() const {
+  std::vector<std::string> names;
+  for (const auto& [id, d] : impl_->devices) {
+    if (!d.gamepad && impl_->wants_haptic(d)) names.push_back(d.name);
+  }
+  std::sort(names.begin(), names.end());
+  return names;
 }
 
 float HostInput::steer_speed() const { return impl_->config.steer_speed; }
@@ -1257,6 +1431,7 @@ void HostInput::restore_defaults() {
   parse_config(kDefaultConfig, &defaults, &why);
   impl_->config = defaults;
   impl_->apply_background();
+  impl_->sync_haptics();
   impl_->dirty = true;
 }
 
