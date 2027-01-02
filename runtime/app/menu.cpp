@@ -722,6 +722,26 @@ void Menu::page_video(MenuModel& m) {
       s.graphics_api = values[static_cast<size_t>(api)];
     if (m.video_restart_needed) w::info_box("Changing the graphics API requires a restart.");
   }
+
+  w::section("Picture");
+  float brightness = static_cast<float>(s.brightness);
+  if (w::row_slider({"Brightness", "Adjusts overall picture brightness. 100% is the game's original level."},
+                    &brightness, 50, 150, 5, "%.0f%%"))
+    s.brightness = static_cast<int>(std::lround(brightness));
+  float contrast = static_cast<float>(s.contrast);
+  if (w::row_slider({"Contrast", "Adjusts contrast between light and dark areas."}, &contrast, 50, 150, 5, "%.0f%%"))
+    s.contrast = static_cast<int>(std::lround(contrast));
+  float vibrance = static_cast<float>(s.vibrance);
+  if (w::row_slider({"Color vibrance", "Reduces or boosts color saturation. Lowering it softens bright arcade colors."},
+                    &vibrance, 0, 200, 5, "%.0f%%"))
+    s.vibrance = static_cast<int>(std::lround(vibrance));
+  const bool picture_adjusted = s.brightness != 100 || s.contrast != 100 || s.vibrance != 100;
+  if (w::row_button({"Reset picture", "Restore brightness, contrast and color vibrance to 100%.", picture_adjusted},
+                    "Reset")) {
+    s.brightness = 100;
+    s.contrast = 100;
+    s.vibrance = 100;
+  }
 }
 
 void Menu::page_sound(MenuModel& m) {

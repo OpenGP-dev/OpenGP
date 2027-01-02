@@ -102,6 +102,15 @@ struct CopyUniforms {
   u32 filter[4];
 };
 
+struct PictureUniforms {
+  float adjust[4];  // brightness, contrast, vibrance, 0 if neutral else 1
+};
+
+PictureUniforms picture_uniforms(const Picture& p) {
+  const bool neutral = p.brightness == 1.0f && p.contrast == 1.0f && p.vibrance == 1.0f;
+  return {{p.brightness, p.contrast, p.vibrance, neutral ? 0.0f : 1.0f}};
+}
+
 // The GPU APIs the renderer can use, in the order it tries them: SDL's name
 // for the backend and the name players know. Vulkan comes before Direct3D 12,
 // which is for Windows PCs without a Vulkan driver (Intel Haswell and
@@ -445,7 +454,7 @@ bool Renderer::init(SDL_Window* window, u32 scale, std::string* error, const cha
   fullscreen_vs_ = shader(OPENGP_SHADER(kFullscreenVert), false, 0, 1);
   copy_fs_ = shader(OPENGP_SHADER(kCopyFrag), true, 1, 1);
   color_fs_ = shader(OPENGP_SHADER(kColorFrag), true, 0, 1);
-  blit_fs_ = shader(OPENGP_SHADER(kBlitFrag), true, 1, 0);
+  blit_fs_ = shader(OPENGP_SHADER(kBlitFrag), true, 1, 1);
   sample_fs_ = shader(OPENGP_SHADER(kSampleFrag), true, 1, 0);
   if (!tev_vs_ || !tev_fs_ || !tev_fs_early_ || !fullscreen_vs_ || !copy_fs_ || !color_fs_ || !blit_fs_ || !sample_fs_) {
     *error = std::string("could not create shaders: ") + SDL_GetError();
@@ -515,6 +524,15 @@ void Renderer::set_vsync(bool vsync) {
                : SDL_GPU_PRESENTMODE_VSYNC;
   }
   SDL_SetGPUSwapchainParameters(device_, window_, SDL_GPU_SWAPCHAINCOMPOSITION_SDR, mode);
+}
+
+void Renderer::set_picture(Picture picture) {
+  auto clamp_or_keep = [](float value, float current, float lo, float hi) {
+    return std::isfinite(value) ? std::clamp(value, lo, hi) : current;
+  };
+  picture_.brightness = clamp_or_keep(picture.brightness, picture_.brightness, 0.5f, 1.5f);
+  picture_.contrast = clamp_or_keep(picture.contrast, picture_.contrast, 0.5f, 1.5f);
+  picture_.vibrance = clamp_or_keep(picture.vibrance, picture_.vibrance, 0.0f, 2.0f);
 }
 
 u32 Renderer::window_format() const {
@@ -922,6 +940,8 @@ void Renderer::present(SDL_GPUCommandBuffer* cmd, const Texture* xfb, float aspe
     SDL_BindGPUFragmentSamplers(pass, 0, &src, 1);
     const FullscreenUniforms vs{{0, 0, 1, 1}, {0, 0, 0, 0}};
     SDL_PushGPUVertexUniformData(cmd, 0, &vs, sizeof(vs));
+    const PictureUniforms fs = picture_uniforms(picture_);
+    SDL_PushGPUFragmentUniformData(cmd, 0, &fs, sizeof(fs));
     SDL_DrawGPUPrimitives(pass, 3, 1, 0, 0);
     SDL_GPUViewport all{0, 0, static_cast<float>(sw), static_cast<float>(sh), 0, 1};
     SDL_SetGPUViewport(pass, &all);
@@ -979,6 +999,8 @@ void Renderer::capture(SDL_GPUCommandBuffer* cmd, const Texture& xfb) {
   SDL_BindGPUFragmentSamplers(pass, 0, &src, 1);
   const FullscreenUniforms vs{{0, 0, 1, 1}, {0, 0, 0, 0}};
   SDL_PushGPUVertexUniformData(cmd, 0, &vs, sizeof(vs));
+  const PictureUniforms fs = picture_uniforms(picture_);
+  SDL_PushGPUFragmentUniformData(cmd, 0, &fs, sizeof(fs));
   SDL_DrawGPUPrimitives(pass, 3, 1, 0, 0);
   SDL_EndGPURenderPass(pass);
 

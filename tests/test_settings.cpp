@@ -39,6 +39,9 @@ TEST_CASE("settings: a missing file keeps the defaults") {
   std::string error;
   CHECK(app::load_settings((temp_dir("missing") / "settings.toml").string(), &s, &error));
   CHECK(s == app::Settings{});
+  CHECK(s.brightness == 100);
+  CHECK(s.contrast == 100);
+  CHECK(s.vibrance == 100);
 }
 
 TEST_CASE("settings: save and load round trip") {
@@ -53,6 +56,9 @@ TEST_CASE("settings: save and load round trip") {
   s.even_pacing = true;
   s.slow_pc_mode = true;
   s.graphics_api = app::GraphicsApi::Direct3D12;
+  s.brightness = 85;
+  s.contrast = 115;
+  s.vibrance = 75;
   s.volume = 42;
   s.free_play = true;
   s.card = "Mario's \"best\" card";
@@ -136,6 +142,48 @@ TEST_CASE("settings: partial files, clamping and errors") {
   REQUIRE(app::load_settings(path.string(), &s, &error));
   CHECK(s.window_width == 320);
   CHECK(s.window_height == 16384);
+}
+
+TEST_CASE("settings: picture defaults, clamping and invalid values") {
+  const fs::path path = temp_dir("picture") / "settings.toml";
+  app::Settings defaults;
+  CHECK(defaults.brightness == 100);
+  CHECK(defaults.contrast == 100);
+  CHECK(defaults.vibrance == 100);
+
+  // Out-of-range integer values clamp cleanly without warnings.
+  app::Settings s;
+  std::string error;
+  write(path, "[video]\nbrightness = 10\ncontrast = 0\nvibrance = -5\n");
+  REQUIRE_MESSAGE(app::load_settings(path.string(), &s, &error), error);
+  CHECK(error.empty());
+  CHECK(s.brightness == 50);
+  CHECK(s.contrast == 50);
+  CHECK(s.vibrance == 0);
+
+  write(path, "[video]\nbrightness = 500\ncontrast = 300\nvibrance = 999\n");
+  REQUIRE_MESSAGE(app::load_settings(path.string(), &s, &error), error);
+  CHECK(error.empty());
+  CHECK(s.brightness == 150);
+  CHECK(s.contrast == 150);
+  CHECK(s.vibrance == 200);
+
+  // Invalid non-integer values preserve existing values and report an error.
+  s = app::Settings{};
+  write(path, "[video]\nbrightness = \"bright\"\ncontrast = \"high\"\nvibrance = \"vivid\"\nvsync = false\n");
+  REQUIRE(app::load_settings(path.string(), &s, &error));
+  CHECK(error.find("brightness") != std::string::npos);
+  CHECK(error.find("contrast") != std::string::npos);
+  CHECK(error.find("vibrance") != std::string::npos);
+  CHECK(s.brightness == 100);
+  CHECK(s.contrast == 100);
+  CHECK(s.vibrance == 100);
+  CHECK_FALSE(s.vsync);
+
+  write(path, "[video]\nbrightness = 1.5\n");
+  REQUIRE(app::load_settings(path.string(), &s, &error));
+  CHECK(error.find("brightness") != std::string::npos);
+  CHECK(s.brightness == 100);
 }
 
 TEST_CASE("settings: widescreen sides") {
