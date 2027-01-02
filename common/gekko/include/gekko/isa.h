@@ -65,6 +65,8 @@ Op decode(u32 raw);
 
 // Disassembles one instruction. `pc` is used to resolve relative branch targets.
 // Common simplified mnemonics (li, mr, blr, beq, ...) are used where applicable.
+// `disasm_to` appends the result directly to `out` without intermediate allocations.
+void disasm_to(u32 raw, u32 pc, std::string& out);
 std::string disasm(u32 raw, u32 pc);
 
 // Builds an instruction word: primary/extended opcode bits for `op` plus the

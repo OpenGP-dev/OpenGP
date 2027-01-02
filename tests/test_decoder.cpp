@@ -108,6 +108,65 @@ TEST_CASE("disassembly") {
   CHECK(disasm(0xE0230000, pc) == "psq_l f1, 0x0(r3), 0, 0");
   CHECK(disasm(0x7C70E2A6, pc) == "mfspr r3, GQR0");
   CHECK(disasm(0x00000000, pc) == ".long 0x00000000");
+
+  // Simplified mnemonics and edge cases.
+  CHECK(disasm(encode(Op::addi, {3, 0, -32768}), pc) == "li r3, -0x8000");
+  CHECK(disasm(encode(Op::addis, {3, 0, 0}), pc) == "lis r3, 0x0");
+  CHECK(disasm(encode(Op::nor, {4, 5, 5, 0}), pc) == "not r4, r5");
+  CHECK(disasm(encode(Op::nor, {4, 5, 5, 1}), pc) == "not. r4, r5");
+  CHECK(disasm(encode(Op::mfspr, {3, 1}), pc) == "mfxer r3");
+  CHECK(disasm(encode(Op::mtspr, {1, 3}), pc) == "mtxer r3");
+  CHECK(disasm(encode(Op::mfspr, {3, 999}), pc) == "mfspr r3, 999");
+  CHECK(disasm(encode(Op::cmpli, {2, 4, 0xFFFF}), pc) == "cmplwi cr2, r4, 0xffff");
+  CHECK(disasm(encode(Op::cmp, {7, 3, 4}), pc) == "cmpw cr7, r3, r4");
+  CHECK(disasm(encode(Op::cmpl, {0, 3, 4}), pc) == "cmplw r3, r4");
+  CHECK(disasm(encode(Op::rlwinm, {3, 4, 0, 0, 31, 1}), pc) == "slwi. r3, r4, 0");
+  CHECK(disasm(encode(Op::rlwinm, {3, 4, 27, 5, 31, 0}), pc) == "srwi r3, r4, 5");
+  CHECK(disasm(encode(Op::rlwinm, {3, 4, 27, 5, 31, 1}), pc) == "srwi. r3, r4, 5");
+  CHECK(disasm(encode(Op::rlwinm, {3, 4, 0, 24, 31, 0}), pc) == "clrlwi r3, r4, 24");
+  CHECK(disasm(encode(Op::rlwinm, {3, 4, 0, 24, 31, 1}), pc) == "clrlwi. r3, r4, 24");
+  CHECK(disasm(encode(Op::bc, {12, 6, 12, 0, 0}), pc) == "beq cr1, 0x8000310C");
+  CHECK(disasm(encode(Op::bc, {4, 14, -16, 0, 0}), pc) == "bne cr3, 0x800030F0");
+  CHECK(disasm(encode(Op::bc, {20, 0, 0x1000, 1, 1}), pc) == "bla 0x00001000");
+  CHECK(disasm(encode(Op::b, {0x1000, 1, 1}), pc) == "bal 0x00001000");
+  CHECK(disasm(encode(Op::bclr, {12, 6, 0}), pc) == "beqlr cr1");
+  CHECK(disasm(encode(Op::bclr, {4, 2, 0}), pc) == "bnelr");
+  CHECK(disasm(encode(Op::bc, {18, 0, 4, 0, 0}), pc) == "bdz 0x80003104");
+  CHECK(disasm(encode(Op::bclr, {18, 0, 0}), pc) == "bdzlr");
+  CHECK(disasm(encode(Op::bclr, {16, 0, 0}), pc) == "bdnzlr");
+  CHECK(disasm(encode(Op::bc, {0, 0, 4, 0, 0}), pc) == "bc 0, 0, 0x80003104");
+  CHECK(disasm(encode(Op::isync, {}), pc) == "isync");
+}
+
+TEST_CASE("disasm_to appends identically to disasm across every opcode") {
+  std::mt19937 rng(4242);
+  const u32 pc = 0x80123450;
+  std::string buf;
+
+  // Verify append semantics on non-empty buffer.
+  buf = "prefix: ";
+  disasm_to(0x38630010, pc, buf);
+  CHECK(buf == "prefix: addi r3, r3, 0x10");
+
+  // Verify invalid opcodes.
+  for (u32 raw : {0x00000000u, 0xFFFFFFFFu, 0xFC000000u}) {
+    buf.clear();
+    disasm_to(raw, pc, buf);
+    CHECK(buf == disasm(raw, pc));
+  }
+
+  // Verify every opcode with randomized operands.
+  for (const OpInfo& info : all_ops()) {
+    const auto flds = sig_fields(info.sig);
+    for (int iter = 0; iter < 32; ++iter) {
+      std::vector<s64> values;
+      for (const FieldDesc& f : flds) values.push_back(random_field_value(f, rng));
+      const u32 raw = encode(info.op, values);
+      buf = ">>";
+      disasm_to(raw, pc, buf);
+      CHECK(buf == ">>" + disasm(raw, pc));
+    }
+  }
 }
 
 TEST_CASE("gpr_writes") {
