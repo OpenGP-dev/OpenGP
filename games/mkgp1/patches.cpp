@@ -3,6 +3,7 @@
 // Mario Kart Arcade GP (GGPE01): replacements for recompiled functions.
 
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <vector>
 
@@ -94,6 +95,35 @@ PPC_FUNC(StrPcb_StateTick) {
 PPC_FUNC(DVDConvertPathToEntrynum) {
   static constexpr sdk_hle::DvdFs kFs{-0x4D38, -0x4D44, -0x4D40, -0x4D34, addr::g_tolowerTable};
   sdk_hle::convert_path_to_entrynum(ctx, base, kFs, __imp__DVDConvertPathToEntrynum);
+}
+
+// Compressed .tpl texture decompression, natively (sdk_hle.h; GP 1's equivalent
+// of GP 2's ZlibInflate_BufferToBuffer). Preserves the three DebugPrintf lines
+// at entry when --game-log or the game's debug flag is active.
+PPC_FUNC(fn_802087E8) {
+  const gekko::u32 src = ctx.gpr[3], src_size = ctx.gpr[5];
+  if (sdk_hle::zlib_inflate_buffer_to_buffer(ctx, base, __imp__fn_802087E8)) {
+    static const bool check = []() {
+      const char* v = std::getenv("OPENGP_CHECK_HLE");
+      return v != nullptr && v[0] != '\0' && std::strcmp(v, "0") != 0;
+    }();
+    if (!check) {
+      const gekko::u32 uncomp = static_cast<gekko::u32>(base[src]) | (static_cast<gekko::u32>(base[src + 1]) << 8) |
+                                (static_cast<gekko::u32>(base[src + 2]) << 16) |
+                                (static_cast<gekko::u32>(base[src + 3]) << 24);
+      ppc::Context log_ctx = ctx;
+      auto log_u32 = [&](gekko::u32 fmt, gekko::u32 val) {
+        log_ctx.cr &= ~(1u << (31 - 6));  // crxor 6, 6, 6 (no FP varargs)
+        log_ctx.gpr[3] = fmt;
+        log_ctx.gpr[4] = val;
+        DebugPrintf(log_ctx, base);
+      };
+      constexpr gekko::u32 kFmtBase = 0x80360C58u;
+      log_u32(kFmtBase, src);
+      log_u32(kFmtBase + 12, src_size);
+      log_u32(kFmtBase + 28, uncomp);
+    }
+  }
 }
 
 // The culling frustum builder (the same code as GP 2's, called from the same

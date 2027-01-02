@@ -117,6 +117,13 @@ PPC_FUNC(DVDConvertPathToEntrynum) {
   sdk_hle::convert_path_to_entrynum(ctx, base, kFs, __imp__DVDConvertPathToEntrynum);
 }
 
+// Compressed .tpl texture decompression, natively (sdk_hle.h): virtually all
+// .tpl assets on disc are zlib-compressed and otherwise spend loading-screen
+// time in recompiled PPC inflate() through 24 KiB staging buffers.
+PPC_FUNC(ZlibInflate_BufferToBuffer) {
+  sdk_hle::zlib_inflate_buffer_to_buffer(ctx, base, __imp__ZlibInflate_BufferToBuffer);
+}
+
 // Keeping linked cabinets in step (link_pace.h). PCBComm_Process(1, 1) is
 // each frame's link exchange; VSMode_FrameUpdate's queue check reads each
 // cabinet's frame entry with RingBuffer_GetKartSlot (returning to 8009DD08)
