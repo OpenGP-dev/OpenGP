@@ -11,6 +11,7 @@
 #include <memory>
 #include <mutex>
 #include <thread>
+#include <vector>
 
 #include "gx/gpu.h"
 #include "hw/hardware.h"
@@ -142,4 +143,27 @@ TEST_CASE("commands wait in the FIFO while reading is off, and run in order afte
   CHECK(m.cp32(0x30) == 0);
   CHECK(m.raised(hw::INT_PE_TOKEN));
   CHECK(m.read(kPeToken) == 3);
+}
+
+TEST_CASE("a frame is left out in its place among the commands") {
+  struct Output : gx::FrameOutput {
+    std::vector<u64> frames;
+    void submit(std::unique_ptr<gx::Frame> frame) override { frames.push_back(frame->number); }
+  } output;
+  Machine m;
+  m.gpu->set_output(&output);
+  const auto end_frame = [&] { m.bp(0x52, 1u << 14); };  // a copy to the XFB
+  {
+    // The worker stops at the token until all of this is queued.
+    std::lock_guard lock(m.hw->mutex());
+    m.token(1);
+    end_frame();
+    m.gpu->set_skipping(true);
+    end_frame();
+    m.gpu->set_skipping(false);
+    end_frame();
+  }
+  m.read(kCpStatus);  // all done
+  CHECK(m.gpu->frames() == 3);
+  CHECK(output.frames == std::vector<u64>{0, 2});
 }

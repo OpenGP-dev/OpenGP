@@ -233,9 +233,15 @@ Linked cabinets each run the race themselves and exchange only their controls (t
 is a lockstep relayed by the host cabinet), so every cabinet must compute the same guest results
 to the bit, whatever its OS, CPU or compiler. What keeps them the same: the generated code is
 built with `-ffp-contract=off` (no fused multiply-adds the guest didn't ask for), NaNs are chosen
-explicitly as above, guest FMAs use a correctly rounded `fma`, and the host's floating-point
-environment stays at its defaults. A change that breaks this breaks linked races between
-platforms.
+explicitly as above, guest FMAs are correctly rounded, and the host's floating-point environment
+stays at its defaults. A change that breaks this breaks linked races between platforms.
+
+Guest FMAs go through `fp::fused_madd`. It calls `std::fma`, except on an x86-64 CPU without
+FMA3, where the C library's `fma` is a slow software routine (12-27 ns). There
+`fp::soft_fused_madd` does a plain multiply and add when the product is exact in double
+precision, which gives the same result: always for finite single-precision operands, since
+their 24-bit significands times a 25-bit `frC` fit in 53 bits. Other products still take `std::fma`.
+`tests/test_fma.cpp` compares both paths with `std::fma` bit for bit.
 
 ### Interpreter
 
@@ -359,8 +365,10 @@ Rendering is split in two, with plain data (`gx::Frame`, `runtime/gx/frame.h`) i
 - **Renderer** (`video::Renderer`, on the main thread, which owns the window). It runs the
   frames through SDL3's GPU API: Vulkan, or Metal on macOS, or Direct3D 12 on Windows PCs where
   Vulkan can't be used (the renderer tries them in that order, after the player's Graphics API setting if it names one;
-  `OPENGP_GPU_DRIVER` picks one). The
-  EFB is a colour and depth render target (640x528 times the internal resolution scale).
+  `OPENGP_GPU_DRIVER` picks one). If none gives a GPU, it tries Vulkan twice more: with GPUs whose
+  driver doesn't claim to conform to Vulkan (Mesa's, on AMD's first GCN cards), which SDL skips
+  unless a hint that `cmake/patch_sdl3.cmake` adds to our copy of it is on, then with software
+  Vulkan. The EFB is a colour and depth render target (640x528 times the internal resolution scale).
   `shaders/tev.frag` is the TEV ubershader, ported from Dolphin's, with its integer arithmetic.
   The shaders are GLSL, compiled to SPIR-V at build time and converted with SPIRV-Cross: for
   Metal, to the Metal Shading Language; for Direct3D 12, to HLSL, which Windows' own shader
@@ -376,6 +384,14 @@ host's clock), as a cabinet's display would start showing its XFB. The renderer 
 window's image first and waits only to submit (`Renderer::redraw(at_ns)`). The game's frames
 take more or less time, but its retraces are evenly spaced, so a display with a variable refresh
 rate shows the frames evenly; it costs half a frame of latency on average.
+
+**Slow PC mode** (`[video] slow_pc_mode`, `games/common/catch_up.h`) hooks the end of the games'
+frames. A frame that ends after its retrace doesn't wait for another, and when the game is more
+than half a frame behind, the next frame's video is left out: the game runs it in full, but the
+front end skips its draws and EFB copies (`Frontend::set_skipping`). Clears are kept for the next
+frame, and the frame still counts, so input scripts and frame numbers stay the same. Never two in
+a row, nor in a scene's first frames, where the games may draw a texture they use for the whole
+scene.
 
 **Widescreen** (`Frontend::set_widescreen`) widens the EFB by the same number of pixels on each
 side (107 for 16:9), with the game's 640 pixels in the middle:

@@ -6,6 +6,10 @@ add_executable(test_semantics test_semantics.cpp)
 target_link_libraries(test_semantics PRIVATE ppc_runtime doctest opengp_warnings)
 add_test(NAME semantics COMMAND test_semantics)
 
+add_executable(test_fma test_fma.cpp)
+target_link_libraries(test_fma PRIVATE ppc_runtime doctest opengp_warnings)
+add_test(NAME fma COMMAND test_fma)
+
 # Differential test: fixturegen writes a DOL of test functions, gekkorecomp
 # recompiles it, and test_diff compares the recompiled code with the interpreter.
 add_executable(fixturegen fixturegen.cpp)
@@ -87,6 +91,11 @@ add_executable(test_menu_back test_menu_back.cpp ../games/common/menu_back.cpp)
 target_include_directories(test_menu_back PRIVATE ../games/common)
 target_link_libraries(test_menu_back PRIVATE ppc_runtime doctest opengp_warnings)
 add_test(NAME menu_back COMMAND test_menu_back)
+
+add_executable(test_catch_up test_catch_up.cpp)
+target_include_directories(test_catch_up PRIVATE ../games/common)
+target_link_libraries(test_catch_up PRIVATE ppc_runtime doctest opengp_warnings)
+add_test(NAME catch_up COMMAND test_catch_up)
 
 add_executable(test_ghosts test_ghosts.cpp ../games/common/ghosts.cpp)
 target_include_directories(test_ghosts PRIVATE ../games/common)

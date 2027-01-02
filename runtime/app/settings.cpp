@@ -160,6 +160,7 @@ bool load_settings(const std::string& path, Settings* settings, std::string* err
       std::clamp(video["internal_resolution"].value_or(static_cast<int>(s.internal_resolution)), 0, 8));
   s.vsync = video["vsync"].value_or(s.vsync);
   s.even_pacing = video["even_pacing"].value_or(s.even_pacing);
+  s.slow_pc_mode = video["slow_pc_mode"].value_or(s.slow_pc_mode);
   if (const auto api = video["graphics_api"].value<std::string>(); api && !parse_graphics_api(*api, &s.graphics_api))
     warn("unknown graphics_api \"" + *api + "\" (kept " + graphics_api_name(s.graphics_api) + ")");
   s.volume = std::clamp(root["audio"]["volume"].value_or(s.volume), 0, 100);
@@ -213,6 +214,11 @@ bool save_settings(const std::string& path, const Settings& s, std::string* erro
          "# spaced frames (smoother with FreeSync or G-Sync), about half a frame later.\n"
          "even_pacing = "
       << (s.even_pacing ? "true" : "false")
+      << "\n"
+         "# Experimental: when the PC is too slow for the game, draw fewer frames instead of\n"
+         "# slowing the game down. Not while linked to other cabinets.\n"
+         "slow_pc_mode = "
+      << (s.slow_pc_mode ? "true" : "false")
       << "\n"
          "# The graphics API to try first: \"auto\", \"vulkan\" or \"direct3d12\" (Windows), or \"metal\"\n"
          "# (macOS). If it can't be used, the others are tried. Read when the game starts.\n"

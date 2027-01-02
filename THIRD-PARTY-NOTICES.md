@@ -81,6 +81,9 @@ SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 ## SDL 3
 
+OpenGP builds SDL from its release with one change, marked in the source: `cmake/patch_sdl3.cmake`
+adds a hint for using GPUs whose Vulkan driver isn't conformant.
+
 ```
 Copyright (C) 1997-2026 Sam Lantinga <slouken@libsdl.org>
 

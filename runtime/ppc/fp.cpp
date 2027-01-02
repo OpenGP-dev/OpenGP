@@ -1,12 +1,19 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //
-// Estimate tables and quantization scales. Ported from the Dolphin emulator
+// Estimate tables and quantization scales, ported from the Dolphin emulator
 // (Source/Core/Common/FloatUtils.cpp and Interpreter_LoadStorePaired.cpp),
-// Copyright Dolphin Emulator Project, GPL-2.0-or-later.
+// Copyright Dolphin Emulator Project, GPL-2.0-or-later. And whether the CPU
+// has FMA3, for fp::fused_madd.
 
 #include "ppc/fp.h"
 
 #include <array>
+
+#if !PPC_HARDWARE_FMA && defined(_MSC_VER) && !defined(__clang__)
+#include <intrin.h>
+#elif !PPC_HARDWARE_FMA
+#include <cpuid.h>
+#endif
 
 namespace ppc::fp {
 
@@ -122,5 +129,43 @@ const float quantize_table[64] = {
 };
 #undef P
 #undef N
+
+#if !PPC_HARDWARE_FMA
+namespace {
+
+// The test the Universal CRT's fma makes before it uses the instruction: the
+// CPU has FMA3, AVX and XSAVE enabled by the OS (CPUID 1, ECX bits 12, 28
+// and 27), and the OS saves the SSE and AVX registers (XCR0 bits 1 and 2).
+bool cpu_fma3() {
+  unsigned regs[4] = {};
+#if defined(_MSC_VER) && !defined(__clang__)
+  int r[4];
+  __cpuid(r, 1);
+  for (int i = 0; i < 4; ++i) regs[i] = static_cast<unsigned>(r[i]);
+#else
+  if (!__get_cpuid(1, &regs[0], &regs[1], &regs[2], &regs[3])) return false;
+#endif
+  constexpr unsigned needed = (1u << 12) | (1u << 27) | (1u << 28);
+  if ((regs[2] & needed) != needed) return false;
+#if defined(_MSC_VER) && !defined(__clang__)
+  const unsigned long long xcr0 = _xgetbv(0);
+#else
+  unsigned lo, hi;
+  __asm__ volatile("xgetbv" : "=a"(lo), "=d"(hi) : "c"(0));
+  const unsigned long long xcr0 = (static_cast<unsigned long long>(hi) << 32) | lo;
+#endif
+  return (xcr0 & 6) == 6;
+}
+
+}  // namespace
+
+bool g_cpu_fma3 = cpu_fma3();
+#endif
+
+double soft_fused_madd(double a, double c, double b) {
+  if (exact_product(a, c)) [[likely]]
+    return a * c + b;
+  return std::fma(a, c, b);
+}
 
 }  // namespace ppc::fp

@@ -233,6 +233,8 @@ void Gpu::on_gather_burst(const u8* bytes) {
   enqueue(op, true);
 }
 
+void Gpu::set_skipping(bool on) { enqueue({Op::Kind::Skip, 0, on, {}}, true); }
+
 void Gpu::flush() {
   std::unique_lock lock(queue_mutex_);
   if (queue_.empty() && !busy_) return;
@@ -257,8 +259,11 @@ void Gpu::worker_loop() {
     idle_cv_.notify_all();  // there is room again
     lock.unlock();
     for (const Op& op : ops) {
-      if (op.kind == Op::Kind::Burst) process_burst(op.bytes);
-      else cp_reg_write(op.offset, op.value);
+      switch (op.kind) {
+        case Op::Kind::Burst: process_burst(op.bytes); break;
+        case Op::Kind::CpWrite: cp_reg_write(op.offset, op.value); break;
+        case Op::Kind::Skip: frontend_.set_skipping(op.value); break;
+      }
     }
     lock.lock();
   }

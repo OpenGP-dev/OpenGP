@@ -52,6 +52,7 @@
 
 #include "app/menu.h"
 #include "app/profiler.h"
+#include "app/version.h"
 #include "audio/host.h"
 #include "camera/webcam.h"
 #include "input/host.h"
@@ -290,6 +291,7 @@ Settings settings_to_save(const Settings& file, const Settings& start, const Set
   OPENGP_KEEP_CHANGE(internal_resolution);
   OPENGP_KEEP_CHANGE(vsync);
   OPENGP_KEEP_CHANGE(even_pacing);
+  OPENGP_KEEP_CHANGE(slow_pc_mode);
   OPENGP_KEEP_CHANGE(graphics_api);
   OPENGP_KEEP_CHANGE(volume);
   OPENGP_KEEP_CHANGE(free_play);
@@ -685,6 +687,16 @@ int run(const Game& game, int argc, char** argv) {
     game.set_menu_back([] { return brake_goes_back.load() && !machine.network().linked() && machine.controls().brake >= 0.5f; },
                        [] { return machine.controls().gas >= 0.5f; });
   }
+  static std::atomic<bool> slow_pc_mode{settings.slow_pc_mode};
+  if (game.set_catch_up) {
+    CatchUp catch_up;
+    // Linked cabinets keep each other in step.
+    catch_up.on = [] { return slow_pc_mode.load(std::memory_order_relaxed) && !machine.network().linked(); };
+    catch_up.now = [] { return machine.hardware().timebase(); };
+    catch_up.next_retrace = [vi = machine.hardware().device<hw::ViDevice>()](u64 time) { return vi->next_retrace(time); };
+    catch_up.skip_video = [](bool on) { machine.gpu().set_skipping(on); };
+    game.set_catch_up(catch_up);
+  }
   // The Internet Ranking (online/client.h), for a game whose Ranking Passwords
   // OpenGP hears, while a server is set. It talks to the server only once the
   // player has signed in.
@@ -728,7 +740,7 @@ int run(const Game& game, int argc, char** argv) {
 #endif
     if (g_audio_dump) g_audio_dump->write(samples, frames, rate);
   });
-  std::printf("OpenGP %s: %s (%s)\n", OPENGP_VERSION, game.title, machine.disc().game_id().c_str());
+  std::printf("%s: %s (%s)\n", version_name(OPENGP_VERSION).c_str(), game.title, machine.disc().game_id().c_str());
   std::printf("  image:  %s\n", o.image.c_str());
   std::printf("  memory: %u MiB, entry %08X, FST %08X, arena %08X-%08X\n", machine.mem1_size() >> 20,
               boot.entry_point, boot.fst_address, boot.arena_lo, boot.arena_hi);
@@ -829,7 +841,7 @@ int run(const Game& game, int argc, char** argv) {
     });
     SDL_Window* window = nullptr;
     if (!o.headless) {
-      const std::string title = std::string("OpenGP - ") + game.title;
+      const std::string title = window_title(OPENGP_VERSION, game.title);
       window = SDL_CreateWindow(title.c_str(), settings.window_width, settings.window_height,
                                 SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY | SDL_WINDOW_HIDDEN |
                                     (settings.fullscreen ? SDL_WINDOW_FULLSCREEN : 0));
@@ -941,6 +953,7 @@ int run(const Game& game, int argc, char** argv) {
       if (game.set_free_play && settings.free_play != applied.free_play) game.set_free_play(machine.base(), settings.free_play);
       if (settings.card != applied.card) machine.cards().hold(settings.card);
       brake_goes_back = settings.brake_goes_back;
+      slow_pc_mode = settings.slow_pc_mode;
       ghost_choice = settings.ghost;
       if (online_client) online_client->set_sending(settings.send_times);
       machine.gpu().frontend().set_widescreen(widescreen_side(settings.aspect, pw, ph));
@@ -973,6 +986,7 @@ int run(const Game& game, int argc, char** argv) {
     };
 
     const fs::path shot_dir = user_dir / "screenshots";
+    bool beta_notice = is_beta(OPENGP_VERSION);
     bool shot_requested = false;
     bool cursor_hidden = false;
     auto last_present = std::chrono::steady_clock::now();
@@ -1026,7 +1040,12 @@ int run(const Game& game, int argc, char** argv) {
       if (use_menu) {
         for (const os::PlayerNotice& notice : os::take_player_notices())
           menu.notify(notice.text, notice.problem ? NoticeKind::Problem : NoticeKind::Info);
-        // Once the game has started (about 10 s: its device checks).
+        // Once the game has started (about 10 s: its device checks), each time.
+        if (beta_notice && machine.gpu().frames() >= 600 && !menu.is_open()) {
+          beta_notice = false;
+          menu.notify("You're playing " + version_name(OPENGP_VERSION) + ", a test build: some things may not work.");
+        }
+        // The same, the first time only.
         if (settings.first_run_hint && machine.gpu().frames() >= 600 && !menu.is_open()) {
           settings.first_run_hint = applied.first_run_hint = false;
           menu.notify(first_run_hint(use_input ? &host_input : nullptr, settings.free_play));

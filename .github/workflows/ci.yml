@@ -1,11 +1,11 @@
 name: CI
 
-# Builds and tests every push to main and every pull request, except those that
-# only change documentation, which nothing here builds or tests. The check that
-# no game data is committed runs on all of them (game-data.yml).
+# Builds and tests every push to main and beta and every pull request, except
+# those that only change documentation, which nothing here builds or tests. The
+# check that no game data is committed runs on all of them (game-data.yml).
 on:
   push:
-    branches: [main]
+    branches: [main, beta]
     paths-ignore: &documentation
       - '**.md'
       - LICENSE
