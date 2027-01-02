@@ -21,6 +21,7 @@
 
 namespace hw {
 
+class AiDevice;
 class DspDevice;
 
 // A DSP program as seen from the CPU: it receives mail and may send mail back.
@@ -130,6 +131,7 @@ class DspDevice : public Device {
   u32 ar_mmaddr_ = 0, ar_araddr_ = 0, ar_cnt_ = 0;
 
   // Audio DMA (to the AI)
+  AiDevice* ai_ = nullptr;
   u32 audio_source_ = 0;
   u16 audio_control_ = 0;  // bit 15 enable, bits 0-14 length in 32-byte blocks
   u32 audio_blocks_left_ = 0;  // in the playing buffer, at audio_block_start_
