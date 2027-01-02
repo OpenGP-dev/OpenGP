@@ -84,13 +84,19 @@ class PiDevice : public Device {
 
   void write32(u32 offset, u32 v) {
     switch (offset) {
-      case 0x00:  // writing 1s acknowledges latched causes
-        hw_.pi_cause_ &= ~v;
-        hw_.update_pending();
+      case 0x00: {  // writing 1s acknowledges latched causes
+        const u32 next = hw_.pi_cause_ & ~v;
+        if (next != hw_.pi_cause_) {
+          hw_.pi_cause_ = next;
+          hw_.update_pending();
+        }
         break;
+      }
       case 0x04:
-        hw_.pi_mask_ = v;
-        hw_.update_pending();
+        if (v != hw_.pi_mask_) {
+          hw_.pi_mask_ = v;
+          hw_.update_pending();
+        }
         break;
       case 0x0C: hw_.fifo_base_ = v & kPhysicalMask & 0xFFFFFFE0; break;
       case 0x10: hw_.fifo_end_ = v & kPhysicalMask & 0xFFFFFFE0; break;
@@ -148,7 +154,18 @@ void RegisterFile::write(u32 offset, u32 value, u32 size) {
 
 // ---- Hardware --------------------------------------------------------------------------------
 
+char Hardware::device_cache_miss_ = 0;
+
+std::size_t Hardware::next_device_type_slot() {
+  static std::atomic<std::size_t> next{0};
+  return next.fetch_add(1, std::memory_order_relaxed);
+}
+
 Hardware::Hardware(u8* base, u32 mem1_size) : base_(base), mem1_size_(mem1_size) {
+  for (auto& slot : device_cache_) slot.store(&device_cache_miss_, std::memory_order_relaxed);
+  timer_slots_.reserve(32);
+  free_timer_slots_.reserve(32);
+  events_.reserve(32);
   tb_origin_ = host_ticks();
   map(0x3000, 0x100, std::make_unique<PiDevice>(*this));
 }
@@ -163,6 +180,43 @@ Hardware::~Hardware() {
 void Hardware::map(u32 block_base, u32 size, std::unique_ptr<Device> device) {
   mappings_.push_back({block_base, size, device.get()});
   devices_.push_back(std::move(device));
+  for (auto& slot : device_cache_) slot.store(&device_cache_miss_, std::memory_order_release);
+  rebuild_mmio_table();
+}
+
+void Hardware::rebuild_mmio_table() {
+  for (auto& slot : mmio_table_) slot = MmioSlot{};
+  for (const Mapping& m : mappings_) {
+    if (m.size == 0 || m.base >= kMmioTableBytes) continue;
+    const u64 m_end = std::min<u64>(u64{m.base} + m.size, kMmioTableBytes);
+    const u32 first_slot = m.base >> kMmioSlotShift;
+    const u32 last_slot = static_cast<u32>((m_end - 1) >> kMmioSlotShift);
+    for (u32 s = first_slot; s <= last_slot; ++s) {
+      if (mmio_table_[s].state == MmioSlot::Empty) {
+        mmio_table_[s].mapping = m;
+        mmio_table_[s].state = MmioSlot::Single;
+      } else {
+        // Two or more mappings intersect this 1 KiB slot: fall back to linear
+        // scan so first-match precedence in mappings_ is preserved.
+        mmio_table_[s].mapping = {0, 0, nullptr};
+        mmio_table_[s].state = MmioSlot::Fallback;
+      }
+    }
+  }
+}
+
+const Hardware::Mapping* Hardware::find_mapping(u32 off) const {
+  if (off < kMmioTableBytes) [[likely]] {
+    const MmioSlot& slot = mmio_table_[off >> kMmioSlotShift];
+    if (slot.state == MmioSlot::Single) [[likely]] {
+      return (off >= slot.mapping.base && (off - slot.mapping.base) < slot.mapping.size) ? &slot.mapping : nullptr;
+    }
+    if (slot.state == MmioSlot::Empty) return nullptr;
+  }
+  for (const Mapping& m : mappings_) {
+    if (off >= m.base && (off - m.base) < m.size) return &m;
+  }
+  return nullptr;
 }
 
 u8* Hardware::ram(u32 addr, u32 size) const {
@@ -193,27 +247,36 @@ Hardware::ClockMap Hardware::clock() const {
   }
 }
 
-u64 Hardware::ticks_at(u64 steady_ns) const {
-  const ClockMap c = clock();
+u64 Hardware::ticks_at(const ClockMap& c, u64 steady_ns) {
   if (c.rate == 1.0) return ns_to_ticks(steady_ns) - ns_to_ticks(c.anchor_ns) + c.anchor_ticks;
-  if (steady_ns >= c.anchor_ns)
+  if (steady_ns >= c.anchor_ns) [[likely]]
     return c.anchor_ticks + ns_to_ticks(static_cast<u64>(std::llround(static_cast<double>(steady_ns - c.anchor_ns) * c.rate)));
   return c.anchor_ticks - ns_to_ticks(static_cast<u64>(std::llround(static_cast<double>(c.anchor_ns - steady_ns) * c.rate)));
 }
 
+u64 Hardware::ticks_at(u64 steady_ns) const { return ticks_at(clock(), steady_ns); }
+
 u64 Hardware::ns_at_ticks(u64 ticks) const {
   const ClockMap c = clock();
-  u64 ns;
   if (c.rate == 1.0) {
-    ns = ppc::ticks_to_ns_up(ticks - c.anchor_ticks + ns_to_ticks(c.anchor_ns));
-  } else if (ticks >= c.anchor_ticks) {
-    ns = c.anchor_ns + static_cast<u64>(std::ceil(static_cast<double>(ppc::ticks_to_ns_up(ticks - c.anchor_ticks)) / c.rate));
-  } else {
-    ns = c.anchor_ns - static_cast<u64>(static_cast<double>(ppc::ticks_to_ns(c.anchor_ticks - ticks)) / c.rate);
+    return ppc::ticks_to_ns_up(ticks - c.anchor_ticks + ns_to_ticks(c.anchor_ns));
   }
+  if (ticks > c.anchor_ticks) {
+    // Strictly past anchor_ticks: rel_ticks >= 1, so the first nanosecond
+    // reaching `ticks` (and ns - 1) both lie at or after anchor_ns.
+    const u64 rel_ticks = ticks - c.anchor_ticks;
+    u64 rel_ns = static_cast<u64>(std::ceil(static_cast<double>(ppc::ticks_to_ns_up(rel_ticks)) / c.rate));
+    auto rel_ticks_at = [rate = c.rate](u64 d_ns) {
+      return ns_to_ticks(static_cast<u64>(std::llround(static_cast<double>(d_ns) * rate)));
+    };
+    while (rel_ticks_at(rel_ns) < rel_ticks) ++rel_ns;
+    while (rel_ns > 0 && rel_ticks_at(rel_ns - 1) >= rel_ticks) --rel_ns;
+    return c.anchor_ns + rel_ns;
+  }
+  u64 ns = c.anchor_ns - static_cast<u64>(static_cast<double>(ppc::ticks_to_ns(c.anchor_ticks - ticks)) / c.rate);
   // Rounding: the first nanosecond whose ticks reach `ticks`.
-  while (ticks_at(ns) < ticks) ++ns;
-  while (ns > 0 && ticks_at(ns - 1) >= ticks) --ns;
+  while (ticks_at(c, ns) < ticks) ++ns;
+  while (ns > 0 && ticks_at(c, ns - 1) >= ticks) --ns;
   return ns;
 }
 
@@ -267,7 +330,8 @@ void Hardware::set_paused(bool paused) {
 }
 
 void Hardware::wake_timer() {
-  timer_cv_.notify_all();
+  if (!timer_waiting_) return;
+  timer_cv_.notify_one();
 #ifdef _WIN32
   if (timer_wake_) SetEvent(timer_wake_);
 #endif
@@ -302,15 +366,19 @@ void Hardware::set_decrementer(u32 value) {
 
 void Hardware::set_interrupt(u32 cause, bool asserted) {
   std::lock_guard lock(mutex_);
-  if (asserted) pi_cause_ |= cause;
-  else pi_cause_ &= ~cause;
+  const u32 next = asserted ? (pi_cause_ | cause) : (pi_cause_ & ~cause);
+  if (next == pi_cause_) return;
+  pi_cause_ = next;
   update_pending();
 }
 
 void Hardware::update_pending() {
   const bool pending = paused() || dec_pending_ || (pi_cause_ & pi_mask_) != 0;
   ppc::g_interrupt_pending.store(pending, std::memory_order_release);
-  if (pending) idle_cv_.notify_all();
+  if (pending && idle_waiters_ > 0) {
+    if (idle_waiters_ == 1) idle_cv_.notify_one();
+    else idle_cv_.notify_all();
+  }
 }
 
 Exception Hardware::take_exception() {
@@ -328,28 +396,114 @@ Exception Hardware::take_exception() {
 
 void Hardware::wait_for_interrupt(u32 timeout_ms) {
   std::unique_lock lock(mutex_);
+  if (ppc::g_interrupt_pending.load(std::memory_order_acquire)) return;
+  ++idle_waiters_;
+  struct WaiterGuard {
+    u32& count;
+    ~WaiterGuard() { --count; }
+  } guard{idle_waiters_};
   idle_cv_.wait_for(lock, std::chrono::milliseconds(timeout_ms),
                     [] { return ppc::g_interrupt_pending.load(std::memory_order_acquire); });
 }
 
+void Hardware::sift_up(std::size_t idx) {
+  const HeapNode moved = events_[idx];
+  while (idx > 0) {
+    const std::size_t parent = (idx - 1) >> 1;
+    if (!event_earlier(moved, events_[parent])) break;
+    events_[idx] = events_[parent];
+    timer_slots_[events_[idx].slot].heap_pos = static_cast<u32>(idx);
+    idx = parent;
+  }
+  events_[idx] = moved;
+  timer_slots_[moved.slot].heap_pos = static_cast<u32>(idx);
+}
+
+void Hardware::sift_down(std::size_t idx) {
+  const std::size_t n = events_.size();
+  const HeapNode moved = events_[idx];
+  for (;;) {
+    const std::size_t left = (idx << 1) + 1;
+    if (left >= n) break;
+    const std::size_t right = left + 1;
+    const std::size_t best = (right < n && event_earlier(events_[right], events_[left])) ? right : left;
+    if (!event_earlier(events_[best], moved)) break;
+    events_[idx] = events_[best];
+    timer_slots_[events_[idx].slot].heap_pos = static_cast<u32>(idx);
+    idx = best;
+  }
+  events_[idx] = moved;
+  timer_slots_[moved.slot].heap_pos = static_cast<u32>(idx);
+}
+
+void Hardware::remove_event_at(std::size_t idx) {
+  if (idx + 1 == events_.size()) {
+    events_.pop_back();
+    return;
+  }
+  events_[idx] = events_.back();
+  timer_slots_[events_[idx].slot].heap_pos = static_cast<u32>(idx);
+  events_.pop_back();
+  if (idx > 0 && event_earlier(events_[idx], events_[(idx - 1) >> 1])) {
+    sift_up(idx);
+  } else {
+    sift_down(idx);
+  }
+}
+
 Hardware::EventId Hardware::schedule_at(u64 when, std::function<void()> fn) {
   std::lock_guard lock(mutex_);
-  const EventId id = next_event_id_++;
-  const auto it = events_.emplace(when, std::make_pair(id, std::move(fn)));
+  u32 slot;
+  if (!free_timer_slots_.empty()) {
+    slot = free_timer_slots_.back();
+    free_timer_slots_.pop_back();
+  } else {
+    slot = static_cast<u32>(timer_slots_.size());
+    timer_slots_.emplace_back();
+  }
+  const u64 seq = next_event_seq_++;
+  const EventId id = (seq << kTimerSlotBits) | (slot & kTimerSlotMask);
+  const bool was_empty = events_.empty();
+  const u64 prev_earliest = was_empty ? 0 : events_.front().when;
+
+  const u32 pos = static_cast<u32>(events_.size());
+  TimerSlot& ts = timer_slots_[slot];
+  ts.id = id;
+  ts.fn = std::move(fn);
+  ts.heap_pos = pos;
+  ts.active = true;
+
+  events_.push_back(HeapNode{when, id, slot});
+  sift_up(pos);
   // The timer thread sleeps until the earliest event: only a new earliest one
   // needs to wake it.
-  if (it == events_.begin()) wake_timer();
+  if (was_empty || when < prev_earliest) wake_timer();
   return id;
 }
 
 void Hardware::cancel(EventId id) {
+  if (id == 0) return;
   std::lock_guard lock(mutex_);
-  for (auto it = events_.begin(); it != events_.end(); ++it) {
-    if (it->second.first == id) {
-      events_.erase(it);
-      return;
+  const u32 hint = static_cast<u32>(id & kTimerSlotMask);
+  u32 slot = UINT32_MAX;
+  if (hint < timer_slots_.size() && timer_slots_[hint].active && timer_slots_[hint].id == id) {
+    slot = hint;
+  } else if (timer_slots_.size() > kTimerSlotMask) {
+    for (u32 i = hint + (1u << kTimerSlotBits); i < timer_slots_.size(); i += (1u << kTimerSlotBits)) {
+      if (timer_slots_[i].active && timer_slots_[i].id == id) {
+        slot = i;
+        break;
+      }
     }
   }
+  if (slot == UINT32_MAX) return;
+  TimerSlot& ts = timer_slots_[slot];
+  const u32 heap_pos = ts.heap_pos;
+  ts.active = false;
+  ts.id = 0;
+  ts.fn = nullptr;
+  free_timer_slots_.push_back(slot);
+  remove_event_at(heap_pos);
 }
 
 void Hardware::timer_loop() {
@@ -363,34 +517,48 @@ void Hardware::timer_loop() {
   HANDLE timer = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
   if (!timer) timer = CreateWaitableTimerExW(nullptr, nullptr, 0, TIMER_ALL_ACCESS);
 #endif
+  struct TimerWaitGuard {
+    bool& waiting;
+    explicit TimerWaitGuard(bool& w) : waiting(w) { waiting = true; }
+    ~TimerWaitGuard() { waiting = false; }
+  };
   std::unique_lock lock(mutex_);
   while (running_) {
     if (events_.empty() || paused()) {
+      TimerWaitGuard wait_guard(timer_waiting_);
       timer_cv_.wait(lock);
       continue;
     }
     const u64 now = timebase();
-    auto it = events_.begin();
-    if (it->first > now) {
-      const u64 ns = ppc::ticks_to_ns_up(it->first - now);  // never before the event
+    if (events_.front().when > now) {
+      const u64 ns = ppc::ticks_to_ns_up(events_.front().when - now);  // never before the event
 #ifdef _WIN32
       if (timer && timer_wake_) {
         LARGE_INTEGER due;
         due.QuadPart = -std::max<LONGLONG>(1, static_cast<LONGLONG>((ns + 99) / 100));  // relative, 100 ns units
         SetWaitableTimer(timer, &due, 0, nullptr, nullptr, FALSE);
+        timer_waiting_ = true;
         lock.unlock();
         HANDLE handles[2] = {timer, static_cast<HANDLE>(timer_wake_)};
         WaitForMultipleObjects(2, handles, FALSE, INFINITE);
         lock.lock();
+        timer_waiting_ = false;
         continue;
       }
 #endif
+      TimerWaitGuard wait_guard(timer_waiting_);
       timer_cv_.wait_for(lock, std::chrono::nanoseconds(ns));
       continue;
     }
-    auto fn = std::move(it->second.second);
-    events_.erase(it);
-    fn();  // runs with the mutex held; may schedule more events
+    const u32 slot = events_.front().slot;
+    TimerSlot& ts = timer_slots_[slot];
+    auto fn = std::move(ts.fn);
+    ts.active = false;
+    ts.id = 0;
+    ts.fn = nullptr;
+    free_timer_slots_.push_back(slot);
+    remove_event_at(0);
+    fn();  // runs with the mutex held; may schedule or cancel events
   }
 #ifdef _WIN32
   if (timer) CloseHandle(timer);
@@ -409,7 +577,11 @@ void Hardware::start() {
 #ifdef _WIN32
   timeBeginPeriod(1);  // 1 ms timer resolution for the event thread
 #endif
-  running_ = true;
+  {
+    std::lock_guard lock(mutex_);
+    running_ = true;
+    update_pending();
+  }
 #ifdef _WIN32
   if (!timer_wake_) timer_wake_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);  // auto-reset
 #endif
@@ -443,11 +615,10 @@ u32 Hardware::mmio_read(u32 addr, u32 size) {
   }
   // The mappings are made before the game runs, and stay.
   const u32 off = addr - kIoBase;
-  for (const Mapping& m : mappings_) {
-    if (off < m.base || off >= m.base + m.size) continue;
-    m.device->before_read();
+  if (const Mapping* m = find_mapping(off)) [[likely]] {
+    m->device->before_read();
     std::lock_guard lock(mutex_);
-    return m.device->read(off - m.base, size);
+    return m->device->read(off - m->base, size);
   }
   if (os::verbose()) std::fprintf(stderr, "[hw] unmapped read%u %08X\n", size * 8, addr);
   return 0;
@@ -460,11 +631,9 @@ void Hardware::mmio_write(u32 addr, u32 value, u32 size) {
   }
   std::lock_guard lock(mutex_);
   const u32 off = addr - kIoBase;
-  for (const Mapping& m : mappings_) {
-    if (off >= m.base && off < m.base + m.size) {
-      m.device->write(off - m.base, value, size);
-      return;
-    }
+  if (const Mapping* m = find_mapping(off)) [[likely]] {
+    m->device->write(off - m->base, value, size);
+    return;
   }
   if (os::verbose()) std::fprintf(stderr, "[hw] unmapped write%u %08X = %08X\n", size * 8, addr, value);
 }
@@ -472,15 +641,22 @@ void Hardware::mmio_write(u32 addr, u32 value, u32 size) {
 // The gather pipe is only ever written by the thread running guest code, and
 // its state is only touched from that thread, so it needs no lock.
 void Hardware::gather_write(const u8* bytes, u32 size) {
-  std::memcpy(gather_buffer_.data() + gather_count_, bytes, size);
-  gather_count_ += size;
-  if (gather_count_ < 32) return;
-  u8* dst = ram(fifo_wptr_, 32);
-  if (dst) std::memcpy(dst, gather_buffer_.data(), 32);
-  if (fifo_wptr_ == fifo_end_) fifo_wptr_ = fifo_base_;
-  else fifo_wptr_ += 32;
-  gather_count_ -= 32;
-  std::memmove(gather_buffer_.data(), gather_buffer_.data() + 32, gather_count_);
+  u32 count = gather_count_;
+  u8* const dst_buf = gather_buffer_.data() + count;
+  if (size == 4) [[likely]] std::memcpy(dst_buf, bytes, 4);
+  else if (size == 8) std::memcpy(dst_buf, bytes, 8);
+  else std::memcpy(dst_buf, bytes, size);
+  count += size;
+  if (count < 32) {
+    gather_count_ = count;
+    return;
+  }
+  u8* const dst = ram(fifo_wptr_, 32);
+  if (dst) [[likely]] std::memcpy(dst, gather_buffer_.data(), 32);
+  fifo_wptr_ = (fifo_wptr_ == fifo_end_) ? fifo_base_ : (fifo_wptr_ + 32);
+  count -= 32;
+  if (count != 0) [[unlikely]] std::memmove(gather_buffer_.data(), gather_buffer_.data() + 32, count);
+  gather_count_ = count;
   if (on_gather_burst) on_gather_burst(dst);
 }
 

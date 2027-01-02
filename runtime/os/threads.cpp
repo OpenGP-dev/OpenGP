@@ -3,9 +3,13 @@
 #include "os/threads.h"
 
 #include <chrono>
+#include <condition_variable>
+#include <cstddef>
 #include <cstdio>
+#include <cstring>
 #include <string>
 #include <thread>
+#include <type_traits>
 
 #include "os/crash.h"
 #include "os/thread_priority.h"
@@ -49,12 +53,66 @@ thread_local HostThread* t_self = nullptr;
 // Processor-wide state that is not per-thread: SPRs other than the GQRs
 // (which the SDK saves per context) and the exception save registers.
 void copy_global_state(const ppc::Context& from, ppc::Context& to) {
-  for (u32 i = 0; i < 1024; ++i) {
-    if ((i >= ppc::spr::GQR0 && i < ppc::spr::GQR0 + 8) || i == ppc::spr::SRR0 || i == ppc::spr::SRR1) continue;
-    to.spr[i] = from.spr[i];
-  }
-  for (u32 i = 0; i < 16; ++i) to.sr[i] = from.sr[i];
+  static_assert(ppc::spr::SRR0 == 26);
+  static_assert(ppc::spr::SRR1 == 27);
+  static_assert(ppc::spr::GQR0 == 912);
+  static_assert(ppc::spr::GQR0 + 7 == 919);
+  static_assert(std::extent_v<decltype(ppc::Context::spr)> == 1024);
+  static_assert(std::extent_v<decltype(ppc::Context::sr)> == 16);
+
+  std::memcpy(&to.spr[0], &from.spr[0], 26 * sizeof(u32));
+  std::memcpy(&to.spr[28], &from.spr[28], (912 - 28) * sizeof(u32));
+  std::memcpy(&to.spr[920], &from.spr[920], (1024 - 920) * sizeof(u32));
+  std::memcpy(to.sr, from.sr, sizeof(to.sr));
 }
+
+// Per-thread state saved and restored in place across an exception handler.
+// Every member of ppc::Context before `sr` is per-thread; `sr` and `spr`
+// (except GQR0..GQR7, SRR0, SRR1) are processor-wide and stay untouched so
+// handler or cross-thread global mutations persist without copying ~18 KB.
+struct SavedThreadState {
+  static constexpr std::size_t kPrefixBytes = offsetof(ppc::Context, sr);
+  static_assert(std::is_trivially_copyable_v<ppc::Context>);
+  static_assert(std::is_standard_layout_v<ppc::Context>);
+  static_assert(offsetof(ppc::Context, gpr) < kPrefixBytes);
+  static_assert(offsetof(ppc::Context, fpr) < kPrefixBytes);
+  static_assert(offsetof(ppc::Context, cr) < kPrefixBytes);
+  static_assert(offsetof(ppc::Context, lr) < kPrefixBytes);
+  static_assert(offsetof(ppc::Context, ctr) < kPrefixBytes);
+  static_assert(offsetof(ppc::Context, xer_so) < kPrefixBytes);
+  static_assert(offsetof(ppc::Context, xer_ov) < kPrefixBytes);
+  static_assert(offsetof(ppc::Context, xer_ca) < kPrefixBytes);
+  static_assert(offsetof(ppc::Context, xer_bc) < kPrefixBytes);
+  static_assert(offsetof(ppc::Context, fpscr) < kPrefixBytes);
+  static_assert(offsetof(ppc::Context, msr) < kPrefixBytes);
+  static_assert(offsetof(ppc::Context, pc) < kPrefixBytes);
+  static_assert(offsetof(ppc::Context, reserve_addr) < kPrefixBytes);
+  static_assert(offsetof(ppc::Context, reserve) < kPrefixBytes);
+  static_assert(offsetof(ppc::Context, exception_return) < kPrefixBytes);
+  static_assert(offsetof(ppc::Context, sr) + sizeof(ppc::Context::sr) == offsetof(ppc::Context, spr),
+                "ppc::Context layout changed: classify any field between sr and spr");
+  static_assert(offsetof(ppc::Context, spr) + sizeof(ppc::Context::spr) == sizeof(ppc::Context),
+                "ppc::Context layout changed: classify any field after spr");
+
+  alignas(ppc::Context) u8 prefix[kPrefixBytes];
+  u32 gqr[8];
+  u32 srr0;
+  u32 srr1;
+
+  void save(const ppc::Context& ctx) {
+    std::memcpy(prefix, &ctx, kPrefixBytes);
+    std::memcpy(gqr, &ctx.spr[ppc::spr::GQR0], sizeof(gqr));
+    srr0 = ctx.spr[ppc::spr::SRR0];
+    srr1 = ctx.spr[ppc::spr::SRR1];
+  }
+
+  void restore(ppc::Context& ctx) const {
+    std::memcpy(static_cast<void*>(&ctx), prefix, kPrefixBytes);
+    std::memcpy(&ctx.spr[ppc::spr::GQR0], gqr, sizeof(gqr));
+    ctx.spr[ppc::spr::SRR0] = srr0;
+    ctx.spr[ppc::spr::SRR1] = srr1;
+  }
+};
 
 }  // namespace
 
@@ -62,10 +120,13 @@ struct HostThread {
   int id = 0;
   ppc::Context* ctx = nullptr;             // registers while this thread runs guest code
   std::unique_ptr<ppc::Context> storage;  // owned context for spawned threads
+  std::condition_variable cv;              // wakes only this thread on hand-off or retirement
+  std::thread worker;                      // empty for the main thread (id == 0)
   u32 saved_ctx = 0;                       // context last passed to OSSaveContext
   bool in_interrupt = false;
   u32 interrupt_ctx = 0;
   bool exit_requested = false;
+  std::atomic<bool> finished{false};
 };
 
 ThreadManager* g_threads = nullptr;
@@ -73,6 +134,16 @@ ThreadManager* g_threads = nullptr;
 ThreadManager::ThreadManager(hw::Hardware& hw, u8* base) : hw_(hw), base_(base) { g_threads = this; }
 
 ThreadManager::~ThreadManager() {
+  {
+    std::lock_guard lock(mutex_);
+    for (auto& t : threads_) {
+      t->exit_requested = true;
+      t->cv.notify_one();
+    }
+  }
+  for (auto& t : threads_) {
+    if (t->worker.joinable() && t->worker.get_id() != std::this_thread::get_id()) t->worker.join();
+  }
   if (g_threads == this) g_threads = nullptr;
 }
 
@@ -81,15 +152,27 @@ void ThreadManager::write32(u32 addr, u32 value) { ppc::store_be<u32>(base_ + ad
 
 void ThreadManager::run(ppc::Context& ctx, u32 entry) {
   auto main = std::make_unique<HostThread>();
+  HostThread* main_raw = main.get();
   main->id = 0;
   main->ctx = &ctx;
-  t_self = main.get();
-  running_ = main.get();
+  t_self = main_raw;
+  {
+    std::lock_guard lock(mutex_);
+    running_ = main_raw;
+  }
   threads_.push_back(std::move(main));
+  thread_count_.store(static_cast<int>(threads_.size()), std::memory_order_relaxed);
 
-  ppc::g_hooks.service_interrupts = [](ppc::Context& c, u8*) { g_threads->service_interrupts(c); };
+  struct SelfGuard {
+    ~SelfGuard() { t_self = nullptr; }
+  } self_guard;
+
+  ppc::g_hooks.service_interrupts = [](ppc::Context& c, u8*) {
+    if (g_threads) g_threads->service_interrupts(c);
+  };
   ppc::g_hooks.msr_changed = [](ppc::Context& c, u8*, u32 old_msr) {
-    if (!(old_msr & MSR_EE) && (c.msr & MSR_EE) && ppc::g_interrupt_pending.load(std::memory_order_acquire))
+    if (g_threads && !(old_msr & MSR_EE) && (c.msr & MSR_EE) &&
+        ppc::g_interrupt_pending.load(std::memory_order_acquire))
       g_threads->service_interrupts(c);
   };
 
@@ -99,7 +182,7 @@ void ThreadManager::run(ppc::Context& ctx, u32 entry) {
     // The first guest thread exited; the others keep running on their own
     // host threads. Keep this one parked.
     std::unique_lock lock(mutex_);
-    cv_.wait(lock, [] { return false; });
+    main_raw->cv.wait(lock, [] { return false; });
   }
 }
 
@@ -160,7 +243,7 @@ void ThreadManager::load_context(ppc::Context& ctx, u32 target) {
     } else if (owner.thread != self) {
       std::lock_guard lock(mutex_);  // the context was re-created: retire its old host thread
       owner.thread->exit_requested = true;
-      cv_.notify_all();
+      owner.thread->cv.notify_one();
     }
   }
 
@@ -181,13 +264,19 @@ void ThreadManager::hand_off(HostThread* self, HostThread* next, bool self_exits
   std::unique_lock lock(mutex_);
   copy_global_state(*self->ctx, *next->ctx);
   running_ = next;
-  cv_.notify_all();
+  next->cv.notify_one();
   if (self_exits) return;
-  cv_.wait(lock, [&] { return running_ == self || self->exit_requested; });
+  self->cv.wait(lock, [&] { return running_ == self || self->exit_requested; });
   if (running_ != self) throw ThreadExit{};
 }
 
 HostThread* ThreadManager::spawn(ppc::Context& from, u32 context) {
+  for (auto& existing : threads_) {
+    if (existing->finished.load(std::memory_order_acquire) && existing->worker.joinable()) {
+      existing->worker.join();
+    }
+  }
+
   auto t = std::make_unique<HostThread>();
   t->id = static_cast<int>(threads_.size());
   t->storage = std::make_unique<ppc::Context>();
@@ -215,7 +304,8 @@ HostThread* ThreadManager::spawn(ppc::Context& from, u32 context) {
 
   HostThread* raw = t.get();
   threads_.push_back(std::move(t));
-  std::thread([this, raw, entry] { thread_main(raw, entry); }).detach();
+  thread_count_.store(static_cast<int>(threads_.size()), std::memory_order_relaxed);
+  raw->worker = std::thread([this, raw, entry] { thread_main(raw, entry); });
   return raw;
 }
 
@@ -225,8 +315,11 @@ void ThreadManager::thread_main(HostThread* t, u32 entry) {
   t_self = t;
   {
     std::unique_lock lock(mutex_);
-    cv_.wait(lock, [&] { return running_ == t || t->exit_requested; });
-    if (running_ != t) return;
+    t->cv.wait(lock, [&] { return running_ == t || t->exit_requested; });
+    if (running_ != t) {
+      t->finished.store(true, std::memory_order_release);
+      return;
+    }
   }
   try {
     ppc::Context& c = *t->ctx;
@@ -236,6 +329,7 @@ void ThreadManager::thread_main(HostThread* t, u32 entry) {
     ppc::fatal("guest thread %d returned past its exit routine", t->id);
   } catch (ThreadExit&) {
   }
+  t->finished.store(true, std::memory_order_release);
 }
 
 void ThreadManager::service_interrupts(ppc::Context& ctx) {
@@ -269,14 +363,16 @@ void ThreadManager::deliver(ppc::Context& ctx, hw::Exception e) {
   const u16 state = ppc::load_be<u16>(base_ + cur + CTX_STATE);
   ppc::store_be<u16>(base_ + cur + CTX_STATE, static_cast<u16>(state | CTX_STATE_EXC));
 
-  const ppc::Context saved = ctx;
+  SavedThreadState saved;
+  saved.save(ctx);
+  const u32 saved_msr = ctx.msr;
   const bool prev_in_interrupt = self->in_interrupt;
   const u32 prev_interrupt_ctx = self->interrupt_ctx;
   self->in_interrupt = true;
   self->interrupt_ctx = cur;
 
   ctx.spr[ppc::spr::SRR0] = 0;
-  ctx.spr[ppc::spr::SRR1] = saved.msr;
+  ctx.spr[ppc::spr::SRR1] = saved_msr;
   ctx.msr &= ~MSR_EE;
   ctx.gpr[3] = static_cast<u32>(e);
   ctx.gpr[4] = cur;
@@ -288,10 +384,10 @@ void ThreadManager::deliver(ppc::Context& ctx, hw::Exception e) {
     ++exception_returns_;  // resumed after a thread switch inside the handler
   }
 
-  // Restore the interrupted state, keeping processor-wide SPR changes.
-  ppc::Context after = ctx;
-  ctx = saved;
-  copy_global_state(after, ctx);
+  // Restore the interrupted per-thread state, leaving processor-wide SR/SPR
+  // changes made during the handler (or by other threads while switched away)
+  // in place.
+  saved.restore(ctx);
   self->in_interrupt = prev_in_interrupt;
   self->interrupt_ctx = prev_interrupt_ctx;
 }

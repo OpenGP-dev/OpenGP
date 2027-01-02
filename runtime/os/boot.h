@@ -32,7 +32,9 @@ struct BootResult {
 u64 boot_time_base();
 
 // Boots `disc` into guest memory. `ctx` is left in the state the IPL hands
-// to the game (MSR, HIDs, stack). The apploader runs in the interpreter.
+// to the game (MSR, HIDs, stack). Uses a byte-exact native fast path for the
+// verified Nintendo SDK apploader and falls back to the PPC interpreter for
+// any other apploader (or when OPENGP_INTERP_BOOT=1 is set).
 // The hardware's time base should be at boot_time_base().
 bool boot_disc(const disc::Image& disc, u8* base, u32 mem1_size, ppc::Context& ctx, BootResult* result,
                std::string* error);

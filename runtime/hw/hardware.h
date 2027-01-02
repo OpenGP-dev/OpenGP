@@ -15,12 +15,13 @@
 #include <array>
 #include <atomic>
 #include <condition_variable>
+#include <cstddef>
 #include <cstdint>
 #include <functional>
-#include <map>
 #include <memory>
 #include <mutex>
 #include <thread>
+#include <type_traits>
 #include <vector>
 
 #include "ppc/context.h"
@@ -88,9 +89,23 @@ class Hardware {
   void map(u32 block_base, u32 size, std::unique_ptr<Device> device);
   template <typename T>
   T* device() {
-    for (auto& d : devices_)
-      if (auto* p = dynamic_cast<T*>(d.get())) return p;
-    return nullptr;
+    using BaseT = std::remove_cv_t<T>;
+    const std::size_t slot = device_type_slot<BaseT>();
+    if (slot < kDeviceCacheSlots) [[likely]] {
+      void* cached = device_cache_[slot].load(std::memory_order_acquire);
+      if (cached != &device_cache_miss_) [[likely]] return static_cast<T*>(cached);
+    }
+    BaseT* found = nullptr;
+    for (auto& d : devices_) {
+      if (auto* p = dynamic_cast<BaseT*>(d.get())) {
+        found = p;
+        break;
+      }
+    }
+    if (slot < kDeviceCacheSlots) [[likely]] {
+      device_cache_[slot].store(static_cast<void*>(found), std::memory_order_release);
+    }
+    return found;
   }
 
   // Installs the ppc::g_hooks entry points (MMIO, gather pipe, time base,
@@ -175,16 +190,65 @@ class Hardware {
   u64 ticks_at(u64 steady_ns) const;
   u64 ns_at_ticks(u64 ticks) const;  // the first nanosecond at or after
 
-  u8* base_;
-  u32 mem1_size_;
-  std::recursive_mutex mutex_;
-
   struct Mapping {
     u32 base, size;
     Device* device;
   };
+  struct MmioSlot {
+    Mapping mapping{0, 0, nullptr};
+    enum State : u8 { Empty = 0, Single = 1, Fallback = 2 } state = Empty;
+  };
+  struct TimerSlot {
+    EventId id = 0;
+    std::function<void()> fn;
+    u32 heap_pos = 0;
+    bool active = false;
+  };
+  struct HeapNode {
+    u64 when;
+    EventId id;
+    u32 slot;
+  };
+  struct ClockMap {
+    u64 anchor_ns = 0;
+    u64 anchor_ticks = 0;
+    double rate = 1.0;
+  };
+
+  static constexpr std::size_t kDeviceCacheSlots = 32;
+  static constexpr u32 kMmioSlotShift = 10;  // 1 KiB slots over [0x0000, 0x8000)
+  static constexpr u32 kMmioSlotCount = 32;
+  static constexpr u32 kMmioTableBytes = kMmioSlotCount << kMmioSlotShift;
+  static constexpr u32 kTimerSlotBits = 16;
+  static constexpr u32 kTimerSlotMask = (1u << kTimerSlotBits) - 1u;
+
+  static std::size_t next_device_type_slot();
+  template <typename T>
+  static std::size_t device_type_slot() {
+    static const std::size_t slot = next_device_type_slot();
+    return slot;
+  }
+  static char device_cache_miss_;
+
+  static bool event_earlier(const HeapNode& a, const HeapNode& b) {
+    return a.when != b.when ? a.when < b.when : a.id < b.id;
+  }
+  static u64 ticks_at(const ClockMap& c, u64 steady_ns);
+
+  void rebuild_mmio_table();
+  const Mapping* find_mapping(u32 off) const;
+  void sift_up(std::size_t idx);
+  void sift_down(std::size_t idx);
+  void remove_event_at(std::size_t idx);
+
+  u8* base_;
+  u32 mem1_size_;
+  std::recursive_mutex mutex_;
+
   std::vector<std::unique_ptr<Device>> devices_;
   std::vector<Mapping> mappings_;
+  std::array<MmioSlot, kMmioSlotCount> mmio_table_{};
+  std::array<std::atomic<void*>, kDeviceCacheSlots> device_cache_{};
 
   // PI
   u32 pi_cause_ = INT_RSW_STATE | INT_VI;
@@ -198,11 +262,6 @@ class Hardware {
   u64 tb_origin_ = 0;
   // The clock's rate: from the steady clock's anchor_ns on, it runs at
   // `rate`, starting from anchor_ticks. Read without a lock.
-  struct ClockMap {
-    u64 anchor_ns = 0;
-    u64 anchor_ticks = 0;
-    double rate = 1.0;
-  };
   ClockMap clock() const;
   std::atomic<u32> clock_seq_{0};  // odd while set_clock_rate() changes the three below
   std::atomic<u64> clock_anchor_ns_{0}, clock_anchor_ticks_{0};
@@ -218,14 +277,18 @@ class Hardware {
   // Timer thread
   std::thread timer_thread_;
   std::condition_variable_any timer_cv_;
+  bool timer_waiting_ = false;
   void wake_timer();  // after the earliest event, the pause or running_ changed
 #ifdef _WIN32
   void* timer_wake_ = nullptr;  // an event: the timer thread waits on it and a high-resolution timer
 #endif
   std::condition_variable_any idle_cv_;
+  u32 idle_waiters_ = 0;
   bool running_ = false;
-  EventId next_event_id_ = 1;
-  std::multimap<u64, std::pair<EventId, std::function<void()>>> events_;
+  u64 next_event_seq_ = 1;
+  std::vector<TimerSlot> timer_slots_;
+  std::vector<u32> free_timer_slots_;
+  std::vector<HeapNode> events_;
 };
 
 // Hardware registers that only need storage (and logging of unknown accesses).
